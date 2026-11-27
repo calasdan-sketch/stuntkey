@@ -475,6 +475,12 @@ class ToolCoverage(unittest.TestCase):
             with self.subTest(glob=glob):
                 self.assertEqual(decision({"tool_name": "Grep", "tool_input": {"pattern": "KEY", "glob": glob}}),
                                  "deny")
+        # an empty folder as the search place: an earlier test may have registered a fake key,
+        # and the repository's own tests hold fake keys (pytest runs these in one process)
+        here, empty = os.getcwd(), tempfile.mkdtemp(prefix="r11grep")
+        self.addCleanup(_isolation.rmtree, empty)
+        os.chdir(empty)
+        self.addCleanup(os.chdir, here)
         self.assertIsNone(decision({"tool_name": "Grep", "tool_input": {"pattern": "KEY", "glob": "*.py"}}))
         self.assertIsNone(decision({"tool_name": "Grep", "tool_input": {"pattern": "KEY", "glob": ".*"}}))
 
