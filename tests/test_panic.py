@@ -9,7 +9,7 @@ import subprocess
 import unittest
 
 import _isolation  # noqa: F401  (fake HOME/USERPROFILE for the whole run)
-from stuntkey import broker, httpd, ledger, mcp, panic, recipes
+from stuntkey import httpd, ledger, mcp, panic, recipes
 
 CATALOG = recipes.load_recipes(recipes.RECIPES_DIR)
 OLD = "github_pat_" + "OLDoldOLD1234567890abcdefXYZ"   # built at run time

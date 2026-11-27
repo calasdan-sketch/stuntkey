@@ -11,12 +11,10 @@
 Everything is synthetic: fake keys, a throwaway HOME, the in-memory keychain.
 """
 import argparse
-import contextlib
 import io
 import json
 import os
 import re
-import sys
 import time
 import unittest
 from unittest import mock

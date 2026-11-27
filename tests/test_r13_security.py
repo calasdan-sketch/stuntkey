@@ -12,10 +12,8 @@ import codecs
 import gzip
 import json
 import os
-import re
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 import types

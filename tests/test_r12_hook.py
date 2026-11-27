@@ -23,7 +23,6 @@ import os
 import re
 import sysconfig
 import time
-import unicodedata
 import unittest
 
 import _isolation  # noqa: F401

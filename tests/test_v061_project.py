@@ -107,7 +107,7 @@ class ConnectUsesManifest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             old = os.getcwd()
             try:
-                with redirect_stdout(io.StringIO()) as out:
+                with redirect_stdout(io.StringIO()):
                     cli_mod.main(["--project-dir", d, "status"])
                 self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))
             finally:

@@ -181,7 +181,8 @@ def cmd_export(args, catalog: dict, ask=None, interactive=None, out=None,
               f"  The value goes to `{program}` through a pipe - never on a command line, "
               f"never on screen.\n")
     if interactive is None:
-        interactive = lambda: bool(sys.stdin and sys.stdin.isatty())
+        def interactive():
+            return bool(sys.stdin and sys.stdin.isatty())
     at_terminal = interactive()
     if not (args.yes and at_terminal):
         # --yes counts only at a real terminal. Anywhere else (a script, an AI's

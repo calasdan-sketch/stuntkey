@@ -5,7 +5,6 @@ import io
 import json
 import os
 import random
-import sys
 import tempfile
 import time
 import unittest

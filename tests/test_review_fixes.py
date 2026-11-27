@@ -1,14 +1,13 @@
 """Fixes from the review of the 0.8.0 rename (group A)."""
 import contextlib
 import io
-import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
 from stuntkey import agentsetup, capture as capture_mod, cli as cli_mod
-from stuntkey import clients, cmds, extras, gitscan, mcp as mcp_mod
+from stuntkey import clients, cmds, gitscan, mcp as mcp_mod
 from stuntkey import keychain as keychain_mod
 from stuntkey import recipes as recipes_mod
 

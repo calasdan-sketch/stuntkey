@@ -12,7 +12,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -58,7 +57,7 @@ def _read(*parts):
 
 class OneStartHerePath(unittest.TestCase):
     def setUp(self):
-        self.steps = [f"stuntkey setup", "stuntkey get github"]
+        self.steps = ["stuntkey setup", "stuntkey get github"]
 
     def test_the_block_names_setup_then_get(self):
         block = fixcmd.render_start_here()

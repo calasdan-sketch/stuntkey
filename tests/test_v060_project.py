@@ -676,7 +676,7 @@ class TestStatus(unittest.TestCase):
         with cd(d), mock.patch("sys.stdout", out), \
                 mock.patch.object(projectcmds.keychain_mod, "read", return_value=None), \
                 mock.patch.object(projectcmds.keychain_mod, "detect_backend", return_value=None):
-            code = cli_mod.main(["status"])
+            cli_mod.main(["status"])
         self.assertIn("openai", out.getvalue())
         self.assertNotIn(KEY, out.getvalue())
 
@@ -687,7 +687,8 @@ if __name__ == "__main__":
 
 class DetectBoundsTests(unittest.TestCase):
     def test_walk_stops_at_dir_cap(self):
-        import tempfile, os
+        import tempfile
+        import os
         from stuntkey import detect
         with tempfile.TemporaryDirectory() as d:
             for i in range(6):
@@ -705,13 +706,16 @@ class DetectBoundsTests(unittest.TestCase):
 
 class ReadNoFollowTests(unittest.TestCase):
     def test_symlink_not_followed(self):
-        import tempfile, os
+        import tempfile
+        import os
         from stuntkey import store
         if not hasattr(os, "symlink") or not hasattr(os, "O_NOFOLLOW"):
             self.skipTest("no symlinks")
         with tempfile.TemporaryDirectory() as d:
-            real = os.path.join(d, "real"); open(real, "w").write("A=1\n")
-            link = os.path.join(d, ".env"); os.symlink(real, link)
+            real = os.path.join(d, "real")
+            open(real, "w").write("A=1\n")
+            link = os.path.join(d, ".env")
+            os.symlink(real, link)
             with self.assertRaises(store.EnvFileRefused):
                 store._read_bytes(link)
             self.assertEqual(store._read_bytes(os.path.join(d, "none")), b"")

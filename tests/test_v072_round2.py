@@ -1755,7 +1755,7 @@ class TestExpiredWindow(base.Base):
         self.assertTrue(wait_for(lambda: mgr.status(0)["state"] == "consent_granted"))
 
     def test_the_tool_text_lists_the_state(self):
-        r = mcp_mod.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, CATALOG)
+        mcp_mod.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, CATALOG)
         self.assertIn("consent_expired", agent_mod.CAPTURE_HELP)
 
 

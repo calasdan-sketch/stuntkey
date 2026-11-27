@@ -674,8 +674,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             # refusals that happen before a key is fetched log with none (there
             # is no secret in play yet), and everything after logs scrubbed.
             values = None
-            log = lambda result, host="?", status=0, size=0, ms=0: broker._log(
-                audit, recipe, values, method, host, path, status, size, result, ms=ms)
+            def log(result, host="?", status=0, size=0, ms=0):
+                return broker._log(
+                    audit, recipe, values, method, host, path, status, size, result, ms=ms)
             try:
                 host, url, body = self._check(recipe, method, path, query)
             except broker.BrokerError:

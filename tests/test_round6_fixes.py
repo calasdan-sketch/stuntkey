@@ -1,13 +1,10 @@
 """Round 6: the activity log cannot heal itself; nothing is shown cut off;
 a keychain error never leaves a key in ./.env."""
-import io
-import json
 import os
 import tempfile
-import types
 import unittest
 
-from stuntkey import approve, broker, cli as cli_mod, keychain as keychain_mod
+from stuntkey import approve, broker
 
 RECIPE = {"service": "t", "display": "T", "env_var": "T_KEY",
           "fields": [{"env_var": "T_KEY", "label": "key", "name": "key"}],

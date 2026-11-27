@@ -311,7 +311,6 @@ def self_check(dist=None) -> dict:
     "checked": n, "changed": [paths], "missing": [paths], "why": text}."""
     import base64
     import hashlib
-    import os
     res = {"state": "unavailable", "checked": 0, "changed": [], "missing": [], "why": ""}
     try:
         from importlib import metadata

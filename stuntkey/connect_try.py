@@ -122,8 +122,8 @@ def cmd_try(auto: bool = False, ask=input, out=None) -> int:
         "  I use a throwaway store and a temporary folder. Your real keys, your\n"
         "  keychain and your activity log are not opened. When this ends,\n"
         "  everything I made here is deleted.\n"
-        f"  The key is made up: it is not a real key. (You will see the words\n"
-        f"  \"not secure\" below: that is on purpose, it is only the practice store.)\n")
+        "  The key is made up: it is not a real key. (You will see the words\n"
+        "  \"not secure\" below: that is on purpose, it is only the practice store.)\n")
     if not pause():
         return 0
     from . import cli

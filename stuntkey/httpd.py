@@ -64,7 +64,7 @@ def _cookie_value(secret: bytes, port: int, nonce: str) -> str:
     return hmac.new(secret, f"stuntkey page cookie|{port}|{nonce}".encode(),
                     hashlib.sha256).hexdigest()
 
-from . import broker
+from . import broker  # noqa: E402 - deliberate mid-file import, left where it was
 
 MAX_REQUEST = 300_000
 

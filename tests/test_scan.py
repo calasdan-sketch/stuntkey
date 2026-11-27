@@ -10,8 +10,6 @@ import io
 import json
 import os
 import socket
-import stat
-import sys
 import threading
 import unittest
 from unittest import mock

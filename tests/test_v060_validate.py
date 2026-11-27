@@ -1,5 +1,4 @@
 """0.6.0: verdicts - valid / limited / invalid - and the recipe fields behind them."""
-import os
 import unittest
 
 import _isolation  # noqa: F401

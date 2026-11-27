@@ -456,7 +456,8 @@ def _guard(text: str, catalog: dict, cwd: str | None = None) -> str:
         text = agent_mod.guard_text(text, catalog, cwd)
         from . import scrub as scrub_mod
         prints = scrub_mod.load_fingerprints()
-        mask = lambda s: scrub_mod.mask_secrets(s, prints)[0]
+        def mask(s):
+            return scrub_mod.mask_secrets(s, prints)[0]
         try:
             data = json.loads(text)
         except (ValueError, RecursionError):

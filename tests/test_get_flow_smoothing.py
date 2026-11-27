@@ -4,7 +4,6 @@ waiting: the clock, the clipboard and the prompts are all fake."""
 import io
 import sys
 import unittest
-import warnings
 from unittest import mock
 
 import _isolation  # noqa: F401

@@ -46,3 +46,10 @@ packages = ["stuntkey"]
 
 [tool.setuptools.package-data]
 stuntkey = ["recipes/*.json", "skill/*.md", "web/*.html", "web/*.css", "web/*.svg", "web/*.png"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# short names and one-line lambdas in test helpers are fine
+"tests/*" = ["E731", "E741"]

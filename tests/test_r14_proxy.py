@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import _isolation  # noqa: F401
-from stuntkey import approve, broker, caps, proxy, recipes
+from stuntkey import approve, broker, proxy, recipes
 from stuntkey import session as sess
 
 CATALOG = recipes.load_recipes()

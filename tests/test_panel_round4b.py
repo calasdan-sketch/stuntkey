@@ -14,8 +14,6 @@ import datetime
 import io
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -23,8 +21,8 @@ from unittest import mock
 
 import _isolation  # noqa: F401
 import test_r14_ux as r14
-from stuntkey import (age, agentscan, claudecode, cli, clients, cmds, explain, extras, fixcmd,
-                      hook, keychain, ledger, proxy, recipes, scan, setupcmd, undo, verify)
+from stuntkey import (age, agentscan, claudecode, cli, cmds, explain, extras, fixcmd,
+                      hook, keychain, ledger, proxy, recipes, scan, setupcmd, verify)
 
 REPO = _isolation.REPO
 KEY = r14.FAKE_ANTHROPIC

@@ -65,7 +65,9 @@ def config_path(client: str, home: str, cwd: str, platform: str | None = None) -
 
 
 def _toml(entry: dict) -> str:
-    q = lambda s: json.dumps(s, ensure_ascii=False)
+    def q(s):
+        return json.dumps(s, ensure_ascii=False)
+
     return (f"[mcp_servers.stuntkey]\ncommand = {q(entry['command'])}\n"
             f"args = [{', '.join(q(a) for a in entry['args'])}]\n")
 

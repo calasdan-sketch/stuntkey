@@ -474,8 +474,8 @@ def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
                           f"{printable(where or 'in your keychain', words=True)}.\n")
                 try:
                     typed = (confirm or _sp.read_quiet)(
-                        f"  To save it, type those first 3 characters exactly "
-                        f"(capitals count); just press Enter to throw it away: ")
+                        "  To save it, type those first 3 characters exactly "
+                        "(capitals count); just press Enter to throw it away: ")
                 except (EOFError, KeyboardInterrupt):
                     typed = ""
                 ok_to_save = bool(typed) and typed.strip() == want

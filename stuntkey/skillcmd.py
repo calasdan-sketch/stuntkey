@@ -65,7 +65,8 @@ def cmd_skill(args, out=None, ask=input, home: str | None = None, cwd: str | Non
                 return 0
         if not args.yes:
             if interactive is None:
-                interactive = lambda: bool(sys.stdin and sys.stdin.isatty())
+                def interactive():
+                    return bool(sys.stdin and sys.stdin.isatty())
             if not interactive():
                 out.write(f"  {recipes_mod.printable(target)} exists and is different. "
                           f"Add --yes to replace it.\n")

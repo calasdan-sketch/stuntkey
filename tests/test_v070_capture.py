@@ -10,7 +10,6 @@ import os
 import threading
 import time
 import unittest
-from unittest import mock
 
 import _isolation  # noqa: F401
 from stuntkey import agent as agent_mod

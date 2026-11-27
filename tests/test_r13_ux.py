@@ -19,7 +19,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from stuntkey import cli, clients, extras, fixcmd, hook  # noqa: E402
+from stuntkey import cli, clients, fixcmd, hook  # noqa: E402
 
 
 def _no_real_dialog(*a, **k):

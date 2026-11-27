@@ -6,7 +6,6 @@ import contextlib
 import io
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -21,7 +20,7 @@ from stuntkey import recipes as recipes_mod
 from stuntkey import scan as scan_mod
 from stuntkey import validate as validate_mod
 
-from test_scan import (ANTHROPIC, CATALOG, GENERIC, OPENAI, FakeValidate, NoNetwork,
+from test_scan import (CATALOG, GENERIC, OPENAI, FakeValidate, NoNetwork,
                        args_for, run_cli, scan_text, write)
 from test_hook import call, ok_run, Settings
 
@@ -406,7 +405,7 @@ class TestFalseNegativesAreClosed(NoNetwork):
         self.assertEqual([f.rule for f in scan_text(text)], ["named-assignment"])
 
     def test_a_placeholder_is_a_word_not_a_stretch_of_letters(self):
-        real = [f"sk-proj-Qw3Er5abc123Ty7Ui9Op1As3Df5Gh", "sk-proj-Qw3Er5123456Ty7Ui9Op1As3Df5Gh",
+        real = ["sk-proj-Qw3Er5abc123Ty7Ui9Op1As3Df5Gh", "sk-proj-Qw3Er5123456Ty7Ui9Op1As3Df5Gh",
                 "sk-proj-Qw3Er5fakeTy7Ui9Op1As3Df5GhK9", "sk-proj-Qw3Er5Ty7YourUi9Op1As3Df5GhK9"]
         for key in real:
             self.assertEqual(len(scan_text(f"K={key}\n")), 1, key)

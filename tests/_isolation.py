@@ -197,7 +197,7 @@ _consent.home_dir = lambda: FAKE_HOME
 
 # No test may reach the real network: a connect to anything but this machine
 # fails the test (unix sockets and 127.0.0.1 / ::1 stub servers are fine).
-import socket as _socket
+import socket as _socket  # noqa: E402 - deliberate mid-file import, left where it was
 
 _real_connect = _socket.socket.connect
 

@@ -292,7 +292,6 @@ def gql_operations(doc) -> set | None:
     s = _gql_strip(doc)
     if s is None:
         return None
-    import re
     kinds: set = set()
     i, n = 0, len(s)
     while i < n:

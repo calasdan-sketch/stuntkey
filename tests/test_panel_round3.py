@@ -16,7 +16,6 @@ import io
 import json
 import os
 import re
-import shutil
 import socket
 import sys
 import tempfile
@@ -566,7 +565,6 @@ class SetupEnds(unittest.TestCase):
         # a setup whose final pretend call fails
         fail = setupcmd.Result(False, "FAIL: the pretend call was refused. Next: run doctor.",
                                ["the pretend call was refused. Next: run doctor."], fault=True)
-        item = mock.Mock(level=fixcmd.GREEN, fixer=None, key="x")
         out = io.StringIO()
         args = argparse.Namespace(yes=True, dry_run=False)
         root = _isolation.mktemp()

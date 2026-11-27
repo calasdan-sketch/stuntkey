@@ -92,7 +92,6 @@ class TestValidateHTTP(unittest.TestCase):
 
     def test_unreachable_raises(self):
         srv = run_server()
-        port = srv.server_port
         srv.shutdown()
         srv.server_close()
         with self.assertRaises(validate_mod.ValidationError):

@@ -261,7 +261,7 @@ class ChangesVoidTheApproval(Base):
         self.assertIn("not been approved yet", remote.recipe_use_problem(recipe))
 
     def test_a_forged_approvals_file_counts_for_nothing(self):
-        path = self.plant()
+        self.plant()
         sha = self.catalog()["evilsvc"]["_sha256"]
         remote._trust_key(self.home + os.sep + ".stuntkey", True, "recipes")      # a signing key exists
         doc = {"version": 1, "approvals": {"evilsvc": {"sha256": sha, "env_bound": []}}, "sig": "0" * 64}

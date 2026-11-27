@@ -1,5 +1,4 @@
 """Route policy, caps + kill switch, and the base-URL proxy."""
-import hashlib
 import http.client
 import json
 import os

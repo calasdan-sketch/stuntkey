@@ -92,8 +92,6 @@ class ProxyAsks(_Base):
         self.audit = broker.AuditLog(os.path.join(self.home, "audit.log"))
         connect = lambda host, timeout: http.client.HTTPConnection(
             "127.0.0.1", self.up.server_address[1], timeout=timeout)
-        names = {s: recipes.env_vars(r)[0] for s, r in CATALOG.items()
-                 if proxy.proxyable(r)}
         self.srv = proxy.make_proxy(CATALOG, lambda r: {recipes.env_vars(r)[0]: CANARY},
                                     TOKEN, self.pol, self.audit, resolver=PUBLIC,
                                     connect=connect)

@@ -5,7 +5,6 @@ import io
 import json
 import os
 import random
-import stat
 import subprocess
 import tempfile
 import sys
@@ -184,8 +183,8 @@ class TestRunRedactedForReal(unittest.TestCase):
             old = os.dup(0)
             os.dup2(stdin_file.fileno(), 0)
             try:
-                code = runner.run_redacted(["/bin/sh", "-c", "read x; echo got-$x"], dict(os.environ), [KEY],
-                                           stdout=out, stderr=io.BytesIO())
+                runner.run_redacted(["/bin/sh", "-c", "read x; echo got-$x"], dict(os.environ), [KEY],
+                                    stdout=out, stderr=io.BytesIO())
             finally:
                 os.dup2(old, 0)
                 os.close(old)

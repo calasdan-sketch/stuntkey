@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import _isolation  # noqa: F401  (fake HOME for the whole run)
-from stuntkey import cli, mcp, recipes, scrub
+from stuntkey import cli, mcp, scrub
 import leakbench.report
 
 K = "Zq8vN3mX7pL2wR5tY9uB"          # a stored key in no known format (temp file only)

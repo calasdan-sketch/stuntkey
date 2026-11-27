@@ -225,7 +225,7 @@ def _run(names, yes, ask, out, dry_run: bool = False, **kw) -> int:
             out("    skipped.")
             continue
         b = apply(p)
-        out(f"    done." + (f" Backup: {b}" if b else ""))
+        out("    done." + (f" Backup: {b}" if b else ""))
         done += 1
     if dry_run:
         if would:

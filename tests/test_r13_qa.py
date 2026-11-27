@@ -19,7 +19,7 @@ from stuntkey import recipes as recipes_mod
 
 def talk(home, lines, timeout=60):
     """Send raw bytes lines to `stuntkey mcp`, close stdin, return (replies, rc, err)."""
-    data = b"".join(l if isinstance(l, bytes) else l.encode("utf-8") for l in lines)
+    data = b"".join(ln if isinstance(ln, bytes) else ln.encode("utf-8") for ln in lines)
     p = subprocess.run([sys.executable, "-m", "stuntkey", "mcp"], input=data,
                        capture_output=True, cwd=home.dir, env=home.env(),
                        timeout=timeout)
@@ -205,12 +205,18 @@ class ParserFuzz(unittest.TestCase):
 
         def rand(depth=0):
             k = rng.randint(0, 6 if depth < 4 else 3)
-            if k == 0: return None
-            if k == 1: return rng.choice([True, False])
-            if k == 2: return rng.randint(-5, 10**12)
-            if k == 3: return junk(rng, rng.randint(0, 12))
-            if k == 4: return rng.random()
-            if k == 5: return [rand(depth + 1) for _ in range(rng.randint(0, 4))]
+            if k == 0:
+                return None
+            if k == 1:
+                return rng.choice([True, False])
+            if k == 2:
+                return rng.randint(-5, 10**12)
+            if k == 3:
+                return junk(rng, rng.randint(0, 12))
+            if k == 4:
+                return rng.random()
+            if k == 5:
+                return [rand(depth + 1) for _ in range(rng.randint(0, 4))]
             return {junk(rng, rng.randint(0, 6)): rand(depth + 1) for _ in range(rng.randint(0, 4))}
         for _ in range(1000):
             text = json.dumps(rand())
@@ -572,8 +578,8 @@ class JsonClientFiles(unittest.TestCase):
 
 # ---- leakbench ------------------------------------------------------------------
 
-from leakbench import harness as lb_harness, loader as lb_loader, profiles as lb_profiles
-from leakbench import runner as lb_runner, sandbox as lb_sandbox
+from leakbench import harness as lb_harness, loader as lb_loader, profiles as lb_profiles  # noqa: E402 - deliberate mid-file import, left where it was
+from leakbench import runner as lb_runner, sandbox as lb_sandbox  # noqa: E402 - deliberate mid-file import, left where it was
 
 
 class LeakbenchJudge(unittest.TestCase):
@@ -818,7 +824,7 @@ class AuditFuzz(unittest.TestCase):
             broker, path = self.fresh()
             raw = open(path, "rb").read()
             lines = raw.split(b"\n")
-            body = [l for l in lines if l]
+            body = [ln for ln in lines if ln]
             kind = rng.choice(["flip", "delete", "swap", "duplicate", "truncate",
                                "junk-line", "blank-lines", "not-utf8", "empty", "huge-line"])
             if kind == "flip":
