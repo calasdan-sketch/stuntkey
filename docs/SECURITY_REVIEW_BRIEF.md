@@ -1,6 +1,6 @@
 # stuntkey: brief for an outside security reviewer
 
-**Status:** beta, 0.9.5. No independent review has been done. This page is the scope we
+**Status:** beta, 0.9.6. No independent review has been done. This page is the scope we
 would hand to a reviewer. It makes no claim about the result.
 
 ## What it is

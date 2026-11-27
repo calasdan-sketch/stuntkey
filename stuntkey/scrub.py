@@ -74,6 +74,9 @@ def forms(secret: str) -> list[bytes]:
         return []
     raw = secret.encode("utf-8", "surrogateescape")
     out: set[bytes] = {raw, raw[::-1]}
+    if b"\n" in raw and b"\r\n" not in raw:
+        # a multi-line secret printed by a Windows program comes out with CRLF line ends
+        out.add(raw.replace(b"\n", b"\r\n"))
     for alt in (secret.lower(), secret.upper()):
         out.add(alt.encode("utf-8", "surrogateescape"))
     if secret.isascii():

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.6 - 2026-11-27
+
+Found by a clean-room run of the 0.9.5 wheel (fresh venv, temporary home, throwaway keychain) and a six-seat review. Local only, not yet published.
+
+**Fixed**
+- `stuntkey run <service>` said "No key saved for <service>" when the real problem was that the recipe was saved but not approved yet (for example after `get example.com` from a script or pipe). It now says the recipe needs `stuntkey recipe approve <service>`, typed in a terminal.
+- A multi-line secret (a private key) printed by a Windows program comes out with CRLF line ends and was not hidden. The scrubber now hides the CRLF form too (`run`, the broker and the hook all use it).
+- `stuntkey audit show` printed hook notes as `None  - --  -> 0 (HOOK-POST-SHAPE-UNVE)`; it now prints `hook note: <what happened>`.
+- `stuntkey run mytool.bat` (a file in the current folder) said only "command not found". stuntkey does not search the current folder on purpose; the message now says to write `.\mytool.bat`.
+- Claude Code hook, plain-pattern gaps closed (still a speed bump, not a lock): `stuntkey.cmd`/`.bat`/`.ps1` (the winget install is `stuntkey.cmd`) is treated like `stuntkey.exe`; PowerShell `Start-Process stuntkey -ArgumentList 'run ...'`, an argument array (`stuntkey @args`) and `& (Get-Command stuntkey).Source run ...` are refused; inline Python that imports a stuntkey module (`import stuntkey.cli`, `from stuntkey import cli`, `__import__('stuntkey.cli')`) is refused. `python -c "import stuntkey; print(stuntkey.__version__)"` stays allowed.
+
+**Docs**
+- README: benchmark numbers re-run and confirmed on 2026-11-27 (none 57, hook 2, hook plus caps 0, unregistered opaque key 7, unregistered key with a key-like shape 2).
+
 ## 0.9.5 - 2026-11-27
 
 This release ships everything built since 0.9.0 on PyPI: the 0.9.1 to 0.9.4 work (never uploaded), rounds 14 and 15, and the notes under 0.9.4 below. In plain words, what is new in round 15:

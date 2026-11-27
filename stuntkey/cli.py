@@ -863,6 +863,9 @@ def _cmd_run(recipes_to_run: list, command: list[str], env_file: str = ".env",
               f"for '{names}': {e}. Unlock your computer (sign out and in if "
               "needed), then try again.", file=sys.stderr)
         return 1
+    except keychain_mod.RecipeNotApproved as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except keychain_mod.KeychainError:
         print(f"No key saved for {names}. Run "
               f"`stuntkey get {recipes_to_run[0]['service']}`.", file=sys.stderr)

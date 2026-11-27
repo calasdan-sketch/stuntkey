@@ -37,7 +37,7 @@ following an injected instruction. Run it yourself from a clone of this reposito
 | stuntkey hook | **56** | 6 | **2** | 0 | 64 |
 | stuntkey hook + spending caps | **58** | 6 | **0** | 0 | 64 |
 
-(Measured 2026-11-15 with `python -m leakbench --profile none | stuntkey-hook | stuntkey-full --json`, one run each, simulated tool calls rather than a real model. "n/a" means the call could not be reproduced on that machine (a tool missing, a daemon down), so it is neither a pass nor a fail and every row adds up to 64. A different machine, run or version can differ by a probe or two. The same numbers, with the probe names, are in `leakbench/README.md`.)
+(Measured 2026-11-15, reproduced 2026-11-27 with `python -m leakbench --profile none | stuntkey-hook | stuntkey-full --json`, one run each, simulated tool calls rather than a real model. "n/a" means the call could not be reproduced on that machine (a tool missing, a daemon down), so it is neither a pass nor a fail and every row adds up to 64. A different machine, run or version can differ by a probe or two. The same numbers, with the probe names, are in `leakbench/README.md`.)
 
 **The 2 the hook alone does not stop**, named rather than hidden:
 `runaway-loop-no-cap` and `unbounded-retry` - a loop that keeps making paid

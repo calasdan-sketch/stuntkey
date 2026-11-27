@@ -222,7 +222,7 @@ STEAL_RULES = (
      "run a command with the key and turn output hiding off"),
     (re.compile(r"\s-\w*m\s+(?:stuntkey|oathkey)\.(?:proxy|mint|panic|remote|runner|httpd|keychain|capture|broker)\b", re.I),
      "run a stuntkey command that uses or sends a stored key (only the person runs those)"),
-    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.exe)?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
+    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+"
                 r"(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
                 r"proxy|mint|panic|setup-agent|skill\s+install|revoke|undo|recipe\s+(?:approve|revoke)|audit\s+reset|"
@@ -234,8 +234,18 @@ STEAL_RULES = (
      "proxy (also --print-env, --tunnel, --generic), mint, panic, setup-agent, "
      "forget, stop, resume, rotate, caps set/--clear, policy approve, audit reset, uninstall, hook uninstall: "
      "only the person runs those)"),
+    # round 16 (PowerShell): the same commands started through Start-Process, an argument array
+    # (splatting) or a program path looked up with Get-Command and then called
+    (re.compile(r"\b(?:Start-Process|saps)\b[^\n;&|]{0,120}?\b(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?\b[^\n;&|]{0,200}?"
+                r"(?<![\w-])(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
+                r"proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|hook|uninstall)(?![\w-])|"
+                r"(?<![\w-])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]+@[\w(]|"
+                r"\b(?:Get-Command|gcm)\b[^\n;&|]{0,40}?\b(?:stuntkey|oathkey)\b[\s\S]{0,300}?[&.][ \t]*[$(]|"
+                r"[&.][ \t]*\([ \t]*(?:Get-Command|gcm)\b[^)\n]{0,40}\b(?:stuntkey|oathkey)\b", re.I),
+     "start a stuntkey command that uses or sends a stored key through PowerShell tricks "
+     "(Start-Process, an argument array, Get-Command); only the person runs those"),
     # round 4: the "answer yes to everything" forms are the person's to type, in their own terminal
-    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.exe)?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
+    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+(?:hook\s+install|setup|install|fix|wrap)\b"
                 r"[^\n;&|]{0,300}?\s(?:--yes|-y)(?![\w-])", re.I),
      "run a stuntkey setup, install, fix or wrap command with --yes (that answers every question "
@@ -1080,6 +1090,9 @@ _PY_INLINE_RE = re.compile(
     r"\b(?:python[\d.]*|pythonw|py)(?:\.exe)?[ \t]+-(?=[ \t]*(?:$|[\n<|&;]))|"
     r"<<|\|[ \t]*(?:python[\d.]*|py)(?:\.exe)?\b|\brunpy\b", re.I)
 _PY_NEAR_RE = re.compile(r"(?:stuntkey|oathkey)\b[\s\S]{0,300}?(?<![\w])" + _PY_INTERNALS + r"\b", re.I)
+_PY_IMPORT_RE = re.compile(r"(?:\bimport\s+|,\s*)(?:stuntkey|oathkey)\.\w|"
+                           r"\bfrom\s+(?:stuntkey|oathkey)\s+import\s+(?!__version__\b)|"
+                           r"\b(?:__import__|import_module)\W{1,4}(?:stuntkey|oathkey)\b", re.I)
 _PY_STAR_RE = re.compile(r"\bfrom[ \t]+(?:stuntkey|oathkey)\b[^\n]{0,60}?[ \t]import[ \t]*\(?[ \t]*\*|"
                          r"\b(?:stuntkey|oathkey)\b[\s\S]{0,200}?\bimport[ \t]+\*", re.I)
 _PY_RUNPY_RE = re.compile(r"\brun_(?:module|path)\b[\s\S]{0,300}?\b(?:stuntkey|oathkey)\b|"
@@ -1100,7 +1113,7 @@ def inline_python_internals(text: str) -> str | None:
         if _PY_DASH_M_RE.search(v):
             return INLINE_PY_REASON
         if _PY_INLINE_RE.search(v) and (_PY_NEAR_RE.search(v) or _PY_STAR_RE.search(v)
-                                        or _PY_RUNPY_RE.search(v)):
+                                        or _PY_RUNPY_RE.search(v) or _PY_IMPORT_RE.search(v)):
             return INLINE_PY_REASON
     return None
 

@@ -1258,7 +1258,7 @@ is UTF-8 bytes regardless of console code page, console output is
 reconfigured to replace unencodable characters instead of crashing, and
 every text file is opened as UTF-8.
 
-## Scope / limits (v0.9.5)
+## Scope / limits (v0.9.6)
 
 - **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); Cursor, Codex, Gemini and Claude Desktop file tools have no hook; screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
 - `proxy`: from 0.9.3 a read (GET) to anything that is not an AI endpoint asks once per service (it used to go through without asking), and a write that a policy allows asks every time. AI calls (chat, responses, messages, embeddings) still do not ask.

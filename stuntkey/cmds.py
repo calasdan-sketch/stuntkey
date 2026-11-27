@@ -234,6 +234,17 @@ def cmd_call(recipe: dict, args) -> int:
 
 # ---- audit ----------------------------------------------------------------------
 
+def audit_line(e: dict, when: str) -> str:
+    """One `audit show` row. A hook note has no service or host (it used to print
+    as "None  - --  -> 0 (HOOK-POST-SHAPE-UNVE)")."""
+    c = broker._clean
+    if not e.get("service"):
+        return f"{when}  hook note: {c(e.get('result'), 60)}"
+    return (f"{when}  {c(e.get('service'))}  {c(e.get('method'), 10)} "
+            f"{c(e.get('host'))}{c(e.get('path'))}  -> {c(e.get('status'), 6)} "
+            f"({c(e.get('result'), 20)})")
+
+
 def cmd_audit(action: str, as_json: bool, last: int = 20, warden: bool = False,
               since: str | None = None, out_path: str | None = None) -> int:
     log = broker.AuditLog(os.path.join(_home(), "audit.log"))
@@ -290,11 +301,7 @@ def cmd_audit(action: str, as_json: bool, last: int = 20, warden: bool = False,
         elif not rows:
             print("nothing yet - no AI has used a key through stuntkey.")
         for e in ([] if as_json else rows):
-            when = _t.strftime("%Y-%m-%d %H:%M", _t.localtime(e.get("ts", 0)))
-            c = broker._clean
-            print(f"{when}  {c(e.get('service'))}  {c(e.get('method'), 10)} "
-                  f"{c(e.get('host'))}{c(e.get('path'))}  -> {c(e.get('status'), 6)} "
-                  f"({c(e.get('result'), 20)})")
+            print(audit_line(e, _t.strftime("%Y-%m-%d %H:%M", _t.localtime(e.get("ts", 0)))))
         return OK if intact else PROBLEM
     ok, n = log.verify()
     why = "" if ok else f" - {log.broken_reason() or 'the log does not check out'}"

@@ -48,6 +48,10 @@ class KeychainError(Exception):
     pass
 
 
+class RecipeNotApproved(KeychainError):
+    """The recipe is saved but not approved: the message says what to run."""
+
+
 class KeychainUnavailable(KeychainError):
     """The OS tool could not be run, or did not answer in time. Unlike a
     plain refusal this says nothing about whether the entry exists, so a
@@ -633,7 +637,11 @@ def _why_not(name: str, search: str) -> CannotRun:
         if os.path.isfile(candidate):
             return CannotRun(126, f"cannot run {shown}: it is there but not "
                                   f"an executable file")
-    return CannotRun(127, f"command not found: {shown}")
+    hint = ""
+    if not explicit and os.path.isfile(name):
+        hint = (f" (a file with that name is in this folder; stuntkey does not search the "
+                f"current folder, so write .{os.sep}{shown} to run it)")
+    return CannotRun(127, f"command not found: {shown}{hint}")
 
 
 def locate_program(name: str, env: dict | None = None, which=shutil.which,
@@ -670,7 +678,7 @@ def gather(recipe: dict, backend: str | None = None, read_fn=None,
     # file only for variables it names and the approval lists (recipetrust.py).
     problem = recipetrust.use_problem(recipe, integrity_key)
     if problem:
-        raise KeychainError(problem)
+        raise RecipeNotApproved(problem)
     env_ok = recipetrust.env_allowed(recipe, integrity_key)       # None: no limit
     found: dict[str, str] = {}
     for var in env_vars(recipe):

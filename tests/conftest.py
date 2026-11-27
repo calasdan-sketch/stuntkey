@@ -5,6 +5,9 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# the repo root too: `python -I -m pytest` leaves the current folder off sys.path, and the
+# tests import `leakbench` (a repo-root package that is not in the wheel)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _isolation  # noqa: E402
 
 
