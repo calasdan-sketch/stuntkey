@@ -5,6 +5,7 @@ and MCP failing closed with plain words, tool output scrubbed.
 Every key here is a synthetic canary built at run time."""
 import base64
 import http.client
+import importlib.util
 import json
 import os
 import shutil
@@ -87,8 +88,11 @@ class AllowListEnv(unittest.TestCase):
             GITHUB_TOKEN=CANARY, AWS_ACCESS_KEY_ID=CANARY, NPM_TOKEN=CANARY))
         probes = [[sys.executable, "-c",
                    "import os,sys;sys.exit(1 if any('FAKE0000' in v for v in os.environ.values()) else 0)"],
-                  # pip is only imported here (a test that RUNS pip must pass --no-build-isolation)
-                  [sys.executable, "-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('pi'+'p') else 1)"]]
+                  ]
+        if importlib.util.find_spec("pip"):     # a `uv venv` has no pip
+            # pip is only imported here (a test that RUNS pip must pass --no-build-isolation)
+            probes.append([sys.executable, "-c",
+                           "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('pi'+'p') else 1)"])
         for exe in ("git", "node"):
             if shutil.which(exe, path=env.get("PATH")):
                 probes.append([exe, "--version"])

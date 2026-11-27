@@ -24,6 +24,8 @@ class GeneratedPagesAreCurrent(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = os.path.join(ROOT, "docs", "_work", "build_brand.py")
+        if not os.path.isfile(path):        # docs/_work is not tracked (0.9.5): absent in a fresh clone
+            raise unittest.SkipTest("docs/_work/build_brand.py is not in this checkout")
         spec = importlib.util.spec_from_file_location("build_brand_under_test", path)
         cls.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.mod)

@@ -206,7 +206,10 @@ class TiersAndDocs(unittest.TestCase):
         self.assertIn("security/advisories/new", text)
 
     def test_the_checklist_has_a_rollback_and_the_release_gate(self):
-        with open(os.path.join(ROOT, "docs", "_work", "release-checklist.md"), encoding="utf-8") as f:
+        path = os.path.join(ROOT, "docs", "_work", "release-checklist.md")
+        if not os.path.isfile(path):        # docs/_work is not tracked (0.9.5)
+            self.skipTest("docs/_work/release-checklist.md is not in this checkout")
+        with open(path, encoding="utf-8") as f:
             text = f.read()
         for needle in ("## C. Rollback", "SK_RELEASE_CHECK", "make_release.py", "--fast"):
             self.assertIn(needle, text)
