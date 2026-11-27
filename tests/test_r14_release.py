@@ -11,8 +11,6 @@ import tempfile
 import unittest
 import zipfile
 
-import pytest
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PLACEHOLDER = "REPLACE_WITH_THE_SHA256_OF_THE_ZIP_FROM_SHA256SUMS"
@@ -118,14 +116,12 @@ class MakeRelease(unittest.TestCase):
 
     def test_the_filled_copy_passes_the_release_gate(self):
         env = dict(os.environ, SK_RELEASE_CHECK="1", SK_MANIFEST_DIR=self.res["manifest_dir"])
-        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            os.path.join(HERE, "test_r14_release.py"), "-k",
+        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", HERE, "-p", "test_r14_release.py", "-k",
                             "release_check_fails_while_the_placeholder_remains"],
                            capture_output=True, text=True, env=env, cwd=ROOT)
         self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr[-300:])
         env["SK_MANIFEST_DIR"] = _committed_manifest_dir()
-        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            os.path.join(HERE, "test_r14_release.py"), "-k",
+        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", HERE, "-p", "test_r14_release.py", "-k",
                             "release_check_fails_while_the_placeholder_remains"],
                            capture_output=True, text=True, env=env, cwd=ROOT)
         if PLACEHOLDER in open(os.path.join(_committed_manifest_dir(),
@@ -171,7 +167,6 @@ class WindowsInstaller(unittest.TestCase):
         r = subprocess.run([ps, "-NoProfile", "-Command", code], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    @pytest.mark.slow
     @unittest.skipUnless(_powershell(), "PowerShell is not available")
     def test_dry_run_prints_the_plan_and_changes_nothing(self):
         home = tempfile.mkdtemp(prefix="sk-r14-ps-")

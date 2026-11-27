@@ -690,11 +690,13 @@ class TestValidate(NoNetwork):
 
 class TestVersionAndHelp(unittest.TestCase):
     def test_version_is_0_7_5_everywhere(self):
-        self.assertEqual(__version__, "0.9.4")
+        self.assertEqual(__version__, "0.9.5")
         self.assertIn(__version__, run_cli("--version")[1])
 
     def test_help_leads_with_scan(self):
         code, out, _ = run_cli("--help")
-        self.assertIn("scan", out)
-        self.assertLess(out.index("scan"), out.index("connect"))
+        self.assertIn("help --all", out)   # short list; scan and hook are under `help --all`
+        self.assertNotIn("doctor-recipes", out)
+        code, out, _ = run_cli("help", "--all")
+        self.assertLess(out.index("stuntkey scan"), out.index("stuntkey connect"))
         self.assertIn("hook", out)
