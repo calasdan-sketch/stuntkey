@@ -91,16 +91,28 @@ def _recipe() -> dict:
     })
 
 
+def _has_terminal() -> bool:
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def cmd_try(auto: bool = False, ask=input, out=None) -> int:
     out = out or sys.stdout
-    interactive = not auto
+    # piped, CI or no terminal: do not wait for Enter, just run the practice through
+    # (a caller-supplied `ask` is its own answer source, so it is always used)
+    interactive = not auto and (ask is not input or _has_terminal())
 
     def pause(text: str = "Press Enter to continue (Ctrl-C to stop)") -> bool:
+        nonlocal interactive
         if not interactive:
             return True
         try:
             ask(f"\n  {text} ")
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:            # nobody to press Enter (NUL, closed pipe): carry on
+            interactive = False
+        except KeyboardInterrupt:
             out.write("\n  Stopped. Nothing was saved anywhere.\n")
             return False
         return True
