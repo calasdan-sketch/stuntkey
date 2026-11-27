@@ -1274,7 +1274,8 @@ class TestPackagingMetadata(unittest.TestCase):
                           "Documentation": HOME_URL,
                           "Security": REPO_URL + "/security/policy",
                           "Changelog": REPO_URL + "/blob/main/CHANGELOG.md"})
-        self.assertEqual(project["authors"], [{"name": "Calas Automations Inc."}])
+        self.assertEqual(project["authors"], [{"name": "Calas Automations Inc.",
+                          "email": "calasdan-sketch@users.noreply.github.com"}])
 
 
 class TestOneVersion(unittest.TestCase):

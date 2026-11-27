@@ -1,10 +1,22 @@
-**To add a key, run** `stuntkey get` followed by the service name, for example `github` (for any other site: `stuntkey get example.com`). Not installed yet? See *Start here* below.
+<!-- Image URLs are absolute on purpose: GitHub resolves relative paths, PyPI does not. -->
+![stuntkey: keep API keys out of your AI agent's context. Calas Automations.](https://raw.githubusercontent.com/calasdan-sketch/stuntkey/main/docs/brand/stuntkey-banner.png)
 
 # stuntkey
 
 **Keep your API keys out of your coding agent's context.** The key never enters the
 agent's environment when used through the broker, and a hook (Claude Code only)
 blocks common leaks.
+
+```bash
+pipx install stuntkey && stuntkey setup
+```
+
+Needs Python 3.10 or newer. No pipx? `pip install stuntkey` works too (more under *Start here*). To add a key, run `stuntkey get github` (for any other site: `stuntkey get example.com`).
+
+[![CI](https://github.com/calasdan-sketch/stuntkey/actions/workflows/ci.yml/badge.svg)](https://github.com/calasdan-sketch/stuntkey/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/stuntkey)](https://pypi.org/project/stuntkey/)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue)
 
 Secretless credential brokering for AI coding agents, plus a scanner for keys
 that have already leaked into the files your agent reads.
@@ -51,6 +63,60 @@ can still get past that check: code-based leaking cannot be fully stopped by pat
 Threat model: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). Known gaps and
 limits: [SECURITY.md](SECURITY.md) - including that stuntkey has not had a paid
 external security review, and what we do instead.
+
+### Try it first (nothing real is touched)
+
+`stuntkey try --auto` adds a pretend key, uses it and forgets it, in a throwaway store. This is its real output (`NO_COLOR=1`, temporary home folder):
+
+```text
+
+  Practice run - nothing real is touched.
+  I use a throwaway store and a temporary folder. Your real keys, your
+  keychain and your activity log are not opened. When this ends,
+  everything I made here is deleted.
+  The key is made up: it is not a real key. (You will see the words
+  "not secure" below: that is on purpose, it is only the practice store.)
+
+  Step 1 of 3: ADD a key
+  The real command is:  stuntkey get <site>
+  It opens the key page, you copy the key, stuntkey tests it and
+  saves it in your computer's keychain. Here I copy a pretend key for you.
+
+  Connect Practice service  (open the key page yourself - the address is below)
+
+    1. Pretend you are on the website's key page
+    2. Copy the key (here, I do that part for you)
+
+  Key page: https://practice.example.com/keys
+
+
+  This key will NOT be tested: stuntkey does not know this site's API yet, so nothing is sent now.
+  Later calls go only to api.practice.example.com.
+
+  ✓ stored PRACTICE_API_KEY in the test memory keychain (not secure) (never displayed, never logged); use it with `stuntkey run practice -- <command>`
+
+  ✓ Your Practice service key has been added.
+
+  Saved. Not tested - stuntkey doesn't know this site's API yet, so it cannot say the key works.
+  `stuntkey add` teaches it how to check a key.
+
+  Step 2 of 3: USE the key
+  The real command is:  stuntkey run <service> -- <your command>
+  Your program gets the key; the screen never shows it. Watch: the
+  little program below tries to print the key.
+the key is: [REDACTED]
+  The key was hidden from the output, as shown above.
+
+  Step 3 of 3: FORGET the key
+  The real command is:  stuntkey forget <service>
+  It removes the key from the keychain (and asks first).
+  ✓ forgot practice: removed the test memory keychain (not secure) entry.
+
+  Done. The practice folder is deleted. Now the real thing:
+    stuntkey get <the site you want a key for>   e.g. stuntkey get github
+```
+
+**What it does**
 
 - The key sits in your computer's own keychain. When your AI needs an API, it asks stuntkey to make the call, and stuntkey adds the key itself.
 - Replies are scrubbed of the key (best effort). In a brokered call, anything other than a read (GET) waits for your click. Every call is logged.

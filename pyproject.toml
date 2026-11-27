@@ -8,7 +8,7 @@ version = "0.9.5"
 description = "Keep API keys out of your AI agent's environment: through the stuntkey broker the key never enters it, and a Claude Code hook blocks common leaks. Guided one-command setup, brokered API calls, a self-attack test and an activity log. Reduces risk; not independently reviewed."
 readme = "README.md"
 license = "MIT"
-authors = [{ name = "Calas Automations Inc." }]
+authors = [{ name = "Calas Automations Inc.", email = "calasdan-sketch@users.noreply.github.com" }]
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 keywords = ["api-key", "api-keys", "secrets", "dotenv", "env-file", "mcp", "cli", "ai", "llm", "agents", "keychain", "model-context-protocol"]
