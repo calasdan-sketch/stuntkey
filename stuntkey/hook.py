@@ -244,6 +244,18 @@ STEAL_RULES = (
                 r"[&.][ \t]*\([ \t]*(?:Get-Command|gcm)\b[^)\n]{0,40}\b(?:stuntkey|oathkey)\b", re.I),
      "start a stuntkey command that uses or sends a stored key through PowerShell tricks "
      "(Start-Process, an argument array, Get-Command); only the person runs those"),
+    # round 17: the same commands as a LIST of program arguments in code
+    # (`subprocess.run(['stuntkey','run',...])`, `spawn('stuntkey',['run',...])`)
+    (re.compile(r"""['"][ \t]*(?:[\w./\\:-]*[/\\])?(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]*['"][ \t]*,[ \t]*"""
+                r"""(?:\[[ \t]*)?['"][ \t]*(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"""
+                r"""proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|uninstall)[ \t]*['"]""", re.I),
+     "start a stuntkey command that uses or sends a stored key from code (only the person runs those)"),
+    # round 17: a search for the vault by a wildcard on its name (`-path '*stunt*'`,
+    # `-like '*stunt*'`) that then shows what it found
+    (re.compile(r"""(?:-(?:i?path|i?name|iwholename|like|ilike|match|filter|include)\b|\bwhere\b)[ \t=]+['"]?[^\s'"|;&]{0,40}"""
+                r"""(?:stunt|oathkey|\.stunt|\.oath)[^\s'"|;&]{0,20}[*?][^\n]{0,200}?"""
+                r"""(?:-exec\b|-ok\b|xargs\b|\|[ \t]*(?:cat|type|gc|Get-Content|more|less|head|tail|Select-String|sls|ForEach-Object|%)\b|\bGet-Content\b)""", re.I),
+     "read the files a wildcard search finds in stuntkey's own folder"),
     # round 4: the "answer yes to everything" forms are the person's to type, in their own terminal
     (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+(?:hook\s+install|setup|install|fix|wrap)\b"
@@ -680,6 +692,7 @@ _FUNC_RES = (
 _ARGS_PLACE_RE = re.compile(r"\"\$@\"|\"\$\*\"|\$@|\$\*|\$\{?[1-9]\}?|@args|\$args", re.I)
 
 
+_SUBEXPR_LITERAL_RE = re.compile(r"""\$\([ \t]*['"]?([\w.\-]{1,60})['"]?[ \t]*\)""")
 _FOLD_RES = (re.compile(r"'([^'\n]{0,300})'[ \t]*\+[ \t]*'([^'\n]{0,300})'"),
              re.compile(r'"([^"\n]{0,300})"[ \t]*\+[ \t]*"([^"\n]{0,300})"'))
 
@@ -838,6 +851,7 @@ def _expansions(text: str) -> list[str]:
                     seen.add(fixed)
                     out.append(fixed)
     stage = _fold_literals(_rewrites(text))
+    stage = _SUBEXPR_LITERAL_RE.sub(lambda m: m.group(1), stage)   # $(stuntkey) -> stuntkey
     add(stage)
     _tick()
     # variables again once the literals are joined (d='.cla'+'ude' -> d='.claude')
@@ -919,6 +933,55 @@ def globs_to_env_file(text: str, need_reader: bool = True) -> bool:
     return False
 
 
+_ENC_FLAG_RE = re.compile(
+    r"(?:^|[\s;&|(`])(?:pwsh|powershell)(?:\.exe)?\b[^\n;&|]{0,200}?[ \t]-(?:e|ec|en|enc|enco\w*)[ \t]+[\"']?([^\s\"';&|]+)", re.I)
+UNREADABLE_ENC_REASON = "run a PowerShell -EncodedCommand that cannot be read first (it is not valid base64 text)"
+
+
+def unreadable_encoded_command(text: str) -> str | None:
+    """PowerShell -EncodedCommand takes base64 of UTF-16 text. A payload that is
+    not that (bad base64, or bytes that are not text) is not a real command
+    anyone needs to send, and the hook cannot read it: refused. A payload that
+    decodes is read by the ordinary rules, nested ones included."""
+    for m in _ENC_FLAG_RE.finditer(text):
+        token = m.group(1)
+        try:
+            raw = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+        except (ValueError, binascii.Error):
+            return UNREADABLE_ENC_REASON
+        try:
+            decoded = raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            return UNREADABLE_ENC_REASON
+        # real commands are mostly ASCII; random bytes read as UTF-16 give CJK-looking "text"
+        if not decoded or sum(1 for c in decoded if (c.isprintable() or c in "\r\n\t") and ord(c) < 128) < 0.8 * len(decoded):
+            return UNREADABLE_ENC_REASON
+        inner = unreadable_encoded_command(decoded)
+        if inner:
+            return inner
+    return None
+
+
+# round 17: code the hook cannot read (`iex $x`, `eval "$x"`, `& $x`, `. $x`) in a call that
+# also names stuntkey is refused: what runs is not in the text, and the text is about
+# stuntkey. Without a stuntkey word it is ordinary shell and is left alone (a pattern
+# cannot tell a harmless `eval "$(ssh-agent -s)"` from a hostile one).
+_DYN_EXEC_RE = re.compile(
+    r"(?<![\w-])(?:iex|Invoke-Expression|eval)(?![\w-])[ \t]*\(?[ \t]*[\"']?[ \t]*(?:\$|\()|"
+    r"(?:^|[\n;&|({])[ \t]*[&.][ \t]*\$[\w:{(]", re.I)
+_SK_WORD_RE = re.compile(
+    r"(?<![\w-])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?(?![\w-])(?![ \t]+(?:status|--version|-V|version|help|--help|-h|"
+    r"completion|doctor|verify|selftest|limits|explain|get|try|test|setup|list|start|overview)(?![\w-]))|\.(?:stuntkey|oathkey)(?![\w])", re.I)
+DYN_EXEC_REASON = ("run code that is only built when it runs (iex, eval, & $variable) in a call that "
+                   "names stuntkey: the hook cannot read it first")
+
+
+def dynamic_exec_near_stuntkey(text: str) -> str | None:
+    if _DYN_EXEC_RE.search(text) and _SK_WORD_RE.search(text):
+        return DYN_EXEC_REASON
+    return None
+
+
 def steals_key(text: str, shell: bool = False) -> str | None:
     """What a shell command / path would do to a stored key, or None. A speed
     bump, not a lock: it reads the text of the call, and a program that builds
@@ -930,6 +993,10 @@ def steals_key(text: str, shell: bool = False) -> str | None:
         # the variants are made: the variants drop carets, and the `^` is what
         # makes the filter safe.
         text = _ENV_SAFE_FILTER_RE.sub(" ", text)
+    if shell:
+        bad = unreadable_encoded_command(text) or dynamic_exec_near_stuntkey(text)
+        if bad:
+            return bad
     flat = text.replace("\\", "/") if "stuntkey" in text else text
     # the same text twice gives the same answer: plain code has no quotes or
     # backslashes to take out, so its variants are one string, checked once
@@ -2120,7 +2187,7 @@ def _check(stdin_text: str) -> tuple[int, str]:
 # is "passed through without schema validation", so it is masked string by
 # string in whatever shape it came. Read and Grep (content mode) are masked
 # only in the shape third-party reports describe, which is NOT in the official
-# docs and has NOT been tested live by us (see _READ_FILE / _GREP_KEYS): a
+# docs; tested live once (2026-11-27, Claude Code 2.1.332, Windows: see SECURITY.md) (see _READ_FILE / _GREP_KEYS): a
 # strict match, else the output is left alone. Every other tool is left alone
 # (https://code.claude.com/docs/en/hooks).
 # Fail-OPEN by Claude Code's design: a PostToolUse hook that breaks, crashes or

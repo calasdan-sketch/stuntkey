@@ -421,6 +421,15 @@ class RecipeFiles(unittest.TestCase):
 
 # ---- AI tool config files ---------------------------------------------------------
 
+# where Claude Desktop's config sits under a throwaway home, on this platform
+if os.name == "nt":
+    DESKTOP_REL = os.path.join("AppData", "Roaming", "Claude", "claude_desktop_config.json")
+elif sys.platform == "darwin":
+    DESKTOP_REL = os.path.join("Library", "Application Support", "Claude", "claude_desktop_config.json")
+else:
+    DESKTOP_REL = os.path.join(".config", "Claude", "claude_desktop_config.json")
+
+
 class InstallJourney(unittest.TestCase):
     """`stuntkey install` / `uninstall` in a throwaway home: every tool's file is
     valid JSON in that tool's own shape, other servers are kept, a second run
@@ -439,7 +448,7 @@ class InstallJourney(unittest.TestCase):
             "proj/.vscode/mcp.json": "servers",
             "proj/.mcp.json": "mcpServers",
             ".cursor/mcp.json": "mcpServers",
-            os.path.join("AppData", "Roaming", "Claude", "claude_desktop_config.json"): "mcpServers",
+            DESKTOP_REL: "mcpServers",
         }
         before = {}
         for rel, top in files.items():
@@ -448,7 +457,7 @@ class InstallJourney(unittest.TestCase):
             self.assertTrue(os.path.isabs(entry["command"]), rel)
             self.assertTrue(all(isinstance(a, str) for a in entry["args"]), rel)
             self.assertIn("mcp", entry["args"], rel)
-            if rel != os.path.join("AppData", "Roaming", "Claude", "claude_desktop_config.json"):
+            if rel != DESKTOP_REL:
                 self.assertIn("other", data[top], "the other server must stay: " + rel)
             before[rel] = open(os.path.join(home.dir, rel), "rb").read()
         self.assertEqual(json.load(open(os.path.join(proj, ".vscode", "mcp.json")))["inputs"], [])

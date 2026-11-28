@@ -1,6 +1,6 @@
 {
   "name": "stuntkey",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "description": "Keep your API keys out of your AI's environment: the key never enters it when used through the broker. Runs the Python stuntkey (needs Python 3.10+).",
   "bin": {
     "stuntkey": "bin/stuntkey.js"
@@ -18,7 +18,7 @@
   },
   "bugs": "https://github.com/calasdan-sketch/stuntkey/issues",
   "license": "MIT",
-  "author": "Calas Automations Inc.",
+  "author": "Calas Automations Inc. <office@calasautomations.com>",
   "engines": {
     "node": ">=16"
   }

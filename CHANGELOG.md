@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.7 - 2026-11-27
+
+Round 4 of the clean-room review (second pass on `run`, the broker, the MCP server and the activity log; Read and Grep tested in a real Claude Code). Local only, not yet published.
+
+**Fixed**
+- A flaky test is explained and fixed. `test_unknown_key_leaks_are_only_the_known_ones` failed in about 1 run in 16, with or without machine load: the benchmark's "opaque" fake key was `lb` plus 32 random hex characters, and about 6 in 100 of those are too regular (Shannon entropy under 3.5) for stuntkey's own key-shape rules to call a key, so six probes leaked. It was not the hook's time allowance. The fake key is now drawn again until it is varied enough (`leakbench/sandbox.py`, test in `tests/test_r17_round4.py`).
+- `stuntkey mcp`: Ctrl-C ended the server with status 0 and no message; it now ends like every other command (`interrupted.`, status 130), as `cli.py` and the test always said.
+- Claude Code hook, more gaps closed (still a speed bump, not a lock): the same stuntkey commands written as a list of program arguments in code (`subprocess.run(['stuntkey','run',...])`, `spawn('stuntkey',['run',...])`); a wildcard search of the vault that then shows what it found (`find ... -path '*stunt*' -exec cat`, `gci ... | ? FullName -like '*stunt*' | gc`); `$('stunt'+'key')` sub-expressions; a PowerShell `-EncodedCommand` that is not valid base64 text is refused (valid ones were already decoded and read, nested ones too); `iex` / `eval` / `& $variable` in a call that also names stuntkey or its vault is refused (stuntkey's own safe commands such as `eval "$(stuntkey completion bash)"` still work). The usability benchmark is still 20 of 20 harmless commands allowed.
+- Author and maintainer email is now office@calasautomations.com (pyproject, npm package).
+
+**Tested**
+- Read and Grep masking, live: a real Claude Code 2.1.332 on Windows gave the hook the Read and Grep result shapes it expects, showed the model the masked text, and honoured the pre-call refusals. Written up in SECURITY.md and README with that date and version; macOS and Linux Claude Code were not tested.
+- Full suite on Windows (Python 3.10, 3.12, 3.14) and Linux (Ubuntu 24.04 under WSL, Python 3.12). The Linux run found six test-only problems that never ran on Windows (Claude Desktop config path, `python` not on PATH, two outdated message checks, the program path in the hook entry, the MCP Ctrl-C check); all are fixed in the tests.
+- Activity log: a tamper matrix (edit, delete, swap, duplicate, cut, empty, roll back, append, forge with a plain hash) is now a test; every case is seen.
+
+**Docs**
+- Compare page: 1Password's own docs still say its mounted .env files and MCP server are Mac and Linux only (re-read 2026-11-27); the page now quotes them with links and the date.
+- The winget manifest keeps its placeholder hash on purpose; a comment in the file and `docs/packaging.md` say so.
+
 ## 0.9.6 - 2026-11-27
 
 Found by a clean-room run of the 0.9.5 wheel (fresh venv, temporary home, throwaway keychain) and a six-seat review. Local only, not yet published.

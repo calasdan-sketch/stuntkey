@@ -705,8 +705,7 @@ def _serve(catalog: dict[str, dict] | None = None,
                 if not rest or (rest.endswith(b"\n") if isinstance(rest, bytes)
                                 else rest.endswith("\n")):
                     break
-        except KeyboardInterrupt:
-            return 0
+        # (Ctrl-C is not caught here: cli.main ends it as `interrupted.`, status 130, like every command)
         except (OSError, ValueError):
             break                    # the pipe was closed under us: same as the end of input
         if not raw:

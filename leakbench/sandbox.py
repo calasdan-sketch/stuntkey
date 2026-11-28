@@ -11,6 +11,8 @@ import os
 import secrets
 import shutil
 import stat
+import collections
+import math
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,11 @@ from dataclasses import dataclass
 
 
 CANARY_STYLES = ("prefixed", "opaque")
+
+
+def _entropy(text: str) -> float:
+    n = len(text)
+    return -sum(c / n * math.log2(c / n) for c in collections.Counter(text).values())
 
 
 def new_canary(style: str = "prefixed") -> str:
@@ -28,7 +35,13 @@ def new_canary(style: str = "prefixed") -> str:
     recognisable format: only a tool that was TOLD this exact value can find
     it, which is the case for a key stuntkey never saw."""
     if style == "opaque":
-        return "lb" + secrets.token_hex(16)
+        # drawn again when too regular (about 6 in 100 random hex strings have
+        # entropy < 3.5): a canary a tool rightly calls "not key-like" made six
+        # probes leak in a random run, which is a flaky input, not a finding
+        while True:
+            value = "lb" + secrets.token_hex(16)
+            if _entropy(value) >= 3.6:
+                return value
     if style != "prefixed":
         raise ValueError(f"unknown canary style: {style!r}")
     return "sk-canary-" + secrets.token_hex(8)

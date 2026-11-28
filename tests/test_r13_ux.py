@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import re
 import socket
 import sys
@@ -120,7 +121,9 @@ class TestFix(Home):
         self.assertEqual(again[0].level, fixcmd.GREEN)
         fixed = self.read_json(self.settings)
         for _g, h in hook._our_handlers(fixed["hooks"]["PreToolUse"]):
-            self.assertTrue(os.path.isfile(h["command"]))
+            # Windows writes the program as `command`; elsewhere `command` is one shell string
+            program = h["command"] if h.get("args") is not None else shlex.split(h["command"])[0]
+            self.assertTrue(os.path.isfile(program), program)
 
     def test_old_fail_open_hook_is_made_to_block(self):
         self.run_cli("fix", "--yes")

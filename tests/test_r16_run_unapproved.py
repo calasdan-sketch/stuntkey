@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -21,7 +22,7 @@ class RunUnapproved(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                     mock.patch.object(recipetrust, "use_problem", return_value=PROBLEM):
-                code = cli.main(["run", "github", "--", "python", "-c", "pass"])
+                code = cli.main(["run", "github", "--", sys.executable, "-c", "pass"])
         finally:
             keychain._memory.clear()
             if old is None:

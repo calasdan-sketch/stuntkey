@@ -688,7 +688,7 @@ class TestValidate(NoNetwork):
 
 class TestVersionAndHelp(unittest.TestCase):
     def test_version_is_0_7_5_everywhere(self):
-        self.assertEqual(__version__, "0.9.6")
+        self.assertEqual(__version__, "0.9.7")
         self.assertIn(__version__, run_cli("--version")[1])
 
     def test_help_leads_with_scan(self):

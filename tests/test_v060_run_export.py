@@ -310,14 +310,14 @@ class TestRunCli(unittest.TestCase):
         d = proj("")
         code, _, err = self.run_cli(d, "run", "groq", "--", "true")
         self.assertEqual(code, 1)
-        self.assertIn(".env", err)
+        self.assertIn("stuntkey get groq", err)       # says what to do (round 14 wording)
         self.assertNotIn("Traceback", err)
 
     def test_nothing_anywhere(self):
         d = proj()
         code, _, err = self.run_cli(d, "run", "groq", "--", "true")
         self.assertEqual(code, 1)
-        self.assertIn("no OS keychain", err)
+        self.assertIn("no safe place on this computer", err)
 
     def test_all_injects_every_manifest_service(self):
         d = proj("GROQ_API_KEY=" + KEY + "\nTAVILY_API_KEY=" + KEY[::-1] + "\n")
