@@ -369,6 +369,7 @@ KNOWN_PREFIXES = (
     (None, "Stripe webhook signing secret", r"whsec_[A-Za-z0-9+/=]{24,}", "known", False),
     (None, "npm token", r"npm_[A-Za-z0-9]{36}", "known", False),
     (None, "Shopify token", r"shp(?:at|ca|pa|ss)_[a-f0-9]{32}", "known", False),
+    (None, "Telegram bot token", r"(?:bot)?[0-9]{8,10}:AA[A-Za-z0-9_-]{33}", "known", False),
     ("discord", "Discord bot token",
      r"[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}", "known", True),
     ("supabase", "Supabase access token", r"sbp_[a-f0-9]{40}", "guess", True),
