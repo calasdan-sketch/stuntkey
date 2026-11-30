@@ -68,10 +68,29 @@ class Home:
         return blob
 
 
+def _stuntkey_installed_for_isolated_python() -> bool:
+    """`hook install` proves the hook works by running `python -I -m stuntkey hook check`
+    (the exact command it writes into the settings). `-I` ignores PYTHONPATH and the current
+    folder, so that only works when stuntkey is pip-installed. From a bare checkout the
+    install correctly reports a failed self-check and exits 1: nothing to fix in stuntkey."""
+    try:
+        return subprocess.run([sys.executable, "-I", "-c", "import stuntkey"],
+                              capture_output=True, timeout=60).returncode == 0
+    except Exception:
+        return False
+
+
+needs_installed = unittest.skipUnless(
+    _stuntkey_installed_for_isolated_python(),
+    "stuntkey is not pip-installed for `python -I` here (checkout only): the install's "
+    "self-check cannot import it")
+
+
 class Journey(unittest.TestCase):
     def setUp(self):
         self.home = Home()
 
+    @needs_installed
     def test_hook_install_then_uninstall_restores_settings_byte_for_byte(self):
         original = (b'{\n  "model": "x",\n  "hooks": {\n    "PreToolUse": [\n'
                     b'      {"matcher": "Bash", "hooks": [{"type": "command", '
@@ -96,6 +115,7 @@ class Journey(unittest.TestCase):
         held = [open(os.path.join(backups, n), "rb").read() for n in os.listdir(backups)]
         self.assertIn(original, held, "the install backup must hold the exact old bytes")
 
+    @needs_installed
     def test_hook_install_on_missing_file_then_uninstall_leaves_nothing_behind(self):
         settings = os.path.join(self.home.dir, "p", ".claude", "settings.json")
         r = self.home.sk("hook", "install", "--settings", settings, "--yes")

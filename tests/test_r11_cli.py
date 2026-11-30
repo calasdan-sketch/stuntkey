@@ -165,9 +165,14 @@ class GetForSitesWithoutARecipe(unittest.TestCase):
         self.assertIn("for scripts and tests", err)
 
     def test_get_default_store_is_keychain(self):
+        # `setup --file-store` in another test of the same process leaves the file-storage
+        # marker in the shared fake HOME, and `get` then (correctly) defaults to the .env
+        # file. This test is about the default when file storage was NOT chosen.
+        from stuntkey import filestore
         seen = {}
-        with mock.patch.object(cli, "connect_service",
-                               lambda recipe, **kw: seen.update(kw) or 0):
+        with mock.patch.object(filestore, "active", lambda: False), \
+                mock.patch.object(cli, "connect_service",
+                                  lambda recipe, **kw: seen.update(kw) or 0):
             run(["get", "github"])
         self.assertEqual(seen["store"], "keychain")
         with mock.patch.object(cli, "connect_service",
