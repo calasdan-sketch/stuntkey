@@ -31,6 +31,7 @@ import urllib.parse
 import urllib.request
 
 from . import validate as _v
+from .brokererror import BrokerError  # noqa: F401  (defined in brokererror.py: re-exported)
 from .scrub import Scrubber, loosely_contains, scrub_text
 
 MAX_BODY_OUT = 1_000_000      # most we read back
@@ -78,14 +79,6 @@ def _clean(text, limit=80) -> str:
     return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
 
 
-class BrokerError(Exception):
-    """A refusal or failure. The text never contains the key."""
-
-    def __init__(self, message: str, code: int = 5):
-        super().__init__(message)
-        self.code = code        # 5 = refused by policy, 7 = network, 4 = auth
-
-
 class Policy:
     """What this session may do. Defaults are the safe ones."""
 
@@ -118,7 +111,8 @@ class Policy:
             self.calls += 1
             self._stamps.append(now)
 
-    def gate(self, service: str, method: str, path: str, body=None, query=None) -> None:
+    def gate(self, service: str, method: str, path: str, body=None, query=None,
+             host: str | None = None) -> None:
         """Route policy, kill switch and caps: checked before every call. `body`
         (bytes) and `query` (dict) let the route policy tell a GraphQL query from
         a mutation (policy.graphql_kind)."""
@@ -126,9 +120,39 @@ class Policy:
         home = self.limits_home()
         route.check(route.load(home, self.project_dir or os.getcwd()),
                     service, method, path, body=body, query=query)
+        pf = self._project_policy()
+        if pf is not None and host:
+            from . import policyfile
+            policyfile.enforce(pf, service, host, self.service_calls.get(service, 0))
         with self.lock:
             caps.begin(home, service, self.service_calls.get(service, 0))
             self.service_calls[service] = self.service_calls.get(service, 0) + 1
+
+    def _project_policy(self):
+        from . import policyfile
+        return policyfile.load_checked(self.limits_home(), self.project_dir or os.getcwd())
+
+    def needs_host_approval(self, service: str, host: str) -> bool:
+        """First use of service+host this run (policy.json `approval`: session = once
+        per run, once = remembered across runs, always = every time)."""
+        from . import policyfile
+        mode = policyfile.approval_mode(self._project_policy(), service)
+        if mode == "always":
+            return True
+        if (service, host) in self.approved_hosts:
+            return False
+        return not (mode == "once" and policyfile.seen_once(
+            self.limits_home(), self.project_dir or os.getcwd(), service, host))
+
+    def note_host_approved(self, service: str, host: str) -> None:
+        from . import policyfile
+        mode = policyfile.approval_mode(self._project_policy(), service)
+        if mode == "always":
+            return
+        self.approved_hosts.add((service, host))
+        if mode == "once":
+            policyfile.remember_once(self.limits_home(), self.project_dir or os.getcwd(),
+                                     service, host)
 
     def add_tokens(self, service: str, n: int) -> None:
         from . import caps
@@ -178,7 +202,10 @@ def is_public_ip(text: str) -> bool:
 def resolve_public(host: str, port: int = 443, resolver=None) -> str:
     """One public IP for host, or refuse. Every address it resolves to must
     be public, so a name that also points inside is not accepted."""
-    infos = (resolver or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
+    try:
+        infos = (resolver or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
+    except OSError:       # socket.gaierror: an unresolvable name is a refusal, not a crash
+        raise BrokerError(f"could not resolve {_clean(host, 80)}", 7) from None
     ips = []
     for info in infos:
         ip = info[4][0].split("%")[0]
@@ -420,7 +447,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
                 gate_body = json.dumps(body).encode()
             except (TypeError, ValueError):
                 gate_body = b"\x00"          # cannot be read: treated as unknown
-        policy.gate(recipe["service"], method, path, body=gate_body, query=query)
+        policy.gate(recipe["service"], method, path, body=gate_body, query=query, host=host)
     except BrokerError:
         _log(audit, recipe, values, method, "?", _clean(path), 0, 0, "refused")
         raise
@@ -450,6 +477,11 @@ def call(recipe: dict, values: dict, method: str, path: str,
             _log(audit, recipe, values, method, host, path, 0, 0, "refused")
             raise BrokerError("request body too large", 5)
 
+    from . import canary, caps
+    canary.guard([path, json.dumps(query) if query else "", data], "a broker call",
+                 home=policy.limits_home(), audit=audit, service=recipe["service"],
+                 notify=caps.notice)
+
     # permission: writes need a grant or a person's yes
     with policy.lock:
         if method in WRITE_METHODS and not policy.allow_write:
@@ -464,7 +496,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
             if not policy.ask(summary):
                 _log(audit, recipe, values, method, host, path, 0, 0, "denied")
                 raise BrokerError(NO_APPROVAL, 5)
-        elif (recipe["service"], host) not in policy.approved_hosts:
+        elif policy.needs_host_approval(recipe["service"], host):
             if policy.approve is not None:
                 if not policy.ask(f"First use of '{_clean(recipe['service'], 80)}' "
                                   f"(talks to {host}). Read-only requests will "
@@ -472,7 +504,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
                                   + recipe_note(recipe) + "]"):
                     _log(audit, recipe, values, method, host, path, 0, 0, "denied")
                     raise BrokerError(NO_APPROVAL, 5)
-            policy.approved_hosts.add((recipe["service"], host))
+            policy.note_host_approved(recipe["service"], host)
 
     if audit is not None:
         audit.ready()

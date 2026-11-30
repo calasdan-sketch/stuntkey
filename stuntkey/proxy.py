@@ -431,6 +431,61 @@ def prompt_free(method: str, path: str) -> bool:
         plain == p or plain.startswith(p + "/") for p in MODEL_READS)
 
 
+INJECT_MAX_BODY = 4 * 1024 * 1024    # bigger bodies are not searched for a placeholder
+
+
+def values_secret(recipe: dict, values: dict):
+    """The one secret text a placeholder stands for, or None (a recipe with several
+    fields has no single answer, so nothing is substituted)."""
+    try:
+        cred = broker.credentials(recipe, values)
+    except (KeyError, TypeError):
+        return None
+    return cred if isinstance(cred, str) and cred else None
+
+
+def inject_placeholder(ph, secret, target: str, body, headers):
+    """Swap this service's own placeholder for the real key where a program put it:
+    the URL path or query (`?api_key=<placeholder>`) and the request body (a JSON
+    field or a form field). Returns (target, body, skipped_reason or None).
+
+    Bodies that cannot be searched safely are sent as they are with the placeholder
+    still in them (so the key is NOT injected) and the reason is returned for the
+    activity log: compressed, multipart, or larger than 4 MiB."""
+    if not ph or not secret:
+        return target, body, None
+    if ph in target:
+        target = target.replace(ph, urllib.parse.quote(secret, safe=""))
+    if not body or ph.encode() not in body:
+        return target, body, None
+    enc = (headers.get("Content-Encoding") or "").strip().lower()
+    ctype = (headers.get("Content-Type") or "").lower()
+    if enc not in ("", "identity"):
+        return target, body, "inject-skipped-compressed"
+    if "multipart/" in ctype:
+        return target, body, "inject-skipped-multipart"
+    if len(body) > INJECT_MAX_BODY:
+        return target, body, "inject-skipped-too-big"
+    if "json" in ctype:
+        real = json.dumps(secret)[1:-1]
+    elif "x-www-form-urlencoded" in ctype:
+        real = urllib.parse.quote_plus(secret)
+    else:
+        real = secret
+    return target, body.replace(ph.encode(), real.encode()), None
+
+
+def note_skip(audit, recipe, method: str, host: str, reason: str) -> None:
+    if audit is None:
+        return
+    try:
+        audit.write({"service": recipe.get("service"), "method": method,
+                     "host": _clean_host(host), "path": "", "status": 0, "bytes": 0,
+                     "result": reason, "ms": 0})
+    except Exception:
+        pass
+
+
 BODY_SECONDS = 120.0           # the whole request body must arrive within this
 
 
@@ -560,6 +615,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             given = _given_token(self.headers)
             holder = who(given)
             if holder is None:
+                from . import canary
+                canary.check_and_report(given, "the proxy (presented as a key)",
+                                        policy.limits_home(), audit, service, caps.notice)
                 self._drain()
                 return self._fail(401, "unauthorized: this key is not one this stuntkey run "
                                        "gave out (an earlier run may have ended or been "
@@ -727,6 +785,11 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 headers[k] = v
             parts = urllib.parse.urlsplit(req.full_url)
             target = parts.path + (f"?{parts.query}" if parts.query else "")
+            target, body, skipped = inject_placeholder(
+                table.get(service) or table.get("*"), values_secret(recipe, values),
+                target, body, self.headers)
+            if skipped:
+                note_skip(audit, recipe, method, host, skipped)
             try:
                 ip = broker.resolve_public(host, 443, resolver)
                 if audit is not None:
@@ -743,7 +806,12 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 raise
             with contextlib.closing(conn):
                 secrets_ = [v for v in values.values() if isinstance(v, str)]
-                size, result = self._relay(resp, secrets_, service)
+                try:
+                    size, result = self._relay(resp, secrets_, service)
+                except broker.BrokerError:
+                    log("skipped-compressed", host, resp.status, 0,
+                        int((time.time() - started) * 1000))
+                    raise
             log(result, host, resp.status, size, int((time.time() - started) * 1000))
 
         def _check(self, recipe, method, path, query):
@@ -787,8 +855,12 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             if n and method in broker.READ_METHODS:
                 raise broker.BrokerError("GET/HEAD may not have a body", 5)
             body = read_body(self.rfile, n) if n else None
+            from . import canary
+            canary.guard([path, query, body], "a request through the proxy",
+                         home=policy.limits_home(), audit=audit, service=service,
+                         notify=caps.notice)
             self._ask_person(recipe, method, host, url, path, body)
-            policy.gate(service, method, path, body=body)
+            policy.gate(service, method, path, body=body, host=host)
             return host, url, body
 
         def _ask_person(self, recipe, method, host, url, path, body) -> None:
@@ -810,8 +882,8 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                     if len(summary) > broker.MAX_REVIEW:
                         raise broker.BrokerError(broker.TOO_LONG, 5)
                     asked = summary
-                elif (service, host) in policy.approved_hosts:
-                    return                      # said yes earlier in this run
+                elif not policy.needs_host_approval(service, host):
+                    return                      # said yes earlier (this run, or for good: policy.json)
                 else:
                     asked = (f"A program run through `stuntkey proxy` wants to use your "
                              f"'{service}' key to read from {host} (first request: "
@@ -832,7 +904,7 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                                 f"request for '{service}'; it was refused.")
                     raise broker.BrokerError(broker.NO_APPROVAL, 5)
                 if method in broker.READ_METHODS:
-                    policy.approved_hosts.add((service, host))
+                    policy.note_host_approved(service, host)
 
         def _relay(self, resp, secrets_, service):
             enc = (resp.getheader("content-encoding") or "").lower()
@@ -882,7 +954,8 @@ def add_parsers(sub) -> None:
     cliparsers.proxy_parsers(sub)
 
 
-COMMANDS = {"proxy", "caps", "stop", "resume", "policy", "revoke", "sessions"}
+COMMANDS = {"proxy", "caps", "stop", "resume", "policy", "revoke", "sessions",
+            "canary", "exec", "gen-secret", "audit-token"}
 
 
 def dispatch(args, catalog: dict):
@@ -899,7 +972,20 @@ def dispatch(args, catalog: dict):
         if args.cmd == "resume":
             return caps.cmd_resume(home, approve_mod.ask_person)
         if args.cmd == "policy":
-            return _cmd_policy(args.policy_cmd, home, approve_mod.ask_person)
+            return _cmd_policy(args.policy_cmd, home, approve_mod.ask_person, args)
+        if args.cmd == "canary":
+            from . import canary
+            return canary.main(args.canary_args, home=home)
+        if args.cmd == "exec":
+            from . import execref
+            items, cmd = execref.split_dashdash(args.exec_args)
+            return execref.cmd_exec(items, cmd, catalog)
+        if args.cmd == "gen-secret":
+            from . import execref
+            return execref.cmd_gen_secret(args.bytes, args.store, catalog)
+        if args.cmd == "audit-token":
+            from . import keyaudit
+            return keyaudit.cmd(args.service, catalog)
         if args.cmd == "revoke":
             return session_mod.cmd_revoke(args, home)
         if args.cmd == "sessions":
@@ -913,9 +999,18 @@ def dispatch(args, catalog: dict):
 EXAMPLE = '{"openai": {"methods": ["GET", "POST"], "paths": ["/v1/chat/completions", "/v1/models"]}}'
 
 
-def _cmd_policy(action: str, home: str, ask) -> int:
+def _cmd_policy(action: str, home: str, ask, args=None) -> int:
+    from . import policydry, policyfile
+    if action == "validate":
+        return policyfile.cmd_validate(getattr(args, "file", None))
+    if action == "dry-run":
+        return policydry.cmd_dry_run(getattr(args, "last", 50), home=home)
+    if action == "forget":
+        print("forgot the approval of .stuntkey/policy.json."
+              if policyfile.forget(home, os.getcwd()) else "nothing to forget.")
+        return 0
     if action == "approve":
-        n = route.approve(home, os.getcwd(), ask)
+        n = route.approve(home, os.getcwd(), ask) + policyfile.approve(home, os.getcwd(), ask)
         print(f"approved {n} policy file(s).")
         return 0
     rules = route.load(home, os.getcwd())
