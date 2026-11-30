@@ -365,8 +365,10 @@ def _judge(argv: list, cwd: str, lvl: str, depth: int = 0):
         if sub == "config" and not any(a in ("--get", "--get-all", "--list", "-l", "--unset", "--get-regexp")
                                        for a in args):
             pos = [a for a in args if not a.startswith("-")]
-            if len(pos) >= 2 and pos[0].lower().startswith("alias.") and re.search(
-                    r"push|^!|merge", pos[1], re.I) and not pos[1].lstrip().lower().startswith(("status", "log")):
+            val = pos[1] if len(pos) >= 2 else ""
+            if len(pos) >= 2 and pos[0].lower().startswith("alias.") and (
+                    (re.search(r"push", val, re.I) and _PUSH_FORCE_RE.search(val))
+                    or (val.startswith("!") and re.search(r"push|merge", val, re.I))):
                 return _msg("`git config alias...` that runs push", "an alias hides what a later command does, so "
                             "this guard could not check it", "write the command out in full")
         if lvl == "strict" and sub:

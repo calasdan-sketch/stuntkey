@@ -95,6 +95,9 @@ def cmd_exec(items, cmd, catalog: dict, collect=None, runner=None, environ=None,
     except FileNotFoundError:
         err.write(f"stuntkey exec: cannot start '{cmd[0][:60]}'\n")
         return 127
+    except (OSError, ValueError):            # not executable, a NUL in an argument, too long ...
+        err.write(f"stuntkey exec: cannot run '{cmd[0][:60]}'\n")
+        return 126
 
 
 def split_dashdash(argv) -> tuple[list, list]:
