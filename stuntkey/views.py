@@ -215,7 +215,54 @@ def doctor_rows(result: dict, items) -> list:
             rows.append((ui.SAFE, text, ""))
         else:
             rows.append((ui.BLOCKED, text, _p(c.get("fix") or "")))
+    rows.extend(coverage_rows(result.get("coverage")))
+    rows.extend(canary_rows(result.get("canary")))
     return rows
+
+
+def _fail_word(fail_mode: str) -> str:
+    """One word for an adapter's fail mode: closed, open or unknown."""
+    t = (fail_mode or "").lower()
+    if t.startswith("closed"):
+        return "fails closed"
+    if t.startswith("open") or t.startswith("only exit code 2"):
+        return "fails open"
+    return "fail mode unknown"
+
+
+def coverage_rows(coverage) -> list:
+    """One row per agent from adapters.coverage(): agent, status, fail_mode, backstop.
+    A hook that is not fully verified, or that fails open, is UNKNOWN (`?`): it is a fact to
+    know about, not a fault on this computer, and it never makes the verdict look worse or
+    better. Only a verified hook that fails closed is SAFE."""
+    rows = []
+    for c in coverage or []:
+        status = str(c.get("status") or "unknown")
+        word = _fail_word(c.get("fail_mode", ""))
+        solid = status.startswith("verified") and word == "fails closed"
+        text = (f"agent hook {c.get('agent')}: {status}; {word}; "
+                f"backstop: keys stay outside the agent (proxy and MCP broker)")
+        fix = ""
+        if not solid and c.get("installer"):
+            fix = f"Hook: `{c['installer']}`. Either way the proxy keeps keys out of the agent."
+        rows.append((ui.SAFE if solid else ui.UNKNOWN, text, fix))
+    return rows
+
+
+def canary_rows(canary) -> list:
+    """One row from canary.status(): decoy keys planted and hits. A hit means something
+    used a decoy key, so it is REVIEW at least. None planted is UNKNOWN (optional)."""
+    if canary is None:
+        return []
+    planted = len(canary.get("planted") or [])
+    hits = len(canary.get("hits") or [])
+    if hits:
+        return [(ui.REVIEW, f"canary keys: {planted} planted, {hits} hit(s). Something used a decoy key.",
+                 "Run `stuntkey canary status`, find out which program read that file, and rotate any real keys it could also read.")]
+    if not planted:
+        return [(ui.UNKNOWN, "canary keys: none planted (optional decoys that reveal a snooping agent)",
+                 "Run `stuntkey canary plant FILE` to plant some.")]
+    return [(ui.SAFE, f"canary keys: {planted} planted, 0 hits", "")]
 
 
 def machine_facts() -> str:
@@ -233,6 +280,8 @@ def render_doctor(result: dict, items, stream=None) -> str:
     lvl = ui.worst([r for r in rows if r[0] != ui.UNKNOWN] or rows)
     word = HEADLINE[lvl]
     nxt = next_commands(items)
+    if not nxt and any(r[0] == ui.REVIEW and r[1].startswith("canary keys:") for r in rows):
+        nxt = ["stuntkey canary status"]
     if not nxt and lvl != ui.SAFE:
         nxt = ["stuntkey status"]
     facts = machine_facts()

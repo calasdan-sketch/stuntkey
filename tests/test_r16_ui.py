@@ -152,6 +152,65 @@ class Golden(unittest.TestCase):
         self.assertIn("NEEDS A LOOK", text)
         self.assertNotIn("[ok] PROTECTED", text)
 
+    # ---- doctor rows: per-agent coverage and canary state ----
+
+    def _cov_res(self, canary):
+        from stuntkey import adapters
+        return {"ok": True, "checks": [], "coverage": adapters.coverage(), "canary": canary}
+
+    def test_doctor_coverage_and_canary_screen(self):
+        greens = [fixcmd.Item("a", fixcmd.GREEN, "fine")]
+        res = self._cov_res({"planted": [{"service": "openai", "file": "x", "at": 1}], "hits": []})
+        with env(TERM="dumb"), mock.patch.object(views, "machine_facts", lambda: "This computer: Test OS."):
+            text = views.render_doctor(res, greens, stream=AsciiStream())
+        self.assertEqual(text, golden("doctor.coverage.ascii.txt", text))
+        for agent in ("claude", "codex", "gemini", "cursor", "copilot"):
+            self.assertIn(f"agent hook {agent}:", text)
+        self.assertIn("canary keys: 1 planted, 0 hits", text)
+        self.assertIn("PROTECTED", text)       # all rows SAFE or UNKNOWN only
+
+    def test_doctor_canary_hit_is_review_and_never_protected(self):
+        greens = [fixcmd.Item("a", fixcmd.GREEN, "fine")]
+        res = self._cov_res({"planted": [{"service": "openai"}], "hits": [{"at": 1}]})
+        with env(TERM="dumb"):
+            text = views.render_doctor(res, greens, stream=AsciiStream())
+        self.assertIn("NEEDS A LOOK", text)
+        self.assertNotIn("[ok] PROTECTED", text)
+        self.assertIn("[!!] canary keys: 1 planted, 1 hit(s)", text)
+        self.assertIn("stuntkey canary status", text)
+
+    def test_doctor_no_canary_is_unknown_not_a_failure(self):
+        rows = views.canary_rows({"planted": [], "hits": []})
+        self.assertEqual([r[0] for r in rows], [ui.UNKNOWN])
+        self.assertEqual(views.canary_rows(None), [])
+
+    def test_doctor_coverage_levels(self):
+        rows = {r[1].split(":")[0]: r[0] for r in views.coverage_rows(self._cov_res(None)["coverage"])}
+        self.assertEqual(rows["agent hook claude"], ui.SAFE)            # verified, fails closed
+        self.assertEqual(rows["agent hook codex"], ui.UNKNOWN)          # fails open
+        self.assertEqual(rows["agent hook cursor"], ui.UNKNOWN)         # unverified
+
+    def test_doctor_plain_mode_has_the_new_rows_in_ascii(self):
+        greens = [fixcmd.Item("a", fixcmd.GREEN, "fine")]
+        res = self._cov_res({"planted": [], "hits": [{"at": 1}]})
+        with env(STUNTKEY_PLAIN="1"):
+            text = views.render_doctor(res, greens, stream=Utf8Stream())
+        text.encode("ascii")
+        self.assertIn("REVIEW: canary keys", text)
+        self.assertIn("SAFE: agent hook claude", text)
+
+    def test_doctor_cli_json_keeps_old_keys_and_adds_the_new_ones(self):
+        with env(TERM="dumb"):
+            code, out, err = run_main(["doctor", "--json"])
+        doc = json.loads(out)
+        for k in ("ok", "checks", "schema_version", "level", "headline", "rows"):
+            self.assertIn(k, doc)
+        self.assertEqual([c["agent"] for c in doc["coverage"]],
+                         ["claude", "codex", "gemini", "cursor", "copilot"])
+        self.assertIn("planted", doc["canary"])
+        self.assertTrue(any(r["text"].startswith("agent hook claude") for r in doc["rows"]))
+        self.assertTrue(any(r["text"].startswith("canary keys") for r in doc["rows"]))
+
 
 class DesignSystem(unittest.TestCase):
     def test_glyph_shapes_differ_and_words_exist(self):

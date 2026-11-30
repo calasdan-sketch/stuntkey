@@ -629,6 +629,12 @@ def dispatch(args, catalog: dict):
             doctor_items, overall, words = [], None, ""
         if overall:
             res["overall"] = {"state": overall, "summary": words}
+        try:                    # new rows: the per-agent coverage matrix and the canary state
+            from . import adapters as _adapters, canary as _canary
+            res["coverage"] = _adapters.coverage()
+            res["canary"] = _canary.status()
+        except Exception:       # noqa: BLE001 - extra rows must never break doctor
+            pass
         from . import views as _views
         if args.json:
             res["schema_version"] = _views.SCHEMA_VERSION
