@@ -568,6 +568,11 @@ def blank_mentions(text: str) -> str:
 
 _GUARD_WRAPPERS = frozenset({"sudo", "doas", "time", "nohup", "command", "builtin", "exec", "env", "nice", "stdbuf"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+# options of a wrapper that take a value (`env -u NAME git ...`, `sudo -u root git ...`)
+_WRAPPER_VALUE_OPTS = {"env": ("-u", "-C", "-S", "--unset", "--chdir"),
+                       "sudo": ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "--user", "--group", "--host",
+                                "--prompt", "--chdir", "--close-from", "--chroot", "--command-timeout"),
+                       "doas": ("-u", "-C"), "nice": ("-n", "--adjustment"), "stdbuf": ("-i", "-o", "-e")}
 
 
 def argvs(text: str, depth: int = 0):
@@ -588,8 +593,11 @@ def argvs(text: str, depth: int = 0):
                                                   or _basename(words[0]) in _GUARD_WRAPPERS):
             first = words.pop(0)
             if _basename(first) in _GUARD_WRAPPERS:
+                takes = _WRAPPER_VALUE_OPTS.get(_basename(first), ())
                 while words and not words[0].subst and words[0].plain.startswith("-"):
-                    words.pop(0)
+                    opt = words.pop(0).plain
+                    if opt in takes and words:
+                        words.pop(0)
         if not words:
             continue
         argv = ["\x00" if w.subst else w.plain for w in words]

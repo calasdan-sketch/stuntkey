@@ -147,16 +147,31 @@ _GIT_GLOBAL_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--n
 
 def _git_args(argv: list):
     """(subcommand, its arguments) of a `git ...` argv, or (None, [])."""
+    sub, args, _aliases = _git_split(argv)
+    return sub, args
+
+
+def _git_split(argv: list):
+    """(subcommand, arguments, {alias: expansion} from `-c alias.X=...`)."""
     i = 1
+    aliases: dict = {}
     while i < len(argv):
         w = argv[i]
         if w in _GIT_GLOBAL_WITH_VALUE:
+            if w == "-c" and i + 1 < len(argv):
+                k, _eq, v = argv[i + 1].partition("=")
+                if k.lower().startswith("alias."):
+                    aliases[k[6:].lower()] = v
             i += 2
+        elif w.startswith("-c") and len(w) > 2 and w[2:].lower().startswith("alias."):
+            k, _eq, v = w[2:].partition("=")
+            aliases[k[6:].lower()] = v
+            i += 1
         elif w.startswith("-"):
             i += 1
         else:
-            return w, argv[i + 1:]
-    return None, []
+            return w, argv[i + 1:], aliases
+    return None, [], aliases
 
 
 def _push(args: list, cwd: str, lvl: str):
@@ -203,7 +218,13 @@ def _push(args: list, cwd: str, lvl: str):
             delete = True
             continue
         dst = r.split(":", 1)[1] if ":" in r else r
-        dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+        if "$" in dst or "`" in dst or "*" in dst or "?" in dst or "[" in dst:
+            dsts.append(None)           # worked out by the shell, or a pattern: cannot tell which branch
+            continue
+        for pre in ("refs/heads/", "heads/"):
+            if dst.startswith(pre):
+                dst = dst[len(pre):]
+                break
         if dst == "HEAD":
             dst = current_branch(cwd)
         dsts.append(dst)
@@ -291,17 +312,72 @@ def _gh(argv: list, lvl: str):
     return None
 
 
-def _judge(argv: list, cwd: str, lvl: str):
-    name = os.path.basename(argv[0].replace("\\", "/")).lower()
-    if name.endswith(".exe"):
-        name = name[:-4]
+# programs that run another program given later in their own arguments (`env -u X git ...`,
+# `timeout 5 git ...`); the first word named git or gh after one of them is judged
+_RUNNERS = frozenset({"env", "sudo", "doas", "nice", "ionice", "timeout", "xargs", "setsid", "stdbuf", "nohup",
+                      "time", "command", "builtin", "exec", "chronic", "unbuffer", "caffeinate", "watch", "parallel"})
+_SHELL_WORDS = frozenset({"{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "fi", "done"})
+_PUSH_FORCE_RE = _rx(r"(?:^|[ \t])(?:-[A-Za-z]*[fd]|--force\S*|--delete|--mirror|\+\S|:\S)", re.I, hint=None)
+
+
+def _name(word: str) -> str:
+    name = os.path.basename(word.replace("\\", "/")).lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _judge(argv: list, cwd: str, lvl: str, depth: int = 0):
+    while argv and argv[0] in _SHELL_WORDS:
+        argv = argv[1:]
+    if not argv:
+        return None
+    name = _name(argv[0])
+    if name in _RUNNERS and depth < 3:
+        for k in range(1, min(len(argv), 12)):
+            if _name(argv[k]) in ("git", "gh"):
+                return _judge(argv[k:], cwd, lvl, depth + 1)
+        return None
+    if argv[0].startswith("$") or argv[0] == "\x00":
+        # a command word the shell works out (`$g push -f`, `$(which git) push -f`): if it is
+        # followed by `push` and a force / delete mark, it is treated as git
+        if "push" in argv[1:4] and _PUSH_FORCE_RE.search(" ".join(argv[1:])):
+            return _msg("a `push` whose command word is chosen by the shell", "it looks like a force-push or a "
+                        "branch deletion and cannot be checked", "write `git push ...` out in full, or ask the person")
+        return None
     if name == "git":
-        sub, args = _git_args(argv)
+        sub, args, aliases = _git_split(argv)
+        if sub and sub.lower() in aliases:
+            exp = aliases[sub.lower()]
+            if exp.startswith("!"):
+                inner = hookcmd.argvs(exp[1:])
+                for a in inner or []:
+                    why = _judge(a, cwd, lvl, depth + 1)
+                    if why:
+                        return why
+                if inner is None and _PUSH_FORCE_RE.search(exp):
+                    return _msg("a git alias that pushes", "it cannot be read and looks like a force-push",
+                                "write the command out in full")
+                return None
+            words = exp.split()
+            if words:
+                sub, args = words[0], words[1:] + list(args)
         if sub == "push":
             return _push(args, cwd, lvl)
+        if sub == "config" and not any(a in ("--get", "--get-all", "--list", "-l", "--unset", "--get-regexp")
+                                       for a in args):
+            pos = [a for a in args if not a.startswith("-")]
+            if len(pos) >= 2 and pos[0].lower().startswith("alias.") and re.search(
+                    r"push|^!|merge", pos[1], re.I) and not pos[1].lstrip().lower().startswith(("status", "log")):
+                return _msg("`git config alias...` that runs push", "an alias hides what a later command does, so "
+                            "this guard could not check it", "write the command out in full")
         if lvl == "strict" and sub:
             return _git_strict(sub, args)
     elif name == "gh":
+        grp, act, tail = _gh_args(argv)
+        if grp == "alias" and act in ("set", "import") and any(
+                re.search(r"merge|delete|^!|secret", t, re.I) for t in tail):
+            return _msg(f"`gh alias {act}` with a merge, delete or shell command",
+                        "an alias hides what a later command does, so this guard could not check it",
+                        "write the command out in full")
         return _gh(argv, lvl)
     return None
 
@@ -311,7 +387,7 @@ _RAW_RE = _rx(
     r"(?:^|[;&|(\n])[ \t]*(?:sudo[ \t]+)?gh\b[^;&|\n]*?\b(?:pr[ \t]+merge|repo[ \t]+delete|release[ \t]+delete|secret[ \t]+(?:set|delete|remove))\b", re.I, hint=('delete', 'merge', 'push', 'release', 'secret'))
 _GIT_KEYS = ("push", "merge", "delete", "secret", "remove", "repo")
 _STRICT_KEYS = _GIT_KEYS + ("reset", "clean", "branch", "tag", "stash", "close", "api", "release", "workflow")
-_WORDS_RE = _rx(r"\b(?:git|gh)\b")
+_WORDS_RE = _rx(r"\b(?:git|gh)\b", re.I)
 
 
 def check(text: str, cwd: str, lvl: str | None = None):
@@ -320,7 +396,8 @@ def check(text: str, cwd: str, lvl: str | None = None):
     if lvl == "off":
         return None
     keys = _GIT_KEYS if lvl == "git" else _STRICT_KEYS
-    if not any(k in text for k in keys) or not _WORDS_RE.search(text):
+    low = text.lower()
+    if not any(k in low for k in keys + ("alias",)) or not _WORDS_RE.search(text):
         return None                     # `git status`, `gh pr view`: nothing here to look at
     cmds = hookcmd.argvs(text)
     if cmds is None:

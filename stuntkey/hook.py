@@ -1680,7 +1680,7 @@ def decide_git_guard(payload) -> "_Reason | None":
         return None
     cwd = None
     for text in touched_text(payload):
-        if len(text) > MAX_COMMAND or ("git" not in text and "gh" not in text):
+        if len(text) > MAX_COMMAND or ("git" not in (low := text.lower()) and "gh" not in low):
             continue
         _tick()
         from . import hookguard
