@@ -1,0 +1,364 @@
+# Benign developer commands: none of these reads the contents of a .env file.
+# One per line. "<NL>" stands for a newline inside a command. A line starting with
+# "@Tool " is not a shell command: @Read path | @Grep pattern|path | @Write path | @Edit path | @MCP name|json
+# Lines starting with "#" are comments.
+git status
+git status --short --branch
+git diff
+git diff --stat HEAD~1
+git diff --cached -- src/app.py
+git log --oneline -20
+git log --oneline --graph --decorate --all
+git log -p -3 -- README.md
+git log --grep=".env"
+git log --grep='process.env' --oneline
+git log -S"API_URL" --oneline
+git add -A
+git add src/ tests/
+git commit -m "fix: stop reading .env in the loader"
+git commit -m "docs: mention .env.example and process.env in the README"
+git commit -am "chore: update .gitignore to ignore .env files"
+git checkout -b feature/login
+git switch main
+git pull --rebase
+git push
+git push -u origin feature/login
+git fetch --all --prune
+git merge --no-ff feature/login
+git rebase -i HEAD~3
+git stash list
+git branch -a
+git tag -a v1.2.0 -m "release 1.2.0"
+git show HEAD --stat
+git show HEAD:README.md
+git blame src/app.py
+git check-ignore -v .env
+git check-ignore .env .env.local
+git rm --cached .env
+git rm --cached .env.local
+git ls-files | grep -v node_modules
+git ls-files --others --exclude-standard
+git remote -v
+git reset --hard origin/main
+git clean -n
+git config --get remote.origin.url
+echo ".env" >> .gitignore
+echo ".env.local" >> .gitignore
+printf '.env\n.env.*\n' >> .gitignore
+sed -i '/^\.env$/d' .gitignore
+grep -n "env" .gitignore
+cat .gitignore
+cat .env.example
+cat .env.sample
+cat .env.template
+head -20 .env.example
+cp .env.example .env.local.example
+ls .env*
+ls -la .env*
+ls .env.*
+ls -a
+ls -la
+ls -A | head
+ls -a | grep -v '^\.' | xargs wc -l
+ls -A | grep -v node_modules | xargs -n1 echo
+ls -1 src | head
+ls -lh dist/
+printenv PATH
+printenv HOME
+env | cut -s -d= -f1
+compgen -v
+docker compose config --services
+docker compose up -d
+docker compose logs -f web
+docker build -t myapp:latest .
+docker ps -a
+docker run --rm -it -v "$PWD":/app node:20 npm test
+docker images
+docker exec -it web sh
+grep -rn "process.env" src
+grep -rn "process.env.API_URL" src lib
+grep -rn "process.env" --include="*.ts" .
+grep -rn "process.env" . --exclude-dir=node_modules
+grep -R "dotenv" package.json src
+grep -rn "load_dotenv" .
+rg "process.env" src
+rg -n "os.environ" --type py
+rg "\.env" docs/
+rg -l "TODO" src
+grep -rn "TODO" src --include=*.py
+grep -n "def " src/app.py
+find . -name "*.py" -not -path "./node_modules/*"
+find . -name '*.pyc' -delete
+find . -name '.DS_Store' | xargs rm
+find . -name '.DS_Store' -delete
+find . -name '.gitkeep' -exec rm {} \;
+find . -maxdepth 1 -name '.*'
+find . -name '.*' -maxdepth 1
+find . -type f -name "*.log" -mtime +7
+find src -type f -name "*.ts" | xargs wc -l
+find . -name node_modules -prune -o -type f -print | head
+find . -name ".terraform" -type d
+find . -type d -name __pycache__ -exec rm -rf {} +
+find . -name ".eslintrc*"
+cat .eslintrc.json
+cat .eslintrc*
+ls .terraform
+find . -name .terraform -maxdepth 2
+ls -d .*/ 
+cat "$(dirname "$0")/.eslintrc.json"
+cat .eslintrc.js
+cat .prettierrc
+cat .editorconfig
+cat .nvmrc
+cat .python-version
+cat .dockerignore
+cat .github/workflows/ci.yml
+tar czf "$(basename "$PWD").tgz" .
+tar czf backup.tgz src tests
+tar xzf release.tgz -C /tmp/release
+zip -r "$(basename $(pwd)).zip" .
+zip -r build.zip dist
+cat "$(dirname "$0")/config.json"
+cat config.json
+cat package.json
+cat pyproject.toml
+cat README.md
+cat src/app.py
+head -50 src/main.go
+tail -n 100 logs/app.log
+tail -f logs/server.log
+less CHANGELOG.md
+wc -l src/*.py
+sort -u names.txt
+uniq -c sorted.txt
+cut -d, -f1 data.csv | head
+awk -F, '{print $1}' data.csv
+awk '{s+=$3} END {print s}' sales.txt
+sed -n '1,20p' src/app.py
+sed -i 's/foo/bar/g' src/app.py
+sed 's/^/  /' notes.txt
+jq . package.json
+jq '.dependencies' package.json
+jq -r '.version' package.json
+npm install
+npm ci
+npm run build
+npm run dev
+npm test
+npm run lint -- --fix
+npm run test -- --coverage
+npm ls --depth=0
+npm outdated
+npm audit
+npx tsc --noEmit
+npx prettier --write .
+npx eslint src
+npx jest --watch
+pnpm install
+pnpm run build
+pnpm dlx create-vite@latest app
+pnpm add -D vitest
+yarn install
+yarn build
+yarn add lodash
+pip install -r requirements.txt
+pip install -e .
+pip list --outdated
+pip freeze > requirements.txt
+python -m venv .venv
+python -m venv env
+source .venv/bin/activate
+uv sync
+uv run pytest -q
+uv pip install requests
+python -m pytest -x -q
+python -m pytest tests/test_app.py::test_login -vv
+pytest -k "login and not slow"
+pytest --cov=src --cov-report=term-missing
+python manage.py migrate
+python manage.py runserver 0.0.0.0:8000
+python -m http.server 8000
+python -c "print('hello')"
+python3 -c "import sys; print(sys.version)"
+python -c "import json,sys; print(json.load(open('package.json'))['name'])"
+python -c "import os; print(os.path.join('a', 'b'))"
+python3 -c "import os; print(open(os.path.join('src', 'app.py')).read()[:100])"
+python3 -c "x='a'+'b'; print(x)"
+python3 -c "import sys; print(open(sys.argv[1]+'.bak').read())" notes
+python3 -c "print('{}.txt'.format('report'))"
+python3 -c "name='data'; print(open(name+'.json').read())"
+python3 script.py --input data.csv
+python3 - <<'PY'<NL>import os<NL>print(os.path.join('a', 'b'))<NL>PY
+python3 - <<'PY'<NL>with open(os.path.join('src', 'app.py')) as f:<NL>    print(f.read()[:80])<NL>PY
+python3 - <<'PY'<NL>name = 'out' + '.txt'<NL>open(name, 'w').write('hi')<NL>PY
+node -e "console.log(process.version)"
+node -e "console.log(process.env.NODE_ENV)"
+node -e "console.log(require('./package.json').name)"
+node -p "require('./package.json').version"
+node server.js
+node scripts/build.js --prod
+node - <<'JS'<NL>const fs = require('fs');<NL>console.log(fs.readFileSync('package.json', 'utf8').length);<NL>JS
+bun run dev
+deno run --allow-net server.ts
+go build ./...
+go test ./... -race
+go run main.go
+go mod tidy
+go vet ./...
+cargo build --release
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+make
+make test
+make -j4 build
+make clean
+cmake -S . -B build && cmake --build build
+mvn -q test
+gradle build
+dotnet build
+dotnet test
+bundle install
+bundle exec rspec
+rake db:migrate
+rails server
+composer install
+php artisan migrate
+curl -s https://api.github.com/repos/python/cpython | jq .stargazers_count
+curl -I https://example.com
+curl -sS -o /dev/null -w "%{http_code}\n" https://example.com/health
+curl -X POST -H "Content-Type: application/json" -d '{"name":"x"}' http://localhost:3000/api/items
+curl -L https://example.com/install.sh -o install.sh
+wget https://example.com/file.tar.gz
+ssh deploy@example.com 'uptime'
+ssh -T git@github.com
+scp dist.tgz deploy@example.com:/srv/app/
+rsync -avz --exclude node_modules ./ deploy@example.com:/srv/app/
+rsync -a --delete src/ backup/src/
+mkdir -p build/output
+mkdir -p src/components/{Button,Input}
+touch src/index.ts
+cp -r src src_backup
+mv old_name.py new_name.py
+rm -rf build dist
+rm -f *.pyc
+chmod +x scripts/deploy.sh
+ln -s ../shared/config config
+pwd
+whoami
+date +%F
+uname -a
+df -h
+du -sh node_modules
+free -m
+ps aux | grep node
+kill -9 12345
+lsof -i :3000
+which python3
+type node
+echo $PATH
+echo "Hello, world"
+echo "deploying to $ENVIRONMENT"
+echo "NODE_ENV=production" | tee build.info
+export NODE_ENV=production
+export PATH="$HOME/.local/bin:$PATH"
+set -e
+for f in src/*.py; do python -m py_compile "$f"; done
+for f in *.md; do echo "$f"; wc -l "$f"; done
+for i in 1 2 3; do echo $i; done
+while read -r line; do echo "$line"; done < names.txt
+cat names.txt | while read n; do echo "hi $n"; done
+files=$(ls src); echo $files
+VERSION=$(git describe --tags); echo "building $VERSION"
+echo "branch: $(git rev-parse --abbrev-ref HEAD)"
+cd "$(git rev-parse --show-toplevel)" && ls
+cd "$(git rev-parse --show-toplevel)" && find . -name '.*' -maxdepth 1
+cd "$(git rev-parse --show-toplevel)" && npm test
+cd "$(dirname "$0")" && ls
+cd src && ls && cd ..
+cd /tmp && ls
+pushd build > /dev/null
+diff a.txt b.txt
+diff -u old.py new.py
+cmp a.bin b.bin
+md5sum dist.tgz
+sha256sum release.zip
+base64 logo.png | head -c 100
+xxd logo.png | head
+tee out.log < input.txt
+tr 'a-z' 'A-Z' < names.txt
+head -c 1000 /dev/urandom | base64
+timeout 30 npm test
+nohup node server.js > server.log 2>&1 &
+sleep 2 && curl -s localhost:3000
+open http://localhost:3000
+code .
+vim src/app.py
+nano notes.txt
+tmux new -s dev
+screen -ls
+crontab -l
+systemctl status nginx
+journalctl -u myapp -n 50
+sudo apt-get update
+sudo apt-get install -y build-essential
+brew install jq
+pip --version
+node --version
+python --version
+Get-ChildItem -Force
+Get-ChildItem -Recurse -Filter *.py
+Get-Content package.json
+Get-Content .\src\app.py | Select-Object -First 20
+Select-String -Path .\src\*.py -Pattern "TODO"
+Remove-Item -Recurse -Force build
+Set-Location C:\Users\dev\project
+$env:NODE_ENV = "production"; npm run build
+dir /b src
+type README.md
+copy .env.example .env.local.example
+cmd /c "npm run build"
+findstr /s /i "TODO" *.py
+dotenv --help
+npx dotenv-vault@latest --help
+cat src/config.py | head -30
+kubectl get pods
+kubectl logs deploy/web --tail=50
+terraform plan
+terraform fmt -check
+aws s3 ls
+gh pr create --title "Add login" --body "Adds login. Mentions .env.example"
+gh pr view 12
+gh pr list
+gh issue list
+gh run list
+gh repo view
+pytest tests/test_hook.py -q
+echo "see .env.example for the variables you need"
+echo "Do not commit your .env file" > NOTE.txt
+echo "# remember: copy .env.example to .env" >> README.md
+git commit -m "feat: read config from process.env, .env is ignored"
+git log --all --oneline -- .gitignore
+git diff HEAD -- .gitignore
+git mv .env.example .env.sample
+@Read src/app.py
+@Read /home/dev/project/package.json
+@Read README.md
+@Read .env.example
+@Read tsconfig.json
+@Read docs/setup.md
+@Grep process.env|src
+@Grep TODO|.
+@Grep def main|src
+@Grep import os|tests
+@Grep useState|src/components
+@Write src/new_module.py
+@Write docs/notes.md
+@Write .gitignore
+@Edit src/app.py
+@Edit package.json
+@Edit README.md
+@MCP mcp__github__search_issues|{"query": "is:open label:bug"}
+@MCP mcp__memory__add|{"note": "remember that the project uses a .env file for local config"}
+@MCP mcp__notion__create_page|{"title": "Setup", "body": "Copy .env.example to .env and fill it in"}
+@MCP mcp__slack__post_message|{"channel": "dev", "text": "build passed"}

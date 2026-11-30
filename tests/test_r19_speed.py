@@ -19,7 +19,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import _isolation  # noqa: E402,F401
-from stuntkey import _recache, cli, hook, recipes, scan  # noqa: E402
+from stuntkey import cli, hook, recipes, scan  # noqa: E402
 
 RUN = [sys.executable, "-I"]
 
@@ -35,83 +35,31 @@ def run_py(code, stdin="", env_extra=None):
     return done.returncode, done.stdout.decode(), done.stderr.decode()
 
 
-# ---------------------------------------------------------- the regex table
+# ---------------------------------------------------- no precompiled regex table
 
-class RecacheTable(unittest.TestCase):
-    def table(self):
-        table = _recache.load_table()
-        if table is None:
-            self.skipTest("no precompiled table for this Python (run scripts/gen_recache.py "
-                          "with it); the hook compiles normally here")
-        return table
+class NoPrecompiledRegexTable(unittest.TestCase):
+    """Round 20: the marshal-loaded table of compiled patterns is gone (a flipped
+    byte silently switched a rule off, and nothing checked the file at run time).
+    The hook starts fast by compiling a pattern when it is first used instead."""
 
-    def test_every_entry_equals_a_fresh_compile(self):
-        table = self.table()
-        comp = _recache._engine()[0]
-        import _sre
-        for (pattern, flags), entry in table.items():
-            self.assertEqual(entry, _recache.entry_for(comp, pattern, flags), pattern[:60])
-            built = _sre.compile(pattern, *entry)
-            fresh = re.compile(pattern, flags)
-            self.assertEqual((built.pattern, built.flags, built.groups, dict(built.groupindex)),
-                             (fresh.pattern, fresh.flags, fresh.groups, dict(fresh.groupindex)),
-                             pattern[:60])
+    def test_the_loader_and_the_table_are_not_shipped(self):
+        import importlib.util
+        self.assertIsNone(importlib.util.find_spec("stuntkey._recache"))
+        pkg = os.path.join(ROOT, "stuntkey")
+        self.assertEqual([n for n in os.listdir(pkg) if n.startswith("recache")], [])
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "scripts", "gen_recache.py")))
+        with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as f:
+            self.assertNotIn("recache", f.read())
 
-    def test_a_table_made_by_another_python_is_ignored(self):
-        self.table()
-        import marshal
-        with open(_recache.table_path(), "rb") as f:
-            blob = marshal.loads(f.read())
-        blob["fingerprint"] = ((2, 7),) + tuple(blob["fingerprint"][1:])
-        path = os.path.join(tempfile.mkdtemp(prefix="se19"), "t.bin")
-        with open(path, "wb") as f:
-            f.write(marshal.dumps(blob))
-        self.assertIsNone(_recache.load_table(path))
-        self.assertIsNone(_recache.load_table(path + ".missing"))
-        with open(path, "wb") as f:
-            f.write(b"not marshal data")
-        self.assertIsNone(_recache.load_table(path))
-
-    def test_the_hook_start_up_hits_the_table(self):
-        self.table()
+    def test_the_hook_does_not_patch_re(self):
         code, out, err = run_py(
-            "from stuntkey import _recache as r\n"
-            "assert r.install()\n"
-            "import json\n"
-            "from stuntkey import hook\n"
-            "hook.check(json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'ls -la'}}))\n"
-            "print(json.dumps([r._state['hits'], len(r._state['misses'])]))\n")
+            "import json, re\n"
+            "before = re.compile\n"
+            "from stuntkey import cli, hook\n"
+            "hook.check(json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'ls'}}))\n"
+            "print(re.compile is before, 'stuntkey._recache' in sys.modules)\n")
         self.assertEqual(code, 0, err)
-        hits, misses = json.loads(out)
-        self.assertGreater(hits, 150, "the table is stale: run `python scripts/gen_recache.py`")
-        self.assertLess(misses, 12, "the table is stale: run `python scripts/gen_recache.py`")
-
-    def test_off_switch_and_odd_patterns(self):
-        code, out, err = run_py(
-            "from stuntkey import _recache as r\n"
-            "print(r.install())\n", env_extra={"STUNTKEY_NO_RECACHE": "1"})
-        self.assertEqual((code, out.strip()), (0, "False"), err)
-        code, out, err = run_py(
-            "from stuntkey import _recache as r\n"
-            "import re\n"
-            "r.install()\n"
-            "m = re.compile(r'zz(?P<n>abc)+\\d{2}').search('xx zzabcabc42')\n"
-            "print(m.group('n'), re.compile(b'bytes').pattern, re.compile('a', re.I).flags)\n")
-        self.assertEqual(code, 0, err)
-        self.assertTrue(out.startswith("abc b'bytes'"), out)
-
-    def test_start_up_through_the_real_entry_matches(self):
-        for event in ({"tool_name": "Read", "tool_input": {"file_path": "/a/.env"}},
-                      {"tool_name": "Bash", "tool_input": {"command": "echo hi"}}):
-            outs = []
-            for off in ({}, {"STUNTKEY_NO_RECACHE": "1"}):
-                env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="se19"), PYTHONPATH=ROOT, **off)
-                done = subprocess.run([sys.executable, "-m", "stuntkey", "hook", "check"],
-                                      input=json.dumps(event).encode(), capture_output=True,
-                                      env=env, cwd=ROOT, timeout=120)
-                outs.append((done.returncode, done.stdout, done.stderr))
-            self.assertEqual(outs[0], outs[1])
-            self.assertEqual("deny" in outs[0][1].decode(), event["tool_name"] == "Read")
+        self.assertEqual(out.split(), ["True", "False"])
 
 
 # ------------------------------------------------- what each start-up loads

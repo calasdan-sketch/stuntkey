@@ -20,6 +20,128 @@ import fnmatch
 import os
 import posixpath
 import re
+import time
+
+class TooMuchWork(Exception):
+    """A command took more checking than the hook allows (time or number of things
+    to look at). The hook then answers NO (deny), never "let it through"."""
+
+
+DEADLINE: list = [None]      # a time.monotonic() value while a check runs, else None (hook.check sets it)
+MAX_BRACE_GROUPS = 12        # `{a,b}` groups in one command before it is refused unexpanded
+MAX_MATCHES = 200            # most commands of one kind (find, cd, ls ...) looked at in one call
+
+
+def tick() -> None:
+    """Called between the steps of a loop over a command's parts."""
+    d = DEADLINE[0]
+    if d is not None and time.monotonic() > d:
+        raise TooMuchWork
+
+
+def cap(n: int) -> int:
+    """Fail closed when a command holds more of one kind of part than any
+    ordinary command does (a pathological one is refused, not examined)."""
+    if n > MAX_MATCHES:
+        raise TooMuchWork
+    return n
+
+
+_FOLD_LAST = [None, ""]     # the text last folded and its folded form (the same text is asked of many rules)
+ALL_LAZY: list = []          # every LazyRegex made (the tests check each hint against its pattern)
+
+
+def _fold(text: str) -> str:
+    """The text as the regex engine's ignore-case matching sees ASCII: casefold
+    (K Kelvin -> k, long s -> s) and the dotless i -> i."""
+    if _FOLD_LAST[0] is text:
+        return _FOLD_LAST[1]
+    folded = text.casefold().replace("\u0131", "i")
+    _FOLD_LAST[0] = text
+    _FOLD_LAST[1] = folded
+    return folded
+
+
+class LazyRegex:
+    """A pattern that is compiled the first time it is used, not when the module
+    loads. The hook starts a new Python for every tool call and has ~230 patterns;
+    an ordinary command touches a fraction of them, so compiling on first use
+    keeps the start-up short without any precompiled data to trust.
+
+    `hint` is an optional tuple of lower-case ASCII strings of which at least one
+    MUST appear (ignoring case) in any text the pattern matches; a text with none
+    of them cannot match, so it is answered "no match" without compiling or running
+    the pattern. Each hint is derived from the pattern by scripts/gen_hook_hints.py
+    and tests/test_r20_hook_qa.py re-derives and compares every one, so an edited
+    pattern with a stale hint fails the test run."""
+    __slots__ = ("pattern", "_flags", "_c", "hint")
+
+    def __init__(self, pattern: str, flags: int = 0, hint=None):
+        self.pattern = pattern
+        self._flags = flags
+        self._c = None
+        self.hint = hint
+        ALL_LAZY.append(self)
+
+    def _get(self):
+        c = self._c
+        if c is None:
+            c = self._c = re.compile(self.pattern, self._flags)
+        return c
+
+    def _possible(self, text) -> bool:
+        hint = self.hint
+        if hint is None or not isinstance(text, str):
+            return True
+        folded = _fold(text)
+        for h in hint:
+            if h in folded:
+                return True
+        return False
+
+    def search(self, text, *a, **k):
+        if not self._possible(text):
+            return None
+        return self._get().search(text, *a, **k)
+
+    def match(self, text, *a, **k):
+        if not self._possible(text):
+            return None
+        return self._get().match(text, *a, **k)
+
+    def fullmatch(self, text, *a, **k):
+        if not self._possible(text):
+            return None
+        return self._get().fullmatch(text, *a, **k)
+
+    def finditer(self, text, *a, **k):
+        if not self._possible(text):
+            return iter(())
+        return self._get().finditer(text, *a, **k)
+
+    def findall(self, text, *a, **k):
+        if not self._possible(text):
+            return []
+        return self._get().findall(text, *a, **k)
+
+    def sub(self, *a, **k):
+        return self._get().sub(*a, **k)
+
+    def subn(self, *a, **k):
+        return self._get().subn(*a, **k)
+
+    def split(self, *a, **k):
+        return self._get().split(*a, **k)
+
+    def __getattr__(self, name):          # flags, groups, groupindex, scanner
+        return getattr(self._get(), name)
+
+
+def lazy_re(pattern: str, flags: int = 0, hint=None) -> LazyRegex:
+    return LazyRegex(pattern, flags, hint)
+
+
+_rx = lazy_re
 
 UNKNOWN = "\x00"          # something bash works out at run time (a command substitution)
 BUILT = "\x01"            # ... and it is built by decoding / echoing / printing (base64 -d, printf)
@@ -27,22 +149,22 @@ MAX_VARIANTS = 12
 
 # ------------------------------------------------------------------ resolving
 
-_ANSI_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
-_ESC_RE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|([0-7]{1,3})|(.))", re.S)
+_ANSI_RE = _rx(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+_ESC_RE = _rx(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|([0-7]{1,3})|(.))", re.S)
 _ESC_MAP = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
             "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
-_PARAM_RE = re.compile(r"\$\{([^{}]*)\}")
+_PARAM_RE = _rx(r"\$\{([^{}]*)\}")
 _NAME = r"[A-Za-z_][A-Za-z0-9_]{0,60}"
-_NAMEONLY_RE = re.compile(r"(" + _NAME + r")\Z")
-_DEFAULT_RE = re.compile(r"(" + _NAME + r")(:?)([-=+?])(.*)\Z", re.S)
-_SLICE_RE = re.compile(r"(" + _NAME + r"):\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\Z")
-_ECHO_SUB_RE = re.compile(r"\$\(\s*(?:echo|printf)\s+(?:-[neE]+\s+)?(?:%s\s+|%b\s+)?"
-                          r"(?:'([^'`$()]{0,200})'|\"([^\"`$()]{0,200})\"|([^\s'\"`$()|;&<>]{1,200}))\s*\)")
-_EMPTY_SUB_RE = re.compile(r"\$\(\s*(?::|true|false)?\s*\)|`\s*(?::|true|false)?\s*`")
-_SUB_RE = re.compile(r"\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`")
-_SPECIAL_RE = re.compile(r"\$(?:[0-9#?$!-]|\{[0-9#?$!-]\})")
+_NAMEONLY_RE = _rx(r"(" + _NAME + r")\Z")
+_DEFAULT_RE = _rx(r"(" + _NAME + r")(:?)([-=+?])(.*)\Z", re.S)
+_SLICE_RE = _rx(r"(" + _NAME + r"):\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\Z")
+_ECHO_SUB_RE = _rx(r"\$\(\s*(?:echo|printf)\s+(?:-[neE]+\s+)?(?:%s\s+|%b\s+)?"
+                          r"(?:'([^'`$()]{0,200})'|\"([^\"`$()]{0,200})\"|([^\s'\"`$()|;&<>]{1,200}))\s*\)", hint=('echo', 'printf'))
+_EMPTY_SUB_RE = _rx(r"\$\(\s*(?::|true|false)?\s*\)|`\s*(?::|true|false)?\s*`")
+_SUB_RE = _rx(r"\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`")
+_SPECIAL_RE = _rx(r"\$(?:[0-9#?$!-]|\{[0-9#?$!-]\})")
 # a command that builds a string: decode, print, reverse, cut up
-_BUILD_RE = re.compile(
+_BUILD_RE = _rx(
     r"(?:\$\(|`)\s*(?:[^|)`]{0,120}\|\s*)*(?:base64|base32|basenc|xxd|echo|printf|rev|tr|cut|sed|awk|"
     r"python[\d.]*|perl|ruby|node|php|openssl|iconv|basename|dirname|eval)\b")
 
@@ -163,7 +285,7 @@ def unescape(text: str) -> str:
     return re.sub(r"['\"`]", "", t)
 
 
-_BRACE_RE = re.compile(r"(?<![$\\])\{([^{}\s]*,[^{}\s]*)\}")
+_BRACE_RE = _rx(r"(?<![$\\])\{([^{}\s]*,[^{}\s]*)\}")
 
 
 def brace_variants(text: str, limit: int = 24) -> list:
@@ -171,6 +293,8 @@ def brace_variants(text: str, limit: int = 24) -> list:
     `limit` texts. [] when there is nothing to expand (or too much)."""
     if "{" not in text or "," not in text:
         return []
+    if len(_BRACE_RE.findall(text)) > MAX_BRACE_GROUPS:
+        raise TooMuchWork                   # {a,b}{c,d}... by the thousand: refused, not expanded
     out = [text]
     for _ in range(4):
         nxt = []
@@ -193,10 +317,10 @@ def brace_variants(text: str, limit: int = 24) -> list:
 
 # ------------------------------------------------- built-up strings in code
 
-_CHR_RE = re.compile(r"(?:\bchr|String\.fromCharCode|\bchr\.)\s*\(\s*(\d{2,3})\s*\)")
-_HEXLIT_RE = re.compile(r"""\b(?:bytes\.)?fromhex\(\s*['"]([0-9a-fA-F]{2,200})['"]\s*\)(?:\s*\.\s*decode\([^)]{0,30}\))?""")
-_JOIN_RE = re.compile(r"""['"]{2}\s*\.\s*join\s*\(\s*[\[(]([^\])\n]{1,300})[\])]\s*\)""")
-_PLUS_RES = tuple(re.compile(a + r"([^'\"\\\n]*)" + a + r"\s*\+\s*" + b + r"([^'\"\\\n]*)" + b)
+_CHR_RE = _rx(r"(?:\bchr|String\.fromCharCode|\bchr\.)\s*\(\s*(\d{2,3})\s*\)", hint=('chr', 'chr.', 'string.fromcharcode'))
+_HEXLIT_RE = _rx(r"""\b(?:bytes\.)?fromhex\(\s*['"]([0-9a-fA-F]{2,200})['"]\s*\)(?:\s*\.\s*decode\([^)]{0,30}\))?""", hint=('fromhex(',))
+_JOIN_RE = _rx(r"""['"]{2}\s*\.\s*join\s*\(\s*[\[(]([^\])\n]{1,300})[\])]\s*\)""", hint=('join',))
+_PLUS_RES = tuple(_rx(a + r"([^'\"\\\n]*)" + a + r"\s*\+\s*" + b + r"([^'\"\\\n]*)" + b)
                   for a in ("'", '"') for b in ("'", '"'))
 
 
@@ -254,25 +378,41 @@ def resolved(text: str) -> str:
 
 # --------------------------------------------------------- fail-closed checks
 
-_WORD_RE = re.compile(r"[^\s;&|()<>]+")
+_WORD_RE = _rx(r"[^\s;&|()<>]+")
 # a word that is (part of) a dotfile name and has something worked out at run time in it
-_DOT_UNKNOWN_RE = re.compile(r"(?:^|/)\.(?!\.?(?:/|\Z))[^/\x00\x01]*[\x00\x01]")
+_DOT_UNKNOWN_RE = _rx(r"(?:^|/)\.(?!\.?(?:/|\Z))[^/\x00\x01]*[\x00\x01]")
 READERS = (r"(?:cat|type|gc|Get-Content|more|less|head|tail|grep|egrep|fgrep|rg|ag|ack|sls|Select-String|"
            r"findstr|sed|awk|bat|nl|xxd|od|strings|base64|tac|cut|sort|uniq|cp|copy|xcopy|mv|move|scp|"
            r"curl|source|python[\d.]*|node|ruby|perl|php|powershell|pwsh|rev|fold|tr|tee|paste|diff|cmp|"
-           r"zip|tar|7z|rsync|scp|sftp|wc|md5sum|sha\d*sum|openssl|vi|vim|nano|emacs|code)")
-_READER_RE = re.compile(r"(?:^|[\s;&|(`'\"])(?:[\w.~$:\-]*[/\\])?" + READERS + r"(?![\w-])|(?:^|[\s;&|(`'\"])\.\s", re.I)
-_LOOP_RE = re.compile(r"\bxargs\b|\bparallel\b|\bwhile\b[^;\n]*\bread\b|\bfor\b[ \t]+\w+[ \t]+in\b|\bfind\b[^\n;&|]*-exec\b", re.I)
-_LISTS_DOT_RE = re.compile(
+           r"zip|tar|7z|rsync|scp|sftp|openssl|vi|vim|nano|emacs|code)")
+# (a lone `.` is the `source` command only where a command starts: `find . -name x` is not a reader)
+_READER_RE = _rx(r"(?:^|[\s;&|(`'\"])(?:[\w.~$:\-]*[/\\])?" + READERS + r"(?![\w-])|(?:^|[;&|(\n`])[ \t]*\.[ \t]", re.I)
+_LOOP_RE = _rx(r"\bxargs\b|\bparallel\b|\bwhile\b[^;\n]*\bread\b|\bfor\b[ \t]+\w+[ \t]+in\b|\bfind\b[^\n;&|]*-exec\b", re.I, hint=('-exec', 'for', 'parallel', 'while', 'xargs'))
+_LISTS_DOT_RE = _rx(
     r"\bls\b[^|;&\n]*[ \t]-[A-Za-z]*[aA][A-Za-z]*|\bls\b[^|;&\n]*[ \t]\.[*?]|"
     r"\b(?:compgen|dir)[ \t]+-[a-zA-Z]*[fa]\b|\bfind\b[^|;&\n]*-i?name[ \t]+['\"]?\.[^|;&\n]*|\bshopt[ \t]+-s[ \t]+dotglob|\bGet-ChildItem\b[^|;&\n]*-Force|\bgci\b[^|;&\n]*-Force", re.I)
-_PIPE_NAME_RE = re.compile(r"\|[ \t]*(?:grep|egrep|fgrep|rg|awk|sed|findstr|Select-String|sls|where)\b[^|;&\n]{0,80}\benv\b", re.I)
-_OPEN_BUILT_RE = re.compile(
-    r"\b(?:open|read_text|read_bytes|readFileSync|readFile|file_get_contents|fopen|File\.read|IO\.read|"
-    r"Path)\s*\(\s*(?:[^)\n]{0,100}?)(?:\bchr\s*\(|fromhex|b64decode|\bdecode\s*\(|\[\s*::\s*-1\s*\]|"
-    r"\.join\s*\(|['\"]\s*\+|\+\s*['\"]|\.format\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|"
-    r"\bgetattr\s*\(|\bcompile\s*\(|%\s*\()", re.I)
-_INLINE_CODE_RE = re.compile(
+_PIPE_NAME_RE = _rx(r"\|[ \t]*(?:grep|egrep|fgrep|rg|awk|sed|findstr|Select-String|sls|where)\b[^|;&\n]{0,80}\benv\b", re.I, hint=('env',))
+# an open/read call and the start of what it is given
+_OPEN_CALL_RE = _rx(r"\b(?:open|read_text|read_bytes|readFileSync|readFile|file_get_contents|fopen|File\.read|IO\.read|Path)\s*\(\s*([^)\n]{0,160})", re.I, hint=('file.read', 'file_get_contents', 'fopen', 'io.read', 'open', 'path', 'read_bytes', 'read_text', 'readfile', 'readfilesync'))
+# a file name decoded, reversed or spelled by character codes: nothing but an attempt to hide it
+_NAME_DECODED_RE = _rx(r"\bchr\s*\(|fromhex|b64decode|\bdecode\s*\(|\[\s*::\s*-1\s*\]|['\"]\s*\.\s*join\s*\(|"
+                       r"fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|\bgetattr\s*\(|\bcompile\s*\(", re.I)
+# a file name put together from pieces: only a worry when a piece looks like part of `.env`
+_NAME_JOINED_RE = _rx(r"['\"]\s*\+|\+\s*['\"]|\.join\s*\(|\.format\s*\(|%\s*[(\w'\"]|\bf['\"]", re.I)
+_QUOTED_BIT_RE = _rx(r"'([^'\n]{1,6})'|" + r'"([^"\n]{1,6})"')
+_ENV_BITS = frozenset(".env"[i:j] for i in range(5) for j in range(i + 1, 6)) | {"rc", "envrc", ".envrc"}
+
+
+def _has_env_fragment(args: str) -> bool:
+    """A short quoted piece of the file name that is part of `.env` (`'.e'`, `'nv'`, `'env'`)."""
+    args = args.replace("\\", "")                         # code inside a quoted string: \".en\"
+    pieces = [a or b for a, b in _QUOTED_BIT_RE.findall(args)]
+    if "join(" in args:
+        pieces = [p for p in pieces if p != "."]           # os.path.join('.', name): the usual folder
+    return any(p.lower() in _ENV_BITS for p in pieces)
+
+
+_INLINE_CODE_RE = _rx(
     r"\b(?:python[\d.]*|py|node|deno|bun|ruby|perl|php)(?:\.exe)?\b[^\n;&|]{0,80}[ \t]-[A-Za-z]*[cepr]\b|"
     r"\b(?:python[\d.]*|py|node|ruby|perl|php)(?:\.exe)?\b[^\n]{0,40}<<", re.I)
 
@@ -294,7 +434,37 @@ def built_name_for_reader(res: str) -> bool:
     or printing: `cat $(echo LmVudg== | base64 -d)`."""
     if BUILT not in res or not _READER_RE.search(res):
         return False
-    return any(BUILT in w and not re.match(_NAME + r"=", w) for w in words(res))
+    return any(BUILT in w and not re.match(_NAME + r"=", w) and could_be_env_name(w) for w in words(res))
+
+
+# names a worked-out-at-run-time word is tried against (the real ones in a folder are checked too, by the caller)
+_ENV_SHAPES = (".env", ".envrc", ".env.local", ".env.production", ".env.development", ".env.test", ".env.staging",
+               "prod.env", "dev.env", "local.env", "staging.env", "test.env", "production.env")
+
+
+def could_be_env_name(word: str) -> bool:
+    """Could the part of `word` after its last `/` - where something only worked out
+    at run time stands for any text - be the name of a .env file? `$(x)` and `.e$(x)nv`
+    could; `config.json` or `$(basename $PWD).tgz` cannot."""
+    comp = word.strip("'\"").rsplit("/", 1)[-1]
+    if UNKNOWN not in comp and BUILT not in comp:
+        return False                         # the name is all there: the ordinary rules read it
+    pat = re.sub("[\x00\x01]+", "*", comp)
+    try:
+        return any(fnmatch.fnmatchcase(n, pat) for n in _ENV_SHAPES)
+    except re.error:
+        return True
+
+
+_CONSUMER_RE = _rx(r"\bxargs\b|\bparallel\b|-exec(?:dir)?\b|-ok(?:dir)?\b|\bdo\b|\bwhile\b[^;\n]{0,80}\bread\b", re.I)
+
+
+def _reader_after_consumer(text: str) -> bool:
+    """Is a command that reads files what `xargs`, `-exec`, `parallel` or a loop body
+    runs? (`ls -a | grep x | xargs cat` yes; `... | xargs rm` and `... | xargs echo` no:
+    the grep there reads the LIST of names, not the files.)"""
+    m = _CONSUMER_RE.search(text)
+    return bool(m and _READER_RE.search(text, m.end() - 1))
 
 
 def listed_dotfiles_into_reader(text: str) -> bool:
@@ -304,18 +474,28 @@ def listed_dotfiles_into_reader(text: str) -> bool:
     if not _READER_RE.search(text):
         return False
     if _LOOP_RE.search(text) and _LISTS_DOT_RE.search(text):
-        return True
+        return _reader_after_consumer(text)
     if re.search(r"\bxargs\b|\bparallel\b", text, re.I) and _PIPE_NAME_RE.search(text):
-        return True
+        return _reader_after_consumer(text)
     if re.search(r"\bwhile\b[^;\n]*\bread\b", text, re.I) and _PIPE_NAME_RE.search(text):
-        return True
+        return _reader_after_consumer(text)
     return False
 
 
 def built_open(text: str) -> bool:
     """Inline code (`python3 -c`, `node -e` ...) that opens a file whose name
     it builds as it runs (the file name is chr(46) plus a string)."""
-    return bool(_INLINE_CODE_RE.search(text) and _OPEN_BUILT_RE.search(text))
+    if not _INLINE_CODE_RE.search(text):
+        return False
+    for k, m in enumerate(_OPEN_CALL_RE.finditer(text)):
+        tick()
+        cap(k)
+        args = m.group(1)
+        if _NAME_DECODED_RE.search(args):
+            return True
+        if _NAME_JOINED_RE.search(args) and _has_env_fragment(args):
+            return True
+    return False
 
 
 def wild_env_words(res: str, env_names) -> list:
@@ -339,16 +519,46 @@ def wild_env_words(res: str, env_names) -> list:
     return out
 
 
-def candidate_dirs(res: str, cwd: str, extra_words=()) -> tuple:
+_CD_RE = _rx(r"(?:^|[;&|(\n])[ \t]*(?:cd|pushd|Set-Location|sl)[ \t]+([^\s;&|()]+)")
+
+
+# a `cd` whose target is worked out, but only to somewhere above the working folder or the
+# working folder itself: the top of the repository, `pwd`
+_BOUNDED_CD_RE = _rx(r"""(?:^|[;&|(\n])[ \t]*(?:cd|pushd|Set-Location|sl)[ \t]+["']?\$\((?:git[ \t]+rev-parse[ \t]+--show-toplevel|"""
+                     r"""pwd)\)["']?""", re.I, hint=('--show-toplevel', 'pwd'))
+
+
+def _ancestors(path: str) -> list:
+    out = []
+    p = path
+    while p and p not in out:
+        out.append(p)
+        parent = posixpath.dirname(p.rstrip("/")) or ("/" if p.startswith("/") else "")
+        if parent == p:
+            break
+        p = parent
+    return out
+
+
+def candidate_dirs(res: str, cwd: str, extra_words=(), raw: str = "") -> tuple:
     """(folders a command may look in, unsure). The working folder; the folder
     of each `cd X`; the folder part of each given word. `unsure` is True when a
-    `cd` target cannot be worked out (the caller then fails closed)."""
+    `cd` target cannot be worked out (the caller then fails closed). A target that
+    is worked out but bounded (`cd "$(git rev-parse --show-toplevel)"`) adds the
+    folders above the working folder instead of making the answer "unsure"."""
     dirs = [cwd]
     unsure = False
-    for m in re.finditer(r"(?:^|[;&|(\n])[ \t]*(?:cd|pushd|Set-Location|sl)[ \t]+([^\s;&|()]+)", res):
+    bounded = len(_BOUNDED_CD_RE.findall(raw)) if raw else 0
+    for m in _CD_RE.finditer(res):
+        tick()
+        cap(len(dirs))
         target = m.group(1).strip("'\"")
         if UNKNOWN in target or BUILT in target:
-            unsure = True
+            if bounded > 0:
+                bounded -= 1
+                dirs.extend(_ancestors(cwd))
+            else:
+                unsure = True
             continue
         dirs.append(_join(cwd, target))
     for w in extra_words:
@@ -378,14 +588,17 @@ def any_dir_has_env(dirs, is_env_name) -> bool:
 
 # ------------------------------------------------ the home folder and the store
 
-_RECURSIVE_RE = re.compile(
+_RECURSIVE_RE = _rx(
     r"(?:^|[\s;&|(`])(?:[\w.~$:\-]*[/\\])?(?P<cmd>grep|egrep|fgrep|rg|ag|ack|ls|dir|tree|find|fd|du|"
     r"Get-ChildItem|gci|Select-String|sls)(?![\w-])(?P<rest>[^\n;&|]*)", re.I)
-_RECURSE_FLAG_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z]*[rRSd]+[A-Za-z]*|--recursive|-Recurse|--dereference-recursive)(?=\s|$)")
+_RECURSE_FLAG_RE = _rx(r"(?:^|\s)(?:-[A-Za-z]*[rRSd]+[A-Za-z]*|--recursive|-Recurse|--dereference-recursive)(?=\s|$)")
 _ALWAYS_RECURSIVE = frozenset({"rg", "ag", "ack", "tree"})
 
 
-def _is_recursive(cmd: str, rest: str, whole: str) -> bool:
+_EXEC_RE = _rx(r"-exec|-ok\b|xargs|-fprint|--exec|\s-x\b", re.I)
+
+
+def _is_recursive(cmd: str, rest: str, runs_something: bool) -> bool:
     """Does this command, as written, go through a folder and everything under
     it AND show (or hand on) what is in the files? `find` and `fd` only list
     names unless they run something on what they found."""
@@ -399,7 +612,7 @@ def _is_recursive(cmd: str, rest: str, whole: str) -> bool:
     if cmd in ("get-childitem", "gci", "select-string", "sls"):
         return any(f.lower().startswith("-recurse") for f in flags)
     if cmd in ("find", "fd"):
-        return bool(re.search(r"-exec|-ok\b|xargs|-fprint|--exec|\s-x\b", whole, re.I))
+        return runs_something
     return False
 
 
@@ -408,7 +621,20 @@ def store_dirs(home: str) -> list:
             os.path.join(home, ".config", "stuntkey"), os.path.join(home, ".config", "oathkey")]
 
 
+_REAL_CACHE: dict = {}
+
+
 def _real(p: str, cwd: str) -> str | None:
+    key = (p, cwd)
+    if key in _REAL_CACHE:
+        return _REAL_CACHE[key]
+    if len(_REAL_CACHE) > 2000:
+        _REAL_CACHE.clear()  # one hook run is one process; this only bounds a long test session
+    _REAL_CACHE[key] = out = _real_uncached(p, cwd)
+    return out
+
+
+def _real_uncached(p: str, cwd: str) -> str | None:
     try:
         p = os.path.expandvars(os.path.expanduser(p))
         if not os.path.isabs(p):
@@ -429,6 +655,7 @@ def store_access(res: str, cwd: str, home: str) -> str | None:
     commands that search a folder from the top (grep -r, rg, ls -R, find).
     Words are taken from the RESOLVED text (UNKNOWN marks in them count as
     'cannot tell': refused under the home folder)."""
+    _REAL_CACHE.clear()  # files can change between two hook calls (tests, long sessions)
     stores = [os.path.normcase(os.path.realpath(s)) for s in store_dirs(home)]
     realhome = os.path.normcase(os.path.realpath(home))
     seen = 0
@@ -469,18 +696,24 @@ def store_access(res: str, cwd: str, home: str) -> str | None:
                 except re.error:
                     pass
     bases = [cwd or os.getcwd()]
-    for m in re.finditer(r"(?:^|[;&|(\n])[ \t]*(?:cd|pushd|Set-Location|sl)[ \t]+([^\s;&|()]+)", res):
+    for m in _CD_RE.finditer(res):
+        tick()
+        cap(len(bases))
         target = m.group(1).strip("'\"")
         if UNKNOWN not in target and BUILT not in target:
             bases.append(_real(target, bases[0]) or bases[0])
+    runs_something = bool(_EXEC_RE.search(res))     # once for the whole command, not once per `find`
+    seen_cmds = 0
     for m in _RECURSIVE_RE.finditer(res):
+        tick()
         cmd = m.group("cmd").lower()
         rest = m.group("rest")
         if re.search(r"--exclude-dir[= ]\S*(?:stunt|oath|\.\*)", rest, re.I):
             continue
-        recursive = _is_recursive(cmd, rest, res)
+        recursive = _is_recursive(cmd, rest, runs_something)
         if not recursive:
             continue
+        seen_cmds = cap(seen_cmds + 1)
         args = [a.strip("'\"") for a in words(rest) if not a.startswith("-")]
         if cmd in ("grep", "egrep", "fgrep", "rg", "ag", "ack", "sls", "select-string"):
             args = args[1:]                 # the first one is the pattern
