@@ -1221,6 +1221,9 @@ def _main(argv: list[str] | None = None) -> int:
         migrate_mod.copy_home()
         from . import hook as hook_mod
         return hook_mod.cmd_check()
+    if len(raw) == 2 and raw[0] == "agent-hook" and raw[1] in ("codex", "cursor", "gemini", "copilot"):
+        from . import adapters        # round 16: the hook for another coding agent (no parser built)
+        return adapters.cmd_agent_hook(raw[1])
     if len(raw) == 1 and raw[0] == "--version":
         # same words argparse prints for --version, without building the parser
         sys.stdout.write(f"stuntkey {__version__}\n")
@@ -1286,6 +1289,10 @@ def _main(argv: list[str] | None = None) -> int:
             return 1
     if args.cmd == "hook":
         # before the recipes load: the hook's stdout must hold only its answer
+        if getattr(args, "agent", None) not in (None, "claude") and args.hook_cmd == "install":
+            from . import adapters
+            return adapters.install(args.agent, "project" if args.project else "user",
+                                    getattr(args, "dry_run", False), getattr(args, "experimental", False))
         from . import hook as hook_mod
         return hook_mod.cmd_hook(args)
     if args.cmd == "scan":

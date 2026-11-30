@@ -35,6 +35,36 @@ def mint_parser(sub) -> None:
     mp.add_argument("service", help="A service whose recipe has a \"mint\" block.")
 
 
+def _round16_parsers(sub) -> None:
+    """canary, exec, gen-secret, audit-token, agent-hook, and `hook install --agent`
+    (handlers: proxy.dispatch for the first four, adapters for the last two)."""
+    import argparse
+    ca = sub.add_parser("canary", help="Plant decoy keys and see if anything uses them.")
+    ca.add_argument("canary_args", nargs=argparse.REMAINDER, metavar="plant FILE | status | forget")
+    ex = sub.add_parser("exec", help="Run a command with NAME=ref://service resolved first.",
+                        usage="stuntkey exec NAME=ref://service [...] -- COMMAND [ARGS]")
+    ex.add_argument("exec_args", nargs=argparse.REMAINDER)
+    gs = sub.add_parser("gen-secret", help="Make a random secret and show it once (terminal only).")
+    gs.add_argument("--bytes", type=int, default=32)
+    gs.add_argument("--store", default=None, metavar="SERVICE",
+                    help="Save it for this service instead of showing it.")
+    at = sub.add_parser("audit-token", help="What could a stored key of this kind do? (offline)")
+    at.add_argument("service")
+    ah = sub.add_parser("agent-hook", help=argparse.SUPPRESS)
+    ah.add_argument("agent", choices=["codex", "cursor", "gemini", "copilot"])
+    hook = sub.choices.get("hook")
+    inst = None
+    for act in getattr(hook, "_actions", []):
+        inst = (getattr(act, "choices", None) or {}).get("install") or inst
+    if inst is not None:
+        inst.add_argument("--agent", default=None, choices=["claude", "codex", "cursor", "gemini", "copilot"],
+                          help="Install for another coding agent (default: Claude Code).")
+        inst.add_argument("--experimental", action="store_true",
+                          help="Allow an adapter whose docs could not be verified (cursor, copilot).")
+        inst.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help="With --agent: show the change and write nothing.")
+
+
 def proxy_parsers(sub) -> None:
     import argparse
     pr = sub.add_parser("proxy", help="Run a program with AI base URLs pointing at a "
@@ -88,4 +118,9 @@ def proxy_parsers(sub) -> None:
                                 "until `stuntkey resume`.")
     sub.add_parser("resume", help="Undo `stuntkey stop` (asks you first).")
     po = sub.add_parser("policy", help="Show or approve the route policy (stuntkey.policy).")
-    po.add_argument("policy_cmd", choices=["show", "approve"])
+    po.add_argument("policy_cmd", choices=["show", "approve", "validate", "dry-run", "forget"])
+    po.add_argument("--last", type=int, default=50, metavar="N",
+                    help="dry-run: replay the last N activity entries (default 50).")
+    po.add_argument("--file", default=None, metavar="FILE",
+                    help="validate: check this file instead of ./.stuntkey/policy.json.")
+    _round16_parsers(sub)
