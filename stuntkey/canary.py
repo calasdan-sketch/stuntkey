@@ -17,16 +17,19 @@ protection may flag the planted file: that is expected, keep it out of commits.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import time
 import urllib.parse
 
 STATE = "canary.json"
 HITS = "canary-hits.jsonl"
+MAX_HITS_BYTES = 1_000_000
 BEGIN = "# --- stuntkey:canary:begin ---"
 END = "# --- stuntkey:canary:end ---"
 _ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -82,9 +85,89 @@ def _save(home: str, doc: dict) -> None:
     _cache.clear()
 
 
+_ZERO_WIDTH = re.compile("[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+_ESCAPES = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_SPLITTERS = re.compile(r"[\"'`\\+]")
+_B64_RUN = re.compile(r"[A-Za-z0-9+/_-]{20,}={0,2}")
+_HEX_RUN = re.compile(r"(?:[0-9a-fA-F]{2}){16,}")
+MAX_SCAN = 64 * 1024 * 1024          # a text longer than this is read in full too, up to here
+MAX_DECODE = 8 * 1024 * 1024         # bytes of base64 / hex decoded per text, all runs together
+MAX_RUNS = 400
+
+
+def _unescape(m) -> str:
+    return chr(int(m.group(1) or m.group(2), 16))
+
+
+def _fold(text: str) -> str:
+    """The text with the usual disguises undone: full-width and other compatibility forms,
+    zero-width and soft-hyphen characters, \\uXXXX and \\xXX escapes, and the quotes, `+`
+    and backslashes people put between the pieces of a split string."""
+    if not text.isascii():
+        import unicodedata
+        text = unicodedata.normalize("NFKC", text)
+        text = _ZERO_WIDTH.sub("", text)
+    if "\\" in text:
+        text = _ESCAPES.sub(_unescape, text)
+    return _SPLITTERS.sub("", text)
+
+
+def _hit_in(blob: str, salt: str, known: dict, shapes: set, seen: set) -> bool:
+    for w in _WORD.findall(blob):
+        if w in seen:
+            continue
+        seen.add(w)
+        if _fp(salt, w) in known or _fp(salt, w.lower()) in known:
+            return True
+    if shapes:
+        low = blob.lower()
+        for pre, n in shapes:
+            i, tries = low.find(pre), 0
+            while i >= 0 and tries < 500:
+                cand = blob[i:i + n]
+                if len(cand) == n and (_fp(salt, cand) in known or _fp(salt, cand.lower()) in known):
+                    return True
+                i, tries = low.find(pre, i + 1), tries + 1
+    return False
+
+
+def _decoded_views(blob: str, budget: list):
+    """Text found by decoding the base64 and hex runs of `blob` (at the four starting offsets)."""
+    runs = 0
+    for m in _B64_RUN.finditer(blob):
+        runs += 1
+        if runs > MAX_RUNS or budget[0] <= 0:
+            break
+        run = m.group(0)[:max(budget[0], 0) + 8].rstrip("=").replace("-", "+").replace("_", "/")
+        for off in range(4):
+            piece = run[off:]
+            rem = len(piece) % 4
+            piece = piece[:-1] if rem == 1 else piece + "=" * (4 - rem) if rem else piece
+            if len(piece) < 16:
+                continue
+            budget[0] -= len(piece)
+            try:
+                yield base64.b64decode(piece).decode("latin-1")
+            except (ValueError, TypeError):
+                pass
+    runs = 0
+    for m in _HEX_RUN.finditer(blob):
+        runs += 1
+        if runs > MAX_RUNS or budget[0] <= 0:
+            break
+        run = m.group(0)[:max(budget[0], 0) // 2 * 2 + 2]
+        budget[0] -= len(run)
+        try:
+            yield bytes.fromhex(run).decode("latin-1")
+        except ValueError:
+            pass
+
+
 def is_canary(text, home: str | None = None) -> bool:
-    """Does `text` hold a planted fake key (plain, or URL-encoded)? False fast when
-    nothing is planted."""
+    """Does `text` hold a planted fake key: as it is, in either case, URL-encoded (twice),
+    base64 or hex, split by quotes or `+`, with zero-width characters or escapes in it, in
+    full-width letters? False fast when nothing is planted. (A key split over two separate
+    fields, or any other cipher, is not found: a canary is a tripwire, not a guarantee.)"""
     if not text:
         return False
     doc = _state(_home(home))
@@ -93,14 +176,34 @@ def is_canary(text, home: str | None = None) -> bool:
     if isinstance(text, (bytes, bytearray)):
         text = bytes(text).decode("latin-1")
     salt, known = doc.get("salt", ""), doc["tokens"]
-    seen = set()
-    for blob in (text[:2_000_000], urllib.parse.unquote(text[:2_000_000])):
-        for w in _WORD.findall(blob):
-            if w in seen:
-                continue
-            seen.add(w)
-            if _fp(salt, w) in known:
+    shapes = {(v["pre"].lower(), v["len"]) for v in known.values()
+              if isinstance(v, dict) and isinstance(v.get("pre"), str) and isinstance(v.get("len"), int)
+              and 8 <= v["len"] <= 400}
+    text = text[:MAX_SCAN]
+    seen: set = set()
+    views, last = [], None
+    t1 = urllib.parse.unquote(text) if "%" in text else text
+    t2 = urllib.parse.unquote(t1) if "%" in t1 else t1
+    for blob in (text, t1, t2):
+        if blob is not last:
+            views.append(blob)
+        last = blob
+    folded = []
+    for blob in views:
+        f = _fold(blob)
+        if f != blob:
+            folded.append(f)
+    budget = [MAX_DECODE]
+    for blob in views + folded:
+        if _hit_in(blob, salt, known, shapes, seen):
+            return True
+    for blob in folded[-1:] + views[-1:]:
+        for dec in _decoded_views(blob, budget):
+            if _hit_in(dec, salt, known, shapes, seen) or _hit_in(_fold(dec), salt, known, shapes, seen):
                 return True
+            for dec2 in _decoded_views(dec, budget):
+                if _hit_in(dec2, salt, known, shapes, seen):
+                    return True
     return False
 
 
@@ -121,8 +224,10 @@ def check_and_report(text, where: str, home: str | None = None, audit=None,
             notify(home, f"A planted canary key showed up in {where}. Something read a decoy "
                          "key and used or repeated it. See `stuntkey canary status`.")
         os.makedirs(home, exist_ok=True)
-        with open(os.path.join(home, HITS), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"at": int(time.time()), "where": str(where)[:60]}) + "\n")
+        hits = os.path.join(home, HITS)
+        if not os.path.exists(hits) or os.path.getsize(hits) < MAX_HITS_BYTES:   # a loop must not fill the disk
+            with open(hits, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": int(time.time()), "where": str(where)[:60]}) + "\n")
     except Exception:
         pass
     if audit is not None:
@@ -155,13 +260,23 @@ def plant(path: str, services=None, home: str | None = None, dry_run: bool = Fal
     if os.path.islink(path):
         out.write(f"{path} is a link; choose the real file.\n")
         return 1
-    if os.path.commonpath([path, os.path.abspath(home)]) == os.path.abspath(home):
-        out.write("Not inside StuntKey's own folder.\n")
-        return 1
+    for p in {path, os.path.realpath(path)}:         # a folder link that leads into our own folder counts
+        for h in {os.path.abspath(home), os.path.realpath(home)}:
+            try:
+                inside = os.path.commonpath([os.path.normcase(p), os.path.normcase(h)]) == os.path.normcase(h)
+            except ValueError:                        # another drive
+                inside = False
+            if inside:
+                out.write("Not inside StuntKey's own folder.\n")
+                return 1
     old = ""
-    if os.path.exists(path):
+    existed = os.path.lexists(path)
+    if existed:
+        if not os.path.isfile(path):
+            out.write(f"{path} is not a plain file.\n")
+            return 1
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", newline="") as f:
                 old = f.read()
         except (OSError, UnicodeDecodeError):
             out.write(f"{path} cannot be read as text.\n")
@@ -181,9 +296,13 @@ def plant(path: str, services=None, home: str | None = None, dry_run: bool = Fal
         var, make = SHAPES[s]
         tok = make()
         lines.append(f"{var}={tok}")
-        planted[_fp(doc["salt"], tok)] = {"service": s, "file": path, "at": int(time.time())}
+        info = {"service": s, "file": path, "at": int(time.time()), "pre": tok[:6], "len": len(tok),
+                "nl": bool(old and not old.endswith("\n")), "created": not existed}
+        planted[_fp(doc["salt"], tok)] = info
+        planted[_fp(doc["salt"], tok.lower())] = dict(info, ci=True)     # the same key in any letter case
     lines.append(END)
-    block = ("\n" if old and not old.endswith("\n") else "") + "\n".join(lines) + "\n"
+    eol = "\r\n" if "\r\n" in old else "\n"
+    block = (eol if old and not old.endswith("\n") else "") + eol.join(lines) + eol
     if dry_run:
         out.write(f"Would append to {path}:\n" + re.sub(r"=\S+", "=<fake key>", block))
         return 0
@@ -191,8 +310,20 @@ def plant(path: str, services=None, home: str | None = None, dry_run: bool = Fal
         import shutil
         shutil.copy2(path, f"{path}.stuntkey-bak-{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(block)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        out.write(f"{path} could not be opened for writing (is it a link or not a plain file?).\n")
+        return 1
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            out.write(f"{path} is not a plain file.\n")
+            return 1
+        with os.fdopen(fd, "ab", closefd=False) as f:
+            f.write(block.encode("utf-8"))
+    finally:
+        os.close(fd)
     doc["tokens"].update(planted)
     _save(home, doc)
     out.write(f"Planted {len(names)} decoy keys ({', '.join(names)}) in {path}. Keep this file "
@@ -210,7 +341,7 @@ def status(home: str | None = None) -> dict:
     except (OSError, ValueError):
         pass
     return {"planted": [{"service": v.get("service"), "file": v.get("file"), "at": v.get("at")}
-                        for v in (doc.get("tokens") or {}).values()],
+                        for v in (doc.get("tokens") or {}).values() if isinstance(v, dict) and not v.get("ci")],
             "hits": hits}
 
 
@@ -220,16 +351,31 @@ def forget(home: str | None = None, out=None) -> int:
     out = out or sys.stdout
     home = _home(home)
     doc = _state(home)
-    files = {v.get("file") for v in (doc.get("tokens") or {}).values() if v.get("file")}
+    vals = [v for v in (doc.get("tokens") or {}).values() if isinstance(v, dict) and v.get("file")]
+    files = {v["file"] for v in vals}
     for p in files:
+        lead = any(v.get("nl") for v in vals if v["file"] == p)
+        made = any(v.get("created") for v in vals if v["file"] == p)
         try:
-            with open(p, encoding="utf-8") as f:
-                t = f.read()
-            t2 = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", "", t, flags=re.S)
-            if t2 != t:
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(t2)
-        except OSError:
+            if os.path.islink(p) or not os.path.isfile(p):
+                raise OSError("not a plain file")
+            fd = os.open(p, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a plain file")
+                with os.fdopen(fd, "r+b", closefd=False) as f:
+                    t = f.read().decode("utf-8")
+                    t2 = re.sub((r"\r?\n" if lead else "") + re.escape(BEGIN) + r".*?" + re.escape(END) + r"(?:\r?\n)?",
+                                "", t, flags=re.S)
+                    if t2 != t:
+                        f.seek(0)
+                        f.truncate()
+                        f.write(t2.encode("utf-8"))
+            finally:
+                os.close(fd)
+            if made and not t2:
+                os.unlink(p)
+        except (OSError, UnicodeDecodeError):
             out.write(f"Could not clean {p}; remove the stuntkey:canary block by hand.\n")
     try:
         os.unlink(os.path.join(home, STATE))
