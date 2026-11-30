@@ -43,6 +43,7 @@ import time
 AGENTS = ("claude", "codex", "cursor", "gemini", "copilot")
 EXPERIMENTAL = ("cursor", "copilot")
 MARK = "stuntkey agent-hook"
+MAX_CONFIG = 4_000_000
 STATUS = {
     "codex": "verified: https://learn.chatgpt.com/docs/hooks",
     "gemini": "verified (config path and built-in tool names are not on the page): "
@@ -102,7 +103,8 @@ def to_core(agent: str, p: dict) -> list:
     if agent == "codex":
         tn, ti = str(p.get("tool_name") or ""), p.get("tool_input") or {}
         if tn in ("Bash", "shell", "local_shell", "exec_command"):
-            out.append(_bash(ti.get("command") if isinstance(ti, dict) else ti, base["cwd"]))
+            out.append(_bash((ti.get("command") or ti.get("cmd") or ti.get("script")) if isinstance(ti, dict) else ti,
+                             base["cwd"]))
         elif tn == "apply_patch":
             body = ti.get("command") if isinstance(ti, dict) else ti
             for path, text in _patch_files(body) or [("", str(body))]:
@@ -113,7 +115,7 @@ def to_core(agent: str, p: dict) -> list:
     elif agent == "gemini":
         tn, ti = str(p.get("tool_name") or ""), p.get("tool_input") or {}
         ti = ti if isinstance(ti, dict) else {}
-        path = ti.get("file_path") or ti.get("absolute_path") or ti.get("path") or ""
+        path = ti.get("file_path") or ti.get("absolute_path") or ti.get("path") or ti.get("dir_path") or ""
         if tn == "run_shell_command":
             out.append(_bash(ti.get("command"), base["cwd"]))
         elif tn in ("read_file", "list_directory"):
@@ -226,16 +228,23 @@ def run(agent: str, stdin_text: str, check=None) -> tuple[str, str, int]:
         deny, why = core_decision(to_core(agent, p), check)
     except Exception:
         deny, why = True, "stuntkey could not read this call, so it was refused"
-    try:
-        _canary_check(stdin_text)
-    except Exception:
-        pass
+    if not deny:
+        # the translation may drop a field the agent sent: look at the raw payload too
+        try:
+            if _canary_check(stdin_text):
+                deny, why = True, CANARY_REASON
+        except Exception:
+            pass
     return render(agent, deny, why)
 
 
-def _canary_check(text: str) -> None:
+CANARY_REASON = ("That call uses a decoy key planted by stuntkey. Nothing real was exposed. "
+                 "Stop and tell the person; see `stuntkey canary status`.")
+
+
+def _canary_check(text: str) -> bool:
     from . import canary, caps
-    canary.check_and_report(text, "a hook payload", notify=caps.notice)
+    return bool(canary.check_and_report(text, "a hook payload", notify=caps.notice))
 
 
 def cmd_agent_hook(agent: str, stdin=None, out=None, err=None) -> int:
@@ -292,7 +301,7 @@ def _ours(h) -> bool:
     if not isinstance(h, dict):
         return False
     blob = json.dumps(h)
-    return MARK in blob or " agent-hook " in blob
+    return MARK in blob or (" agent-hook " in blob and "stuntkey" in blob.lower())
 
 
 def merge(doc: dict, want: dict) -> dict:
@@ -302,6 +311,8 @@ def merge(doc: dict, want: dict) -> dict:
         if k != "hooks":
             out.setdefault(k, v)
     hooks = out.setdefault("hooks", {})
+    if not isinstance(hooks, dict) or any(not isinstance(hooks.get(ev, []), list) for ev in want["hooks"]):
+        raise ValueError("the hooks part of this file is not in the shape the agent documents")
     for ev, groups in want["hooks"].items():
         kept = []
         for g in hooks.get(ev, []) if isinstance(hooks.get(ev), list) else []:
@@ -333,13 +344,23 @@ def install(agent: str, scope: str = "project", dry_run: bool = False,
         return 1
     path = config_path(agent, scope, home, cwd)
     old_text, doc = "", {}
-    if os.path.exists(path):
+    parent = os.path.dirname(path)
+    if scope != "user" and os.path.islink(parent):
+        out.write(f"{parent} is a link; not touching it.\n")
+        return 1
+    if os.path.lexists(path):
         if os.path.islink(path):
-            out.write(f"{path} is a link; not touching it.\n")
+            out.write(f"{path} is a link (or a broken one); not touching it.\n")
+            return 1
+        if not os.path.isfile(path):
+            out.write(f"{path} is not a plain file; not touching it.\n")
             return 1
         try:
             with open(path, encoding="utf-8-sig") as f:
-                old_text = f.read()
+                old_text = f.read(MAX_CONFIG + 1)
+            if len(old_text) > MAX_CONFIG:
+                out.write(f"{path} is too big to be a hook config; left alone.\n")
+                return 1
             doc = json.loads(old_text) if old_text.strip() else {}
             if not isinstance(doc, dict):
                 raise ValueError
@@ -347,7 +368,11 @@ def install(agent: str, scope: str = "project", dry_run: bool = False,
             out.write(f"{path} is not valid JSON, so it was left alone. Fix it or move it, "
                       "then run this again.\n")
             return 1
-    new = merge(doc, entry(agent, command or hook_command(agent)))
+    try:
+        new = merge(doc, entry(agent, command or hook_command(agent)))
+    except ValueError as e:
+        out.write(f"{path}: {e}, so it was left alone. Fix it or move it, then run this again.\n")
+        return 1
     new_text = json.dumps(new, indent=2) + "\n"
     if new == doc:
         out.write(f"Already installed in {path}; nothing changed.\n")
@@ -367,6 +392,11 @@ def install(agent: str, scope: str = "project", dry_run: bool = False,
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
+        if old_text:
+            try:
+                shutil.copymode(path, tmp)
+            except OSError:
+                pass
         os.replace(tmp, path)
     except BaseException:
         try:
