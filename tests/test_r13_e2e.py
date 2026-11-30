@@ -243,10 +243,9 @@ class HookContract(unittest.TestCase):
             r = self.check({"tool_name": "Read", "tool_input": {"file_path": p}})
             self.assertTrue(self.denied(r), (p, r.stdout, r.stderr))
 
-    @unittest.expectedFailure
     def test_a_list_where_a_path_belongs_is_still_checked(self):
-        # KNOWN GAP (round 13, reported to the lead): a path given as a list is
-        # allowed. Claude Code itself never sends one, so this is defence in depth.
+        # was a known gap (round 13): a path given as a list was allowed. Claude Code itself
+        # never sends one; fixed as defence in depth in the release dry run (2026-11-30).
         r = self.check({"tool_name": "Read", "tool_input": {"file_path": [".env"]}})
         self.assertTrue(self.denied(r))
 

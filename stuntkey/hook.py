@@ -1363,6 +1363,9 @@ def decide_mcp_paths(payload) -> str | None:
 
 
 def _strings(value) -> list[str]:
+    # a list where a path belongs (Claude Code never sends one) is checked item by item, not waved through
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if isinstance(v, str)]
     return [value] if isinstance(value, str) else []
 
 

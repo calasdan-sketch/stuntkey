@@ -2,6 +2,8 @@
 
 ## 0.9.8 - 2026-11-30
 
+Release dry run (same 0.9.8): the sdist now carries the data files, docs, packaging scripts and shim packages the tests read, so the release workflow's "run the tests from the sdist" step passes (four test modules failed there before; `tests/test_release_manifest_in.py` guards it). A path given to the hook as a list instead of a string is now checked item by item instead of waved through (was a known gap in `tests/test_r13_e2e.py`). One config-error test no longer depends on the length of the temp path.
+
 Round 15, UX and onboarding. An independent newcomer-journey review on Linux found ten problems; each is fixed with a test (`tests/test_r18_onboarding.py`). Local only, not yet published.
 
 Round 16, design and everyday use (same 0.9.8). A design review of stuntkey and its sister product found that three screens answered the same question in three different styles. They now share one small design system (`stuntkey/ui.py`, tested by `tests/test_r16_ui.py` with golden files in `tests/golden/`).

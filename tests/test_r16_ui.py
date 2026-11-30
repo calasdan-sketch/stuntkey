@@ -574,7 +574,7 @@ class ConfigValidate(unittest.TestCase):
             code = configcheck.cmd_config(argparse_ns(json=False), out=out, home=home,
                                           project=_isolation.mktemp())
         self.assertEqual(code, 1)
-        self.assertRegex(out.getvalue(), r"caps\.json, line 3")
+        self.assertRegex(out.getvalue(), r"caps\.json,\s+line 3")  # \s: a long temp path may wrap the line
 
     def test_project_policy_errors_come_with_lines(self):
         from stuntkey import configcheck
@@ -587,7 +587,7 @@ class ConfigValidate(unittest.TestCase):
             code = configcheck.cmd_config(argparse_ns(json=False), out=out, home=_isolation.mktemp(),
                                           project=proj)
         self.assertEqual(code, 1)
-        self.assertRegex(out.getvalue(), r"policy\.json, line 2")
+        self.assertRegex(out.getvalue(), r"policy\.json,\s+line 2")
 
     def test_nothing_to_check_is_not_an_error(self):
         from stuntkey import configcheck
