@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.8 - unreleased
+## 0.9.8 - 2026-11-30
 
 Round 15, UX and onboarding. An independent newcomer-journey review on Linux found ten problems; each is fixed with a test (`tests/test_r18_onboarding.py`). Local only, not yet published.
 
