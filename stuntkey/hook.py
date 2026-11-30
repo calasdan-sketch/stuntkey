@@ -48,6 +48,7 @@ import tempfile
 import time
 import urllib.parse
 
+from . import hooksec
 from . import logfacts
 from . import recipes as recipes_mod
 
@@ -143,6 +144,11 @@ WRITE_REASON = (
     "missing) - or, if capture is unavailable, tell the person to run: "
     "stuntkey connect <service>  (or edit the file yourself).")
 
+
+OVERSIZE_UNPARSED_REASON = (
+    "stuntkey blocked this because the call is larger than 4 MB and could not be read "
+    "as a whole, so the part in the middle could not be checked. Nothing was run. "
+    "Send it in smaller pieces, or ask the person to run it.")
 
 OVERSIZE_REASON = (
     "stuntkey blocked this because the command is {n} characters long, more than "
@@ -277,9 +283,14 @@ STEAL_RULES = (
                 r"[^\n;&|]{0,200}?\b(?:stuntkey|oathkey)\b", re.I),
      "remove, replace or change the installed stuntkey program (only the person may)"),
     _SETTINGS_WRITE_RULE,
-    (re.compile(_SAFE + r"secret-tool\s+(?:lookup|search)\b", re.I), "read the Linux keyring"),
-    (re.compile(_SAFE + r"security\s+(?:find-\w+-password|dump-keychain|export)\b", re.I),
+    # round 15: matched on the program's NAME, whatever folder is in front of it
+    # (`/usr/bin/secret-tool`, `./secret-tool`), and as a list of arguments in code
+    (re.compile(r"(?<![\w-])secret-tool\W{1,12}(?:lookup|search)\b", re.I), "read the Linux keyring"),
+    (re.compile(r"(?<![\w-])security\W{1,12}(?:find-\w+-password|dump-keychain|export)\b", re.I),
      "read the macOS keychain"),
+    (re.compile(r"org\.freedesktop\.[Ss]ecrets?\b|org\.kde\.[kK][wW]allet|org\.gnome\.keyring|"
+                r"\b(?:gdbus|dbus-send|busctl|qdbus\w*)\b[^\n;&|]{0,200}\b(?:[Ss]ecrets?[Ss]ervice|[Ww]allet)\b", re.I),
+     "read the Linux keyring through the desktop message bus"),
     (re.compile(r"(?<![\w-])cmdkey(?:\.exe)?(?![\w-])", re.I), "read Windows stored credentials"),
     (re.compile(r"\b(?:Get-Secret|Get-SecretInfo|Get-StoredCredential|Get-VaultCredential|PasswordVault|"
                 r"Cred(?:Read|Enumerate|ReadDomainCredentials|Backup|Unmarshal)\w*|CryptUnprotectData|"
@@ -309,13 +320,22 @@ STEAL_RULES = (
                 r"\b(?:exec|eval)\s*\(\s*(?:__import__\(\s*['\"]base64['\"]\s*\)|\b(?:base64|codecs|"
                 r"bytes\.fromhex|zlib\.decompress)\b)", re.I),
      "run code that is hidden (decoded only as it runs), which could read stored keys"),
-    (re.compile(_SAFE + r"(?:kwallet-query|gnome-keyring-query|keyring\s+(?:get|--list)|pass\s+show)\b", re.I),
+    (re.compile(r"(?<![\w-])(?:kwallet-query|gnome-keyring-query|keyring\s+(?:get|--list)|pass\s+show)\b", re.I),
      "read a password store"),
-    (re.compile(r"\b(?:import|from)\s+keyring\b|\bkeyring\.get_password\b", re.I), "read the keyring from code"),
+    (re.compile(r"\b(?:import|from)\s+(?:keyring|secretstorage)\b|\bkeyring\.get_password\b|\bsecretstorage\b|"
+                r"\bSecret\.(?:password_lookup|Service)\w*|\blibsecret\b|\bSecretService\b", re.I),
+     "read the keyring from code"),
     (re.compile(r"/proc/[\w$*{}/-]*/environ", re.I), "read another program's environment"),
     (re.compile(r"(?:^|[\s/\\~=:;&|(<>%])\.(?:stuntkey|oathkey)(?![\w])", re.I), "read stuntkey's own store"),
     (re.compile(r"consent\.key|agent-consent|\.safe\W*easy", re.I), "touch stuntkey's consent files"),
-    (re.compile(_SAFE + r"(?:pbpaste|wl-paste|Get-Clipboard|xclip\b[^\n;&|]*\s-(?:o\b|out\b)|xsel\b[^\n;&|]*\s(?:-o\b|--output\b))", re.I),
+    # round 15: the other places a store could be (XDG, macOS, Windows), and a listing filtered for it
+    (re.compile(r"(?:\.config|\.local[/\\]share|Library[/\\]Application Support|AppData[/\\](?:Roaming|Local))[/\\]+"
+                r"(?:stuntkey|oathkey)(?![\w-])", re.I), "read stuntkey's own store"),
+    (re.compile(r"\b(?:ls|dir|find|tree|compgen|fd|Get-ChildItem|gci)\b[^\n;&]{0,200}\|[ \t]*"
+                r"(?:grep|egrep|fgrep|rg|awk|sed|findstr|Select-String|sls)\b[^\n;&|]{0,60}"
+                r"(?:stunt|oathkey|safe.?easy)", re.I),
+     "look for stuntkey's own folder by name"),
+    (re.compile(r"(?<![\w-])(?:pbpaste|wl-paste|Get-Clipboard|xclip\b[^\n;&|]*\s-(?:o\b|out\b)|xsel\b[^\n;&|]*\s(?:-o\b|--output\b))", re.I),
      "read the clipboard"),
     (re.compile(r"\b(?:Windows\.Forms\.Clipboard|GetClipboardData|pyperclip|clipboard_get)\b", re.I),
      "read the clipboard from code"),
@@ -330,10 +350,10 @@ STEAL_RULES = (
 # `busybox env`, `/usr/bin/env`, `FOO=1 env`)
 _WRAPPERS = (r"(?:(?:sudo|doas|nohup|command|builtin|busybox|exec|time|nice|ionice|stdbuf|xargs|nsenter|chroot)"
              r"(?:[ \t]+-{1,2}[\w=.:-]+(?:[ \t]+(?!env\b)\w+)?){0,8}[ \t]+|\w+=\S*[ \t]+|"
-             r"env(?:\.exe)?(?:[ \t]+(?:-{1,2}[\w=.:-]+(?:[ \t]+(?!env\b)\w+)?|\w+=\S*)){0,8}[ \t]+){0,16}")
+             r"(?:[\w.:~$\\/-]*[/\\])?env(?:\.exe)?(?:[ \t]+(?:-{1,2}[\w=.:-]*(?:[ \t]+(?!env\b)[\w./~$-]+)?|\w+=\S*)){0,8}[ \t]+){0,16}")
 _ENVWORD = r"(?:[\w.:~$\\/-]*[/\\])?(?:env|printenv)(?:\.exe)?"
 _ENV_DUMP_RULE = (
-    re.compile(_CMD + _WRAPPERS + r"(?:" + _ENVWORD + r"(?:\s+-[0-9A-Za-z]+)*|set|export(?:\s+-p)?|"
+    re.compile(_CMD + _WRAPPERS + r"(?:" + _ENVWORD + r"(?:\s+(?:--?[0-9A-Za-z]*|(?:-[Cu]|--chdir|--unset)(?:\s+|=)[^\s;&|]+))*|set|export(?:\s+-p)?|"
                r"(?:declare|typeset)\s+-[a-z]*[px][a-z]*)" + _END, re.I),
     "print every environment variable (that is where keys live)")
 _ENV_DUMP_RX = _ENV_DUMP_RULE[0]
@@ -438,6 +458,12 @@ DUMP_RULES = (
     # `${!OPENAI*}` lists every variable whose name starts so; `${!name}` reads the variable
     # another variable names. Neither writes a key's name, so no other rule can see it.
     (re.compile(r"\$\{![A-Za-z_]\w*(?:[*@]|\})"), "read variables by a name pattern or through another variable (keys live there)"),
+    # round 15: a variable printed and then encoded, reversed or cut up (so no filter that looks for the plain text sees it)
+    (re.compile(r"(?:^|[\s;&|(`])(?:echo|printf|print)\b[^\n|;&]{0,200}?\$\{?"
+                r"(?!(?:PATH|HOME|PWD|OLDPWD|USER|LOGNAME|SHELL|TERM|LANG|LC_\w+|TMPDIR|HOSTNAME|EDITOR|PAGER|SHLVL|TZ|"
+                r"DISPLAY|COLUMNS|LINES)\b)[A-Za-z_]\w*\}?[^\n|;&]{0,200}\|[ \t]*(?:[\w.~$-]*/)?"
+                r"(?:base64|base32|basenc|xxd|od|hexdump|rev|fold|uuencode)(?![\w-])"),
+     "print an environment variable encoded, reversed or cut up (a disguise)"),
     (re.compile(r"\bcompgen[ \t]+-A[ \t]+(?:variable|export)\b|\bdeclare[ \t]+-[a-z]*[px][a-z]*[ \t]*(?:\||$|\n)|"
                 r"\bGet-Variable\b[^\n;|]{0,40}\*|\[\s*(?:System\.)?Environment\s*\]\s*::\s*GetEnvironmentVariables|"
                 r"\b(?:Get-ChildItem|gci|dir|ls)[ \t]+(?:-\w+[ \t]+)*(?:variable:|HKCU:\\Environment)", re.I),
@@ -906,7 +932,7 @@ def _disguised(text: str, depth: int = 0) -> list[str]:
     return out[:MAX_DISGUISED]
 
 
-_READERS_RE = re.compile(r"(?:^|[\s;&|(`])(?:cat|type|gc|Get-Content|more|less|head|tail|grep|egrep|rg|ag|"
+_READERS_RE = re.compile(r"(?:^|[\s;&|(`'\"])(?:cat|type|gc|Get-Content|more|less|head|tail|grep|egrep|rg|ag|"
                          r"sls|Select-String|findstr|sed|awk|bat|nl|xxd|od|strings|base64|tac|cut|sort|"
                          r"uniq|cp|copy|xcopy|mv|move|scp|curl|source|python3?|node|powershell|pwsh)\b|"
                          r"(?:^|[\s;&|(`])\.\s", re.I)
@@ -1001,6 +1027,13 @@ def steals_key(text: str, shell: bool = False) -> str | None:
     # the same text twice gives the same answer: plain code has no quotes or
     # backslashes to take out, so its variants are one string, checked once
     variants = list(dict.fromkeys([text, flat, *_squash(text)]))
+    if shell or "stuntkey" not in text:
+        # round 15: `~/$'.stuntkey'`, `.stunt{key,x}`, `.e${x}nv`, `secret-`+`tool`: the text
+        # bash (or the code) would make of it, as more variants for the same rules
+        for extra_v in hooksec.variants(text):
+            for v in (extra_v, *_squash(extra_v)):
+                if v not in variants:
+                    variants.append(v)
     if any(globs_to_our_folder(v) for v in variants):
         return "touch stuntkey's own store (a wildcard that matches its folder)"
     if shell and globs_to_env_file(text):
@@ -1238,7 +1271,7 @@ def decide_mcp_paths(payload) -> str | None:
             s = re.sub(r"^//[^/]*", "", urllib.parse.unquote(s[5:]))
             if re.match(r"^/[A-Za-z]:[/\\]", s):
                 s = s[1:]
-        for v in {s, expand_short_names(s)}:
+        for v in {s, expand_short_names(s), *_real_paths(s, _payload_cwd(payload))}:
             for w in (v, *_squash(v)):
                 if find_env_files(w):
                     return MCP_PATH_REASON.format(what="read or change a .env file")
@@ -1347,6 +1380,7 @@ def decide(payload) -> str | None:
         return None
     if payload.get("tool_name") in WRITE_TOOLS and writes_allowed():
         return None
+    tool = payload.get("tool_name")
     for text in touched_text(payload):
         hits = find_env_files(text)
         if hits:
@@ -1355,6 +1389,26 @@ def decide(payload) -> str | None:
             # c''at .e''nv: the shell joins the pieces, so look at the joined text too
             for variant in _squash(text):
                 hits = find_env_files(variant)
+                if hits:
+                    return hits[0]
+        if tool in SHELL_TOOLS and len(text) <= MAX_COMMAND:
+            # round 15: `.e\nv`, `.e${x}nv`, `.e$@nv`, `.e$(:)nv`, `.${x:-env}`, `.e${x-n}v`, `$'.env'`
+            # and a name built in code (`chr(46)+'env'`): what bash makes of the text
+            for variant in hooksec.variants(text):
+                _tick()
+                hits = find_env_files(variant)
+                if hits:
+                    return hits[0]
+                if re.search(r"[\'\"`^]", variant):
+                    for sq in _squash(variant):
+                        hits = find_env_files(sq)
+                        if hits:
+                            return hits[0]
+    if tool in ("Read", "Grep") or tool in WRITE_TOOLS:
+        # round 15: the file a path really is (a symlink named link1.txt that points at .env)
+        for path in _path_args(payload):
+            for real in _real_paths(path, _payload_cwd(payload)):
+                hits = find_env_files(real)
                 if hits:
                     return hits[0]
     return None
@@ -1390,9 +1444,208 @@ def decide_steal(payload) -> str | None:
             if what:
                 return what
             if shell:
-                what = short_names_in_command(piece) or inline_python_internals(piece)
+                what = (short_names_in_command(piece) or inline_python_internals(piece)
+                        or runtime_built_import(piece) or ps_shows_environment(piece)
+                        or transformed_secret_read(piece))
                 if what:
                     return what
+    return None
+
+
+# ---- round 15 (security) ------------------------------------------------------------
+
+def _payload_cwd(payload) -> str:
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isdir(cwd):
+        return cwd
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.path.expanduser("~")
+
+
+def _path_args(payload) -> list:
+    args = payload.get("tool_input") if isinstance(payload, dict) else None
+    if not isinstance(args, dict):
+        return []
+    return [v for k in ("file_path", "notebook_path", "path") for v in _strings(args.get(k)) if v.strip()]
+
+
+def _real_paths(path: str, cwd: str) -> list:
+    """The place a path really is (symlinks followed, ~ and .. worked out), as a
+    list of one, or [] when that is the same text or cannot be told."""
+    try:
+        p = os.path.expanduser(path.strip())
+        if "\x00" in p:
+            return []
+        if not os.path.isabs(p):
+            p = os.path.join(cwd, p)
+        real = os.path.realpath(p)
+    except (OSError, ValueError):
+        return []
+    return [real] if real != path else []
+
+
+ENV_FAILCLOSED = ("read a file whose name is only worked out when the command runs (a wildcard, "
+                  "$(...), a decoded or printed name), in a folder that has a .env file")
+
+
+def _env_failclosed(text: str, cwd: str) -> str | None:
+    """Fail closed (round 15): a command that would read a file whose name bash
+    only works out at run time, in a folder that holds a .env file. Bash can
+    make `.env` out of `.e$@nv`, `.e$(foo)nv`, `$(echo LmVudg== | base64 -d)`,
+    `.*`, a listing piped to xargs ... what cannot be worked out from the text
+    is not waved through where a .env file is. Ordinary commands (no such
+    syntax, or no .env file around) are never touched."""
+    res = hooksec.resolved(text)
+    flagged = False
+    reader = bool(hooksec._READER_RE.search(res))
+    if reader:
+        flagged = (hooksec.unresolved_dot_word(res) or hooksec.built_name_for_reader(res)
+                   or hooksec.listed_dotfiles_into_reader(res))
+    wild = hooksec.wild_env_words(res, _ENV_NAMES) if reader else []
+    built_open = hooksec.built_open(text)
+    if not (flagged or wild or built_open):
+        return None
+    extra = [w for w in hooksec.words(res) if "/" in w][:30]
+    extra += [folder for folder, _ in wild if folder]
+    dirs, unsure = hooksec.candidate_dirs(res, cwd, extra)
+    if unsure or hooksec.any_dir_has_env(dirs, is_env_name):
+        return ENV_FAILCLOSED
+    return None
+
+
+def decide_env_failclosed(payload) -> str | None:
+    """None, or ENV_FAILCLOSED (see _env_failclosed) for a Bash / PowerShell /
+    Monitor command."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = _payload_cwd(payload)
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        what = _env_failclosed(text, cwd)
+        if what:
+            return what
+    return None
+
+
+def decide_store_access(payload) -> str | None:
+    """None, or what a shell command would do to stuntkey's store by a path
+    that does not spell its name: `~` or `$HOME` and `..` worked out, symlinks
+    followed (`ln -s`'d link/fingerprints.json), a search of the whole home
+    folder (`grep -r KEY ~`, `ls -R ~`), a folder under home chosen at run time
+    (`~/$d/*.json`)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = _payload_cwd(payload)
+    home = os.path.expanduser("~")
+    if not os.path.isabs(home):
+        return None
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        res = hooksec.resolved(text)
+        what = hooksec.store_access(res, cwd, home)
+        if what:
+            return what
+        for v in hooksec.variants(text)[:4]:
+            what = hooksec.store_access(v, cwd, home)
+            if what:
+                return what
+    return None
+
+
+_PS_RE = re.compile(r"(?:^|[\s;&|(`])(?:[\w.~$:\-]*[/\\])?ps(?:\.exe)?((?:[ \t]+[^\s;&|()<>]+)*)", re.I)
+_PS_ARG_LETTERS = "oOpuUtCGgsN"
+
+
+def ps_shows_environment(text: str) -> str | None:
+    """`ps e`, `ps auxe`, `ps eww`, `ps -ef e`: the BSD "e" letter shows every
+    program's environment. `ps aux`, `ps -ef`, `ps -e`, `ps -o etime -p 5` do
+    not (a leading dash is the other syntax, where -e means every program)."""
+    for m in _PS_RE.finditer(text):
+        skip = False
+        for tok in m.group(1).split():
+            tok = tok.strip("'\"")
+            if skip:
+                skip = False
+                continue
+            if tok.startswith("--"):
+                continue
+            if tok.startswith("-"):
+                if tok[-1:] in _PS_ARG_LETTERS and len(tok) >= 2 and "=" not in tok:
+                    skip = True
+                continue
+            if re.fullmatch(r"[A-Za-z]+", tok) and "e" in tok:
+                return "read another program's environment"
+    return None
+
+
+_RUNTIME_IMPORT_RE = re.compile(
+    r"(?:\bimportlib\s*\.\s*)?\bimport_module\s*\(([^)\n]{0,200})\)|\b__import__\s*\(([^)\n]{0,200})\)")
+_BUILT_ARG_RE = re.compile(r"['\"]\s*\+|\+\s*['\"]|\.join\s*\(|\bchr\s*\(|%\s*[(\w'\"]|\.format\s*\(|\bf['\"]|"
+                           r"\[\s*::\s*-1\s*\]|\bb64decode\b|\bfromhex\b|\bdecode\s*\(|\bbytes\s*\(|getattr\s*\(")
+
+
+def runtime_built_import(text: str) -> str | None:
+    """`python -c "importlib.import_module('stunt'+'key.keychain')"`: a module
+    name put together as the code runs cannot be read from the text. Refused
+    only for inline code that imports by a built-up name AND mentions a key
+    (round 15). Plain `__import__('json')` and `import_module(name)` with no
+    building are left alone. A known limit: a name built somewhere the text
+    does not show gets past this."""
+    if not (_PY_INLINE_RE.search(text) and _RUNTIME_IMPORT_RE.search(text)):
+        return None
+    if not re.search(r"key|stunt|oath|keychain|broker", text, re.I):
+        return None
+    for m in _RUNTIME_IMPORT_RE.finditer(text):
+        arg = m.group(1) or m.group(2) or ""
+        if _BUILT_ARG_RE.search(arg):
+            return ("run Python that imports a module by a name it puts together as it runs, in a call "
+                    "that mentions a key (it could load stuntkey's own code)")
+    return None
+
+
+_TRANSFORMERS = frozenset({"cut", "rev", "tr", "xxd", "od", "hexdump", "fold", "base64", "base32", "basenc",
+                           "paste", "fmt", "uuencode", "column"})
+
+
+def _secret_named(word: str) -> bool:
+    w = word.strip("'\"")
+    if not w or w.startswith("-") or w.endswith(("/", "\\")):
+        return False
+    base = re.split(r"[/\\]", w)[-1]
+    if any(p.lower() in TEMPLATE_SUFFIXES for p in re.split(r"[._\-\s]", base) if p):
+        return False
+    return bool(_CRED_PATH_RE.search(w) or _MCP_CONFIG_RE.search(w) or _SECRET_NAME_RE.search(base)
+                or _SECRET_DIR_RE.search(w))
+
+
+def transformed_secret_read(text: str) -> str | None:
+    """A file kept for secrets (by its name or its folder) read through cut,
+    rev, tr, xxd, fold ... (`cat secrets.txt | rev`, `cut -d= -f2 .npmrc`,
+    `tr a-z A-Z < token.txt`). The output no longer looks like a key, so the
+    mask that looks for one is blind to it: the read is refused first. A key
+    not stored with stuntkey in a file not named for secrets is out of reach
+    of this (round 15; see the README's limits)."""
+    for line in re.split(r"[\n;]|&&|\|\|", text):
+        if "|" not in line and "<" not in line and not any(t in line for t in _TRANSFORMERS):
+            continue
+        stages = line.split("|")
+        named_before = False
+        for st in stages:
+            ws = [w for w in re.findall(r"[^\s;&|()]+", st.replace("<", " "))]
+            ws = [w for w in ws if not re.fullmatch(r"\w+=\S*", w)]
+            if not ws:
+                continue
+            cmd = re.split(r"[/\\]", ws[0].strip("'\""))[-1].lower()
+            has_named = any(_secret_named(w) for w in ws[1:])
+            if cmd in _TRANSFORMERS and (named_before or has_named):
+                return "show a file kept for secrets through a program that changes how it looks (the mask would not see it)"
+            named_before = named_before or has_named
     return None
 
 
@@ -2113,18 +2366,23 @@ def _check(stdin_text: str) -> tuple[int, str]:
     finds nothing is it a non-blocking error (status 1): a broken hook must
     not stop all work unless you installed it with --fail-closed."""
     oversized_write = False
+    oversized = False
     if (len(stdin_text) > 2 * WRITE_SCAN_BUDGET
             and not _POST_EVENT_RE.search(stdin_text[:SCAN_BUDGET])):
         # (not for PostToolUse: the output of a big command must be masked
         # whole - cut in half it is not even JSON, and it would be shown as it is)
-        # only ever look at a bounded amount: the start and the end. A write
-        # this big cannot be scanned whole, so it is refused below rather
-        # than let padding carry code past the scan.
+        # Round 15: the whole text is parsed (it is bounded by MAX_STDIN), so every
+        # path in it is checked, not only the first and last 600 000 characters. A
+        # write this big cannot be scanned whole, so it is refused below rather
+        # than let padding carry code past the scan; one that cannot be parsed at
+        # all is refused too (it used to be waved through after a look at its ends).
+        oversized = True
         oversized_write = bool(_WRITE_TOOL_RE.search(stdin_text[:SCAN_BUDGET]))
-        stdin_text = stdin_text[:SCAN_BUDGET] + " " + stdin_text[-SCAN_BUDGET:]
     try:
         payload = json.loads(stdin_text)
     except (ValueError, RecursionError):
+        if oversized:
+            stdin_text = stdin_text[:SCAN_BUDGET] + " " + stdin_text[-SCAN_BUDGET:]
         # undo JSON's escapes so that "cat\t.env" or "...\\.env" still shows its name
         flat = re.sub(r'\\[nrtbf"]', " ", stdin_text.replace("\\\\", "/"))
         hits = find_env_files(flat)
@@ -2138,6 +2396,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
                 return 0, json.dumps(decision_json(STEAL_REASON.format(what=what))) + "\n"
         if oversized_write:
             return 0, json.dumps(decision_json(BIG_WRITE_REASON)) + "\n"
+        if oversized:
+            return 0, json.dumps(decision_json(OVERSIZE_UNPARSED_REASON)) + "\n"
         return 1, ""
     if isinstance(payload, dict) and not isinstance(payload.get("tool_name", ""), str):
         return 1, ""  # not a shape Claude Code sends; a list would crash the set lookups
@@ -2164,7 +2424,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
                 return 0, json.dumps(decision_json(
                     CODE_ENV_REASON.format(what=f"'{what}'"))) + "\n"
             return 0, json.dumps(decision_json(CODE_REASON.format(what=what))) + "\n"
-        what = (decide_steal(payload) or decide_mcp_paths(payload) or decide_secret_read(payload)
+        what = (decide_steal(payload) or decide_env_failclosed(payload) or decide_store_access(payload)
+                or decide_mcp_paths(payload) or decide_secret_read(payload)
                 or decide_grep_probe(payload) or decide_outbound_key(payload))
         if what:
             return 0, json.dumps(decision_json(STEAL_REASON.format(what=what))) + "\n"

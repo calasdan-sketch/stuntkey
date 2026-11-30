@@ -502,12 +502,32 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
         def log_message(self, *a):
             pass
 
+        def _bad_request_head(self) -> str | None:
+            """Why the request's header block cannot be trusted, or None. A header
+            value with a CR or LF in it (an obs-fold continuation line, or a bare
+            line break smuggled into a value) is refused, and so is a
+            Content-Length that is not plain ASCII digits (Python's int() takes
+            `1_0` as 10 and ` +5 ` as 5, a server in front may read it
+            differently)."""
+            try:
+                items = list(self.headers.items())
+            except Exception:
+                return "bad request"
+            for k, v in items:
+                if "\r" in str(v) or "\n" in str(v) or "\r" in str(k) or "\n" in str(k):
+                    return "bad request: a header value contains a line break"
+            for v in self.headers.get_all("Content-Length") or []:
+                if not _STRICT_LENGTH.fullmatch(str(v).strip()):
+                    return "bad request: Content-Length must be only digits"
+            return None
+
         def _drain(self) -> None:
             """Read (and throw away) a small unread request body before
             answering a refusal, so the client sees our message and not a
             'connection reset' while it is still sending."""
             try:
-                n = int((self.headers.get("Content-Length") or "0").strip() or 0)
+                raw_n = (self.headers.get("Content-Length") or "0").strip() or "0"
+                n = int(raw_n) if _STRICT_LENGTH.fullmatch(raw_n) else 0
                 if 0 < n <= 1_000_000 and self.headers.get("Transfer-Encoding") is None:
                     self.connection.settimeout(2)
                     left, end = n, time.monotonic() + 2
@@ -533,6 +553,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
         def _handle(self):
             if not httpd.local_only(self.headers, self.server.server_address[1]):
                 return self._fail(403, "forbidden")
+            why_bad = self._bad_request_head()
+            if why_bad:
+                return self._fail(400, why_bad)
             service, _, rest = self.path.lstrip("/").partition("/")
             given = _given_token(self.headers)
             holder = who(given)
@@ -594,6 +617,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 return self._fail(403, "forbidden")
             if tunnel is None:
                 return self._fail(403, "the tunnel is off; start with --tunnel")
+            why_bad = self._bad_request_head()
+            if why_bad:
+                return self._fail(400, why_bad)
             try:
                 scheme, _, blob = (self.headers.get("Proxy-Authorization") or "").partition(" ")
                 given = base64.b64decode(blob.strip(), validate=True).decode("utf-8").partition(":")[2]
@@ -752,7 +778,10 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             if len({x.strip() for x in lengths}) > 1:
                 raise broker.BrokerError("the request has two different lengths; refused", 5)
             try:
-                n = int(lengths[0].strip()) if lengths and lengths[0].strip() else 0
+                text_n = lengths[0].strip() if lengths else ""
+                if text_n and not _STRICT_LENGTH.fullmatch(text_n):
+                    raise ValueError("Content-Length is not plain digits")
+                n = int(text_n) if text_n else 0
             except ValueError:
                 n = -1
             if n < 0 or n > MAX_BODY:
@@ -1043,6 +1072,7 @@ def cmd_proxy(catalog: dict, args, home: str) -> int:
             httpd.serve_forever(srv)
             return 0
         httpd.start_background(srv)
+        watching = watch(srv, guard, interval=1.0)   # a switched-off run closes the proxy at once
         try:
             return subprocess.call(command, env=env)
         except OSError as e:
@@ -1050,10 +1080,14 @@ def cmd_proxy(catalog: dict, args, home: str) -> int:
             print(f"error: could not start {name!r}: {e.strerror or e}", file=sys.stderr)
             return 127
         finally:
+            watching.set()
             srv.shutdown()
             srv.server_close()
     finally:
         guard.close()
+
+
+_STRICT_LENGTH = re.compile(r"[0-9]{1,12}")      # ASCII digits only: no "1_0", "+5", "\u0661"
 
 
 class RunPolicy(broker.Policy):
