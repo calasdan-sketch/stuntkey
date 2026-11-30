@@ -1974,7 +1974,8 @@ _TAMPER_TARGET_RE = _rx(
     r"\.claude/settings(?:\.local)?\.json(?![\w.-])|(?<![\w-])\.mcp\.json(?![\w.-])|(?<![\w-])\.claude\.json(?![\w.-])|"
     + _HOMEISH + r"/\.claude(?![\w.-])(?!/" + _CLAUDE_FREE + r"(?![\w-]))|"
     r"site-packages/stuntkey(?![\w-])|pipx/venvs/stuntkey(?![\w-])|/Scripts/stuntkey(?:\.exe)?(?![\w.-])|"
-    r"\.local/bin/stuntkey(?:\.exe)?(?![\w.-])|(?<![\w-])stuntkey\.pyz(?![\w-])", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'pipx/venvs/stuntkey', 'site-packages/stuntkey', 'stuntkey.pyz'))
+    r"\.local/bin/stuntkey(?:\.exe)?(?![\w.-])|(?<![\w-])stuntkey\.pyz(?![\w-])|"
+    r"\.stuntkey/(?:policy\.json|policyfile\.approved|canary\.json|canary-hits\.jsonl)(?![\w.-])", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 # a verb that changes or removes a file (cmd, PowerShell and its short names, POSIX)
 _MUTATE_RE = _rx(
     r"(?<![\w.$-])(?:rm|del|erase|rd|rmdir|unlink|mv|move|ren|rename|cp|copy|xcopy|robocopy|ln|mklink|"
@@ -1996,9 +1997,9 @@ _CODE_WRITE_RE = _rx(
     r"IO\.File\])\b|\.Delete\s*\(|\bFile\.(?:write|delete|rename|open)\b", re.I, hint=('.delete', '.write_', 'appendfile', 'copyfilesync', 'createwritestream', 'file', 'file.', 'fs.', 'io.file]', 'json.dump', 'mode', 'open', 'remove', 'removedirs', 'rename', 'renamesync', 'replace', 'rmdirsync', 'rmsync', 'shutil.', 'truncate', 'unlink', 'writeall', 'writefile'))
 _CD_INTO_RE = _rx(
     r"(?<![\w-])(?:cd|pushd|chdir|Set-Location|sl)[ \t]+(?:/d[ \t]+)?[\"']?[^\n;&|]{0,200}?(?:"
-    + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'pipx/venvs/stuntkey', 'site-packages/stuntkey', 'stuntkey.pyz'))
+    + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 _REDIRECT_TARGET_RE = _rx(
-    r"(?:\d?>>?|\btee\b)[ \t]*(?:-\w+[ \t]+)*[\"']?[^\s\"'<>|;&]{0,300}?(?:" + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'pipx/venvs/stuntkey', 'site-packages/stuntkey', 'stuntkey.pyz'))
+    r"(?:\d?>>?|\btee\b)[ \t]*(?:-\w+[ \t]+)*[\"']?[^\s\"'<>|;&]{0,300}?(?:" + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 MAX_TAMPER_LINES = 4000
 
 
@@ -2501,6 +2502,23 @@ def _read_all(stdin) -> str:
     return data
 
 
+CANARY_REASON = ("That command or file uses a decoy key planted by stuntkey. Nothing real was exposed. "
+                 "Stop and tell the person; see `stuntkey canary status`.")
+
+
+def _canary_hit(payload) -> bool:
+    """True when the payload holds a planted canary key. False fast when none is planted."""
+    try:
+        from . import canary
+        text = json.dumps(payload, default=str)
+        if not canary.is_canary(text):
+            return False
+        from . import caps  # only on a hit, so the normal path stays light
+        return canary.check_and_report(text, "a hook payload", notify=caps.notice)
+    except Exception:
+        return False
+
+
 def check(stdin_text: str) -> tuple[int, str]:
     """`_check` under the hook's one time allowance (HOOK_BUDGET). Out of time
     means deny, in plain words: never a call let through unread."""
@@ -2574,6 +2592,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
         return 0, json.dumps(decision_json(
             OVERSIZE_REASON.format(n=size, limit=MAX_COMMAND))) + "\n"
     name = decide(payload)
+    if name is None and _canary_hit(payload):
+        return 0, json.dumps(decision_json(CANARY_REASON)) + "\n"
     if name is None:
         target = decide_protected_write(payload) or decide_tamper(payload)
         if target:
