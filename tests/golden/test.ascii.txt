@@ -1,0 +1,10 @@
+
+  stuntkey test             [xx] NOT PROTECTED
+  ----------------------------------------------------------------------------
+  1 thing to fix, 1 fine.
+
+  [xx] There is no OS keychain.
+       Fix: Run `stuntkey setup --file-store`.
+  [ok] A pretend AI call went through and the key stayed hidden.
+
+  Next: stuntkey setup --file-store

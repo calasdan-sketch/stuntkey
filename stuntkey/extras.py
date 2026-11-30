@@ -15,7 +15,7 @@ from . import recipes as recipes_mod
 COMMANDS = {"remote", "trust-server", "deploy", "install", "uninstall", "start",
             "overview", "audit", "call", "serve", "selftest", "scan-git", "doctor",
             "try", "import", "fix", "update-check", "limits", "test", "check", "try-it",
-            "undo", "recipe", "verify", "explain", "age", "clean-env"}
+            "undo", "recipe", "verify", "explain", "age", "clean-env", "log", "config"}
 
 NEEDS_NEWER = ("This needs a newer stuntkey than the one that is installed. "
                "Run `pipx upgrade stuntkey`, then try again.")
@@ -133,17 +133,37 @@ def add_parsers(sub) -> None:
                     help="List every command, including older spellings (connect, add, "
                          "import, mint, init, install) and expert tools.")
     for tname in ("test", "check", "try-it"):       # check and try-it are the same command
-        kw = {"help": "Check that it all works: one line, PASS or FAIL, and the "
+        kw = {"help": "Check that it all works: one row per check, then the "
                       "next step."} if tname == "test" else {}
         tp = sub.add_parser(tname, **kw,
                             description="Sends a pretend AI call through stuntkey to a "
                                         "tiny pretend server on this computer, and "
                                         "checks your safe store, Claude Code's safety "
                                         "check and that your AI app is plugged in. "
-                                        "Prints ONE line: PASS or FAIL, and the one "
-                                        "next step. Nothing real is used.")
+                                        "Shows one row per check (SAFE, REVIEW, BLOCKED) "
+                                        "and the next step. Nothing real is used.")
         tp.add_argument("--verbose", action="store_true",
                         help="Also list every problem, not just the first.")
+        tp.add_argument("service", nargs="?", default=None,
+                        help="A service (for example github): ask that service whether "
+                             "the saved key still works. This one makes a real, read-only "
+                             "network call, only when the recipe declares a check.")
+        tp.add_argument("--env-file", default=None, help="Override the .env file.")
+    lg = sub.add_parser("log", help="Summary of the activity log (calls, refusals, top hosts) "
+                                    "or a CSV copy.")
+    lg.add_argument("action", nargs="?", default="summary", choices=["summary", "export"],
+                    help="summary (the default): calls by service, refusals, top hosts; "
+                         "export: write a copy (needs --csv). The log is checked first.")
+    lg.add_argument("--csv", action="store_true", help="With export: a spreadsheet-safe CSV file.")
+    lg.add_argument("--out", default=None, metavar="FILE",
+                    help="With export: where to write it (default ./stuntkey-log.csv, "
+                         "private; `-` prints it).")
+    lg.add_argument("--json", action="store_true", help="With summary: machine-readable.")
+    cf = sub.add_parser("config", help="Check your settings files (policy, recipes, caps) "
+                                       "and say which line is wrong.")
+    cf.add_argument("action", nargs="?", default="validate", choices=["validate"],
+                    help="validate: read every settings file and report errors by line.")
+    cf.add_argument("--json", action="store_true", help="Machine-readable output.")
     ud = sub.add_parser("undo", help="Put back what setup, fix or get changed last.",
                         description="Reverses the last change made by `stuntkey setup`, "
                                     "`fix` or `get`, using the copies it made first: "
@@ -164,7 +184,7 @@ def add_parsers(sub) -> None:
                                               "ask) whether a newer one exists.")
     uc.add_argument("--online", action="store_true",
                     help="Ask pypi.org for the latest version number. Nothing else is sent.")
-    sub.add_parser("limits", help="What StuntKey does NOT protect you from, in plain words.")
+    sub.add_parser("limits", help="What stuntkey does NOT protect you from, in plain words.")
     cp = sub.add_parser("completion", help="Print a script that completes stuntkey "
                                            "commands when you press Tab.")
     cp.add_argument("shell", nargs="?", default=None, choices=["powershell", "bash"])
@@ -515,6 +535,12 @@ def dispatch(args, catalog: dict):
     if cmd in ("test", "check", "try-it"):
         from . import setupcmd
         return setupcmd.cmd_test(args, catalog)
+    if cmd == "log":
+        from . import logreport
+        return logreport.cmd_log(args)
+    if cmd == "config":
+        from . import configcheck
+        return configcheck.cmd_config(args)
     if cmd == "undo":
         from . import undo
         return undo.cmd_undo(args)
@@ -597,18 +623,22 @@ def dispatch(args, catalog: dict):
         # the same state `status`, `overview` and `test` use (read only)
         from . import fixcmd as _fix       # (a local `fixcmd` import below makes that name local here)
         try:
-            overall, words = _fix.state(_fix.collect(catalog))
+            doctor_items = _fix.collect(catalog)
+            overall, words = _fix.state(doctor_items)
         except Exception:       # noqa: BLE001 - an extra line must never break doctor
-            overall, words = None, ""
+            doctor_items, overall, words = [], None, ""
         if overall:
             res["overall"] = {"state": overall, "summary": words}
+        from . import views as _views
         if args.json:
+            res["schema_version"] = _views.SCHEMA_VERSION
+            rows = _views.doctor_rows(res, doctor_items)
+            res["level"] = _views.ui.worst([r for r in rows if r[0] != _views.ui.UNKNOWN] or rows)
+            res["headline"] = _views.HEADLINE[res["level"]]
+            res["rows"] = [{"level": r[0], "text": r[1], "fix": r[2]} for r in rows]
             print(_json.dumps(res, indent=2))
         else:
-            print(gitscan.format_doctor(res))
-            if overall:
-                print(f"  Overall: {_fix.STATE_WORDS[overall]} ({words}). "
-                      "`stuntkey status` lists each part.")
+            sys.stdout.write(_views.render_doctor(res, doctor_items, stream=sys.stdout))
         code = 0 if res["ok"] else 1
         if getattr(args, "fix", False) and not args.json:
             from . import fixcmd

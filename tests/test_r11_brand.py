@@ -88,7 +88,14 @@ class BrandPy(unittest.TestCase):
                 mock.patch.object(brand, "_enable_windows_vt", return_value=True):
             b = brand.banner(FakeTTY(True))
         self.assertIn("\x1b[", b)
-        self.assertIn("38;2;21;95;135", b)        # #155F87
+        # round 16: sixteen-colour codes only (the blue and the truecolor values were
+        # unreadable on a dark or a light background); the name is bold, the rest dim
+        import re
+        codes = set(re.findall(r"\x1b\[([0-9;]*)m", b)) - {"0"}
+        self.assertTrue(codes)
+        self.assertTrue(codes <= {"1", "2"}, codes)
+        self.assertNotIn("38;", b)
+        self.assertNotIn("34", codes)
 
     def test_legacy_windows_console_stays_plain(self):
         env = dict(CLEAN, FORCE_COLOR="1")

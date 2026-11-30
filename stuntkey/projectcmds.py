@@ -216,8 +216,65 @@ def status_rows(manifest: dict, root: str, catalog: dict, env_file: str,
     return rows
 
 
+def keys_block(rows: list, last_used: dict | None = None, now=None, stream=None) -> str:
+    """The Keys table of `status`: service, state, where, added, age, last used. Never a key."""
+    from . import logreport, ui
+    last_used = last_used or {}
+    lines = [ui.style("  Keys", "bold", stream=stream)]
+    if ui.plain():
+        lines = []
+        for r in rows:
+            age = f"{r['age_days']} days old" if r["age_days"] is not None else "age unknown"
+            used = logreport.ago(last_used.get(r["service"]), now)
+            lines.append(f"KEY: {printable(r['service'])}: {r['state']}; "
+                         f"{printable(', '.join(r['where']) or 'nowhere')}; {age}; last used {used}."
+                         + (f" Fix: {printable(r['hint'])}" if r["hint"] else ""))
+        return "\n".join(lines)
+    lines.append(ui.style(f"  {'service':14} {'state':13} {'where':16} {'added':10}  {'age':>5}  last used",
+                          "dim", stream=stream))
+    for r in rows:
+        added = (r["added"] or "")[:10] or "unknown"
+        age = f"{r['age_days']}d" if r["age_days"] is not None else "-"
+        used = logreport.ago(last_used.get(r["service"]), now)
+        lines.append(f"  {printable(r['service'])[:14]:14} {r['state']:13} "
+                     f"{printable(', '.join(r['where']) or '-')[:16]:16} {added:10}  {age:>5}  {used}")
+        if r["hint"]:
+            lines.append(ui.wrap("-> " + printable(r["hint"]), indent=4, stream=stream))
+    return "\n".join(lines)
+
+
+def _log_notes(out) -> str:
+    """Log facts and recent notices, as short plain lines (empty when there is nothing)."""
+    lines = []
+    try:        # say so plainly when the activity log is not signed
+        from . import broker, remote
+        alog = broker.AuditLog(os.path.join(remote.home_dir(), "audit.log"))
+        note = alog.describe()
+        from . import logfacts
+        facts_text = logfacts.log_lines(logfacts.log_facts(alog))
+    except Exception:
+        note, facts_text = "", ""
+    if facts_text:
+        lines.append(facts_text)
+    if note:
+        lines.append(f"  {printable(note)}")
+    try:        # recent limit / first-use notices from the proxy
+        from . import caps as caps_mod
+        from . import remote
+        notices = caps_mod.recent_notices(remote.home_dir(), 5)
+    except Exception:
+        notices = []
+    if notices:
+        lines.append("  Recent notices:")
+        lines += [f"    {printable(n)}" for n in notices]
+    return "\n".join(lines)
+
+
 def cmd_status(args, catalog: dict, out=None, check_keychain=True,
-               read=keychain_mod.read, index_path=None, now=None) -> int:
+               read=keychain_mod.read, index_path=None, now=None,
+               items=None, extra=None) -> int:
+    """`items`: the machine checks (fixcmd.collect) - when given, the screen is the shared
+    one (verdict, rows, Keys table, Next). `extra`: more keys for `--json`."""
     out = out or sys.stdout
     path, manifest = _load_manifest(out)
     if manifest is None:
@@ -232,7 +289,19 @@ def cmd_status(args, catalog: dict, out=None, check_keychain=True,
     rows = status_rows(manifest, root, catalog, env_file, max_age, check_keychain,
                        read, index_path, now)
     if args.json:
-        out.write(json.dumps({"max_age_days": max_age, "services": rows}, indent=2) + "\n")
+        doc = {"max_age_days": max_age, "services": rows}
+        doc.update(extra or {})
+        out.write(json.dumps(doc, indent=2) + "\n")
+    elif items is not None:
+        from . import fixcmd, logreport, remote
+        try:
+            used = logreport.last_used(logreport.log_path(remote.home_dir()))
+        except Exception:       # noqa: BLE001 - a courtesy column
+            used = {}
+        block = keys_block(rows, used, now, stream=out)
+        tail = _log_notes(out)
+        out.write(fixcmd.render(items, after_rows=block + ("\n\n" + tail if tail else ""),
+                                stream=out))
     else:
         out.write(f"\n  {'service':14} {'state':14} {'where':24} {'added':11} age\n")
         for r in rows:
@@ -243,28 +312,9 @@ def cmd_status(args, catalog: dict, out=None, check_keychain=True,
             if r["hint"]:
                 out.write(f"  {'':14} -> {printable(r['hint'])}\n")
         out.write("\n")
-        try:        # say so plainly when the activity log is not signed
-            from . import broker, remote
-            alog = broker.AuditLog(os.path.join(remote.home_dir(), "audit.log"))
-            note = alog.describe()
-            from . import logfacts
-            facts_text = logfacts.log_lines(logfacts.log_facts(alog))
-        except Exception:
-            note, facts_text = "", ""
-        if facts_text:
-            out.write(f"{facts_text}\n\n")
-        if note:
-            out.write(f"  {printable(note)}\n\n")
-        try:        # recent limit / first-use notices from the proxy
-            from . import caps as caps_mod
-            notices = caps_mod.recent_notices(remote.home_dir(), 5)
-        except Exception:
-            notices = []
-        if notices:
-            out.write("  Recent notices:\n")
-            for line in notices:
-                out.write(f"    {printable(line)}\n")
-            out.write("\n")
+        tail = _log_notes(out)
+        if tail:
+            out.write(tail + "\n\n")
     bad = [r for r in rows if r["state"] != "stored"]
     old = [r for r in rows if r["state"] == "stored" and r["hint"]]
     return 1 if bad or old else 0

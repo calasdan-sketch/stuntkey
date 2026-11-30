@@ -97,6 +97,9 @@ def _show_banner(cmd: str) -> None:
     try:
         if not sys.stdout.isatty():
             return
+        from . import ui
+        if ui.plain():
+            return
         from . import brand
         text = brand.banner()
         if text:
@@ -111,7 +114,8 @@ class _Parser(argparse.ArgumentParser):
         if m and message.startswith("argument cmd:"):
             # plain words, one line, no dump of every command name
             word = recipes_mod.printable(m.group(1))
-            near = difflib.get_close_matches(m.group(1), list(self._subparsers_choices()), n=1)
+            near = difflib.get_close_matches(m.group(1).lower(), list(self._subparsers_choices()),
+                                             n=1, cutoff=0.75)
             text = f"I don't know '{word}'."
             if near:
                 text += f" Did you mean: stuntkey {near[0]}?"
@@ -242,6 +246,9 @@ def _build_parser() -> argparse.ArgumentParser:
                "What stuntkey does not protect: `stuntkey limits`.")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
+    p.add_argument("--plain", action="store_true",
+                   help="Screen-reader friendly output: no banner, no lines or symbols, "
+                        "only `LEVEL: sentence` lines (or set STUNTKEY_PLAIN=1).")
     p.add_argument("--project-dir", default=None, metavar="DIR",
                    help="Work as if started in DIR (where stuntkey.json and "
                         ".env live). Without it, stuntkey.json is looked for "
@@ -362,7 +369,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                   "on stdin. Not for typing by hand.")
 
     for name, help_text in (("get", "Add a key: opens the key page, takes the key when you "
-                                    "copy it, tests it, saves it in the keychain."),
+                                    "copy it, tests it, saves it in your safe store (the "
+                                    "keychain, or the owner-only .env file if you chose "
+                                    "file storage)."),
                             ("connect", "Connect a service (guided key setup)."),
                             ("rotate", "Replace the stored key for a service.")):
         c = sub.add_parser(name, help=help_text)
@@ -530,6 +539,11 @@ def _build_parser() -> argparse.ArgumentParser:
                           "by itself (the same as running `stuntkey fix`).")
     stt.add_argument("--yes", action="store_true",
                      help="With --fix: do not ask first (for scripts).")
+    stt.add_argument("--html", action="store_true",
+                     help="Write the same report as one self-contained web page (no "
+                          "scripts, no key, private file) and print where it is.")
+    stt.add_argument("--out", default=None, metavar="FILE",
+                     help="With --html: where to write it (default ./stuntkey-status.html).")
 
     ex = sub.add_parser("export", help="Send a stored key to GitHub or Vercel.",
                         description="Hand a stored key to the vendor's own tool "
@@ -1134,47 +1148,60 @@ def _computer_is_set_up(items) -> bool:
                for i in items)
 
 
-def _status_extras(args, catalog: dict) -> str:
-    """The lines `status` adds at the end: keys that are getting old, and a
-    stuntkey on PATH that is older than the one running."""
+def _status_items(args, catalog: dict) -> list:
+    """The machine checks plus the two `status` extras as rows: keys that are getting
+    old, and a stuntkey on PATH that is older than the one running."""
     from . import age as age_mod, fixcmd
-    lines = []
-    old = age_mod.status_line(catalog)
-    if old:
-        lines.append("  " + old)
+    items = fixcmd.collect(catalog)
+    try:
+        data = age_mod.collect(catalog)
+        old = data.get("old") or []
+        if old:
+            n = len(old)
+            items.append(fixcmd.Item(
+                "age", fixcmd.YELLOW,
+                f"{n} key{'s' if n != 1 else ''} older than {data['warn_days']} days: "
+                + ", ".join(old[:6]) + (" ..." if n > 6 else "") + ".",
+                "Run `stuntkey age` to list them."))
+    except Exception:           # noqa: BLE001 - an extra row must never break status
+        pass
     stale = fixcmd.stale_program_warning()
     if stale:
-        lines.append("  Note: " + stale)
-    return ("\n".join(lines) + "\n") if lines else ""
+        items.append(fixcmd.Item("stale", fixcmd.YELLOW, stale, "Run `pipx upgrade stuntkey`."))
+    return items
 
 
 def _status_without_project(args) -> int:
-    """`status` in a folder with no stuntkey.json. When `setup` has been done
-    for the computer, say what is true (the computer is set up; this folder just
-    has no project file) and show the same state `overview`, `doctor` and
-    `test` show. Only an untouched computer is told to run setup."""
-    from . import fixcmd
+    """`status` in a folder with no stuntkey.json: the SAME checks and verdict as with
+    one (a headline note says there is no project file; it is not a red report in
+    disguise). Only an untouched computer is steered to setup, by the Next line."""
+    from . import fixcmd, manifest as manifest_mod, views
     catalog = recipes_mod.load_recipes()
-    items = fixcmd.collect(catalog)
+    items = _status_items(args, catalog)
     state, words = fixcmd.state(items)
     done = _computer_is_set_up(items)
     if done:
-        note = ("This folder has no stuntkey.json, which is fine: stuntkey is set up for "
+        note = ("No stuntkey.json in this folder, which is fine: stuntkey is set up for "
                 "your whole computer. A project file is only needed to list one "
                 "project's keys.")
     else:
-        note = "This folder has no stuntkey setup. Run `stuntkey setup` to set it up."
+        note = ("No stuntkey.json in this folder. Run `stuntkey setup` to set up this "
+                "computer; `stuntkey overview` lists the keys saved anywhere on it.")
+    if getattr(args, "html", False):
+        return _status_html(args, items, [], note)
     if getattr(args, "json", False):
-        print(json.dumps({"setup": done, "state": state, "services": [], "note": note}))
+        doc = {"setup": done, "state": state, "services": [], "note": note,
+               "max_age_days": manifest_mod.DEFAULT_MAX_AGE_DAYS}
+        doc.update(views.status_doc(items))
+        print(json.dumps(doc))
         return 0
-    if not done:
-        print(note + "\n(To see keys saved anywhere on this computer, run "
-              "`stuntkey overview`.)")
-    else:
-        print(note)
-    sys.stdout.write(fixcmd.render(items))
-    sys.stdout.write(_status_extras(args, catalog))
+    sys.stdout.write(fixcmd.render(items, notes=[note], stream=sys.stdout))
     return _maybe_fix(args, catalog, 0)
+
+
+def _status_html(args, items, rows, note: str = "") -> int:
+    from . import statushtml
+    return statushtml.cmd_status_html(args, items, rows, note)
 
 
 def _maybe_fix(args, catalog: dict, code: int) -> int:
@@ -1214,9 +1241,6 @@ def _main(argv: list[str] | None = None) -> int:
         # what the general path below does for `hook check` (settle the old
         # ~/.oathkey folder, run the check) but without building the 60-command
         # parser or loading anything else: ~25 ms, not ~100 ms.
-        if argv is None:        # a real start, not a test calling main([...])
-            from . import _recache
-            _recache.install()
         from . import migrate as migrate_mod
         migrate_mod.copy_home()
         from . import hook as hook_mod
@@ -1229,8 +1253,14 @@ def _main(argv: list[str] | None = None) -> int:
         sys.stdout.write(f"stuntkey {__version__}\n")
         raise SystemExit(0)
     from . import migrate as migrate_mod
+    from . import ui
+    ui.set_plain(False)
     parser = _build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    if "--plain" in head:               # a screen-reader switch, accepted anywhere
+        argv = [a for i, a in enumerate(argv) if not (a == "--plain" and i < len(head))]
+        ui.set_plain(True)
     argv, tail = split_remote(argv)
     args = parser.parse_args(argv)
     if args.cmd != "try":
@@ -1374,13 +1404,12 @@ def _main(argv: list[str] | None = None) -> int:
         from . import projectcmds
         return projectcmds.cmd_init(args, catalog)
     if args.cmd == "status":
-        from . import projectcmds
-        code = projectcmds.cmd_status(args, catalog)
-        if not args.json:
-            from . import fixcmd
-            items = fixcmd.collect(catalog)
-            sys.stdout.write(fixcmd.render(items))
-            sys.stdout.write(_status_extras(args, catalog))
+        from . import projectcmds, views
+        items = _status_items(args, catalog)
+        if getattr(args, "html", False):
+            return _status_html(args, items, _project_rows(args, catalog))
+        code = projectcmds.cmd_status(args, catalog, items=items,
+                                      extra=views.status_doc(items) if args.json else None)
         return _maybe_fix(args, catalog, code)
     if args.cmd == "setup":
         from . import projectcmds
@@ -1714,3 +1743,19 @@ def _project_root() -> str:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _project_rows(args, catalog: dict) -> list:
+    """The service rows of `status` for the web page (empty without a stuntkey.json)."""
+    from . import manifest as manifest_mod, projectcmds
+    try:
+        path = manifest_mod.find()
+        if not path:
+            return []
+        manifest = manifest_mod.load(path)
+        root = os.path.dirname(path)
+        env_file = projectcmds._env_file(manifest, root, args.env_file)
+        max_age = args.max_age or manifest.get("max_age_days", manifest_mod.DEFAULT_MAX_AGE_DAYS)
+        return projectcmds.status_rows(manifest, root, catalog, env_file, max_age)
+    except Exception:           # noqa: BLE001 - a page without the table beats no page
+        return []

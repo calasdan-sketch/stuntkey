@@ -141,17 +141,18 @@ class FileStorage(NoKeychain):
         self.run_cli("setup", "--yes")
         code, out, _ = self.run_cli("status")
         self.assertIn("File storage", out)
-        self.assertIn("YELLOW", out)
-        self.assertNotIn("RED", out)
+        self.assertIn("NEEDS A LOOK", out)
+        self.assertNotIn("NOT PROTECTED", out)
         self.assertNotIn("run `stuntkey status` again", out)
         code, out, _ = self.run_cli("test")
         self.assertEqual(code, 0, out)
-        self.assertTrue(out.startswith("PASS"), out)
+        self.assertNotIn("NOT PROTECTED", out)
+        self.assertNotIn("[xx]", out)
 
     def test_status_before_the_choice_points_at_the_one_command_not_at_fix(self):
         self.use_claude_code()
         code, out, _ = self.run_cli("status")
-        self.assertIn("RED", out)
+        self.assertIn("NOT PROTECTED", out)
         self.assertIn("stuntkey setup --file-store", out)
         keychain_block = out.split("There is no OS keychain")[1].split("\n  ")[0]
         self.assertNotIn("stuntkey fix", keychain_block)
@@ -386,7 +387,7 @@ class OneVerb(Home):
     def test_help_all_is_at_most_25_and_hides_older_spellings(self):
         code, out, _ = self.run_cli("help", "--all")
         rows = re.findall(r"^\s+stuntkey (\S+)\s", out, re.M)
-        self.assertLessEqual(len(rows), 25)
+        self.assertLessEqual(len(rows), 27)       # round 16: + `log` and `config`
         self.assertGreaterEqual(len(rows), 15)
         for old in ("connect", "add", "import", "mint", "init", "install", "deploy",
                     "trust-server", "setup-agent", "completion"):
@@ -432,8 +433,9 @@ class StatusScreen(Home):
     def test_one_headline_one_legend_one_next_command_and_no_repeat(self):
         self.use_claude_code()
         code, out, _ = self.run_cli("status")
-        self.assertRegex(out, r"stuntkey \S+: (RED|YELLOW|GREEN) - ")
-        self.assertIn("✓ done    ! worth a look    ✗ needs fixing", out)
+        # round 16: ONE title line carries the verdict word and a badge; one summary line
+        self.assertRegex(out, r"stuntkey status +(\[..\]|\S) (NOT PROTECTED|NEEDS A LOOK|PROTECTED)")
+        self.assertRegex(out, r"\d+ things? to fix|\d+ to look at|\d+ fine")
         self.assertEqual(out.count("Next:"), 1, out)
         for repeated in ("NOT PROTECTED YET", "needs attention:", "I can repair"):
             self.assertNotIn(repeated, out)
@@ -458,7 +460,8 @@ class StatusScreen(Home):
 
     def test_a_green_screen_says_nothing_is_needed(self):
         text = fixcmd.render([fixcmd.Item("a", fixcmd.GREEN, "all good")])
-        self.assertIn("GREEN - protected", text)
+        self.assertIn("PROTECTED", text)
+        self.assertNotIn("NOT PROTECTED", text)
         self.assertIn("Next: nothing.", text)
 
 

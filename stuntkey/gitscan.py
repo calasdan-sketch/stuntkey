@@ -281,10 +281,16 @@ def _doctor_stuntkey_checks(add) -> None:
         from . import selftest
         # one short line first (to stderr, so --json stays clean), and a clean
         # result from the last few minutes is reused instead of running the attacks again
-        passed, total, cached = selftest.checked(
-            say=lambda t: print("  " + t, file=sys.stderr, flush=True))
+        said = []
+
+        def _say(t):
+            said.append(t)
+            print("  " + t, file=sys.stderr, flush=True)
+        passed, total, cached = selftest.checked(say=_say)
+        took = next((t.split(" took ", 1)[1].rstrip(".") for t in said if " took " in t), "")
         add("self-attack test", passed == total,
-            f"{passed} of {total} attacks stopped" + (" (checked a moment ago)" if cached else ""),
+            f"{passed} of {total} attacks stopped"
+            + (" (checked a moment ago)" if cached else f" (took {took})" if took else ""),
             "Run `stuntkey selftest` to see which attack got through, and report it (see https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md).")
     except Exception as e:                                   # noqa: BLE001
         add("self-attack test", False, f"could not run ({type(e).__name__})", "")

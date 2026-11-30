@@ -20,9 +20,28 @@ import os
 
 FILE_NAME = "store-mode.json"
 LABEL = "file storage"
-HONEST_LINE = ("File storage keeps keys in an owner-only .env file. That is weaker than "
-               "a keychain: any program running as you can read it. It is listed in "
-               ".gitignore so it is not committed.")
+HONEST_BASE = ("File storage keeps keys in an owner-only .env file. That is weaker than "
+               "a keychain: any program running as you can read it.")
+HONEST_LINE = HONEST_BASE + " It is listed in .gitignore so it is not committed."
+
+
+def gitignored(root: str, name: str = ".env") -> bool:
+    """Is `name` really listed in root/.gitignore right now? (The file is read; nothing
+    is assumed from an earlier step that may have failed.)"""
+    try:
+        with open(os.path.join(root, ".gitignore"), encoding="utf-8", errors="replace") as f:
+            lines = {ln.strip() for ln in f.read().splitlines()}
+    except OSError:
+        return False
+    return bool(name in lines or "/" + name in lines or name + "*" in lines or ".env*" in lines)
+
+
+def honest_line(root: str, name: str = ".env") -> str:
+    """The honest sentence for the screen: the .gitignore half is said only when it is true."""
+    if gitignored(root, name):
+        return HONEST_LINE
+    return (HONEST_BASE + f" I could not list {name} in .gitignore, so it is NOT protected from "
+            f"being committed: add the line {name} to .gitignore yourself.")
 
 
 def marker_path() -> str:
@@ -108,5 +127,7 @@ def protect_env_file(env_file: str, root: str | None = None) -> list:
     if got == "added":
         notes.append(f"Added {os.path.basename(env_file)} to .gitignore so it is not committed.")
     elif got == "failed":
-        notes.append(f"I could not edit .gitignore: add the line {os.path.basename(env_file)} yourself.")
+        notes.append(f"I could not edit .gitignore, so {os.path.basename(env_file)} is NOT "
+                     f"protected from being committed: add the line {os.path.basename(env_file)} "
+                     "to .gitignore yourself.")
     return notes

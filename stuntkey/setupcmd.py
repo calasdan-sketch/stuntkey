@@ -29,9 +29,11 @@ def _p(x) -> str:
 
 class Result:
     def __init__(self, ok: bool, line: str, steps: list | None = None,
-                 fault: bool = False):
+                 fault: bool = False, rows: list | None = None):
         self.ok, self.line, self.details = ok, line, steps or []
         self.fault = fault          # True: the pretend call itself failed
+        # one (level, sentence, fix) per check, for the shared screen (ui.py)
+        self.rows = rows or []
 
 
 def _fake_round_trip() -> tuple:
@@ -119,13 +121,19 @@ def _fake_round_trip() -> tuple:
 def run_check(catalog: dict | None = None) -> Result:
     from . import clients, claudecode, fixcmd, hook
     problems = []
+    passed = []          # (sentence) for the checks that are fine, in order
 
     kc = fixcmd._keychain_item()
     if kc.level == fixcmd.RED:
         problems.append((kc.text, kc.step))
-    for it in fixcmd._hook_items(hook.user_settings_path(), "user", required=True):
+    else:
+        passed.append(("keychain", kc.level, kc.text, kc.step))
+    hook_items = fixcmd._hook_items(hook.user_settings_path(), "user", required=True)
+    for it in hook_items:
         if it.level == fixcmd.RED:
             problems.append((it.text, it.step or "Run `stuntkey fix`."))
+    if not any(it.level == fixcmd.RED for it in hook_items):
+        passed.append(("hook", fixcmd.GREEN, "The safety check for Claude Code is on.", ""))
     plugged = bool(clients.plugged()) or claudecode.state() == "ok"
     # The same checks `status` shows: if any AI app entry is not fully in place
     # (for example Claude Code for ALL folders), this test cannot say "plugged in".
@@ -158,30 +166,66 @@ def run_check(catalog: dict | None = None) -> Result:
             break
     if not ok:
         problems.append((why, "Run `stuntkey doctor` and read the first red line."))
+    from . import ui
+    rows = [(ui.BLOCKED, _p(t).rstrip(".") + ".", s) for t, s in problems]
+    if ok:
+        rows.append((ui.SAFE, "A pretend AI call went through and the key stayed hidden.", ""))
+    if plugged and not any("plugged" in t for t, _s in problems) and not app_items:
+        rows.append((ui.SAFE, "stuntkey is plugged into your AI app.", ""))
+    for _k, lvl, text, step in passed:
+        rows.append((ui.SAFE if lvl == fixcmd.GREEN else ui.REVIEW, _p(text),
+                     step if lvl != fixcmd.GREEN else ""))
     if problems:
         text, step = problems[0]
         return Result(False, f"FAIL: {text.rstrip('.')}. Next: {step.rstrip('.')}.",
-                      [f"{t} Next: {s}" for t, s in problems], fault=not ok)
+                      [f"{t} Next: {s}" for t, s in problems], fault=not ok, rows=rows)
     return Result(True, "PASS: a pretend AI call went through, the key stayed hidden, "
-                        "and your AI app is plugged in.")
+                        "and your AI app is plugged in.", rows=rows)
+
+
+def _legacy_rows(res) -> list:
+    """Rows for a Result made without them (older callers, tests)."""
+    from . import ui
+    if res.ok:
+        return [(ui.SAFE, _p(res.line[len("PASS: "):] if res.line.startswith("PASS: ") else res.line), "")]
+    out = []
+    for d in (res.details or [res.line[len("FAIL: "):] if res.line.startswith("FAIL: ") else res.line]):
+        text, _, step = d.partition(" Next: ")
+        out.append((ui.BLOCKED, _p(text), step))
+    return out
 
 
 def cmd_test(args=None, catalog=None, out=None) -> int:
+    """One row per check, then one `Next:` command (the shared screen, ui.py)."""
+    from . import fixcmd, ui, views
     out = out or sys.stdout
+    service = getattr(args, "service", None)
+    if service:
+        from . import svctest
+        return svctest.cmd_test_service(args, catalog, out=out)
     res = run_check(catalog)
-    out.write(_p(res.line) + "\n")
+    rows = list(res.rows) or _legacy_rows(res)
+    level = ui.worst(rows)
+    notes = []
+    nxt = []
     if not res.ok:
-        n = max(1, len(res.details))
         if res.fault:
-            out.write("  Summary: the built-in check itself did not work. That is a real "
-                      "fault: run `stuntkey doctor` and read the first red line.\n")
+            notes.append("The built-in check itself did not work. That is a real fault, "
+                         "not something you set up wrong.")
+            nxt = ["stuntkey doctor"]
         else:
-            out.write(f"  Summary: {n} thing{'' if n == 1 else 's'} still to switch on. "
-                      "On a new computer this is normal; nothing is damaged. Do the "
-                      "Next step above, then run `stuntkey test` again.\n")
-    if getattr(args, "verbose", False) and len(res.details) > 1:
-        for d in res.details[1:]:
-            out.write(f"  also: {_p(d)}\n")
+            notes.append("On a new computer this is normal; nothing is damaged.")
+        for lv, _t, step in sorted((r for r in rows if r[0] == ui.BLOCKED),
+                                   key=lambda r: ui.ORDER[r[0]]):
+            cand = fixcmd._command_in(step) or ""
+            if cand and cand not in nxt:
+                nxt.append(cand)
+        nxt = nxt[:2] or ["stuntkey doctor"]
+    else:
+        nxt = ["stuntkey get github"]
+    word = views.HEADLINE[level]
+    out.write(ui.report("stuntkey test", level, word, rows, nxt, notes=notes,
+                        stream=out))
     return 0 if res.ok else 1
 
 
@@ -572,6 +616,20 @@ def _one_cause(problems: list, handled: set) -> list:
     return out
 
 
+def _say(out, level: str, text: str, fix: str = "") -> None:
+    """One badge row on the shared design (ui.py): `[ok] text`, `[!!] text`, `[xx] text`."""
+    from . import ui
+    out.write(ui.row(level, text, fix, stream=out) + "\n")
+
+
+def _bullet(out, text: str, indent: int = 7, lead: str = "- ") -> None:
+    from . import ui
+    if ui.plain():
+        out.write(("  " + lead + _p(text)).rstrip() + "\n")
+        return
+    out.write(ui.wrap(text, first=" " * indent + lead, hang=indent + len(lead), stream=out) + "\n")
+
+
 def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
     """ONE clear state: "All done" or "Almost done: N step(s) left". The
     "close Claude and open it again" words come only with "All done", that is,
@@ -580,10 +638,12 @@ def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
     if isinstance(problems, tuple):                 # one problem, the old way of calling
         problems = [problems]
     problems = list(problems or [])
+    from . import ui
     if not problems:
-        out.write("\n  All done. You're set up.\n")
+        out.write("\n")
+        _say(out, ui.SAFE, "All done. You're set up.")
         for s in ok_steps:
-            out.write(f"    - {_p(s)}\n")
+            _bullet(out, _p(s))
         if changed:
             out.write("\n  Now close Claude (Claude Code and Claude Desktop, every window) "
                       "and open it again.\n"
@@ -596,16 +656,17 @@ def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
         for text, step in problems:
             groups.setdefault(step, []).append(text)
         n = len(groups)
-        out.write(f"\n  Almost done: {n} step{'' if n == 1 else 's'} left - "
-                  f"{'this one needs' if n == 1 else 'these need'} you.\n")
+        out.write("\n")
+        _say(out, ui.BLOCKED, f"Almost done: {n} step{'' if n == 1 else 's'} left - "
+                              f"{'this one needs' if n == 1 else 'these need'} you.")
         for step, texts in groups.items():
             for text in texts:
-                out.write(f"    - {_p(text).rstrip('.')}.\n")
-            out.write(f"      Do this: {_p(step)}\n")
+                _bullet(out, f"{_p(text).rstrip('.')}.")
+            _bullet(out, f"Do this: {_p(step)}", indent=9, lead="")
         if ok_steps:
             out.write("  Already done:\n")
             for s in ok_steps:
-                out.write(f"    - {_p(s)}\n")
+                _bullet(out, _p(s), indent=4)
         if extra:
             extra()
         out.write("  When those are done, run `stuntkey setup` again (it only finishes "
@@ -635,6 +696,7 @@ def _switch_on_file_store(root: str, change, first_time: bool) -> list:
 def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
                   root: str | None = None) -> int:
     from . import claudecode, filestore, fixcmd, findkeys, safeprompt, undo
+    from . import ui as ui_
     out = out or sys.stdout
     root = root or os.getcwd()
     env = _scan_env(root, catalog)
@@ -682,7 +744,7 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
             for line in _switch_on_file_store(root, change, file_store == "offer"):
                 out.write(f"  {_p(line)}\n")
             if file_store == "offer":
-                out.write("  File storage is on. " + filestore.HONEST_LINE + "\n")
+                out.write("  File storage is on. " + filestore.honest_line(root) + "\n")
                 done_steps.append("file storage switched on: keys are kept in an owner-only "
                                   ".env file (weaker than a keychain)")
         saved = _import_keys(root, catalog, out, change) if env["new"] else 0
@@ -730,16 +792,17 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
         if i in unverified:
             continue
         done_steps.append(i.fix_text or i.key)
-        out.write(f"  Done: {_p(i.fix_text or i.key)}\n")
+        _say(out, ui_.SAFE, f"Done: {_p(i.fix_text or i.key)}")
     for i in failed_items:
-        out.write(f"  Could not do this one ({_p(i.fix_text or i.key)}): "
-                  f"{_p(errors.get(i.key, 'it did not work'))}\n")
+        _say(out, ui_.BLOCKED, f"Could not do this one ({_p(i.fix_text or i.key)}): "
+                               f"{_p(errors.get(i.key, 'it did not work'))}")
     for i in unverified:
-        out.write(f"  I ran this ({_p(i.fix_text or i.key)}), but the check still says it "
-                  "is not working.\n")
+        _say(out, ui_.REVIEW, f"I ran this ({_p(i.fix_text or i.key)}), but the check still says it "
+                              "is not working.")
     problems = []
     manual = "Run `stuntkey doctor` and read the first red line."
     handled = set()
+    fixcmd.remember_failed({i.key for i in failed_items + unverified})
     for i in failed_items + unverified:
         # the same cause is said once, with the manual step - never "run fix" again
         handled.add(i.key)
@@ -788,7 +851,8 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
                                  f"({', '.join(names)[:80]})", step))
     res = run_check(catalog)
     if res.ok:
-        out.write("\n  Test: " + _p(res.line) + "\n")
+        out.write("\n")
+        _say(out, ui_.SAFE, "Test: " + _p(res.line))
     elif not problems:
         for d in (res.details or [res.line[len("FAIL: "):]]):
             text, _, step = d.partition(" Next: ")

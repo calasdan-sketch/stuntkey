@@ -422,6 +422,29 @@ And it blocks some harmless things: a virtual environment folder named
 file (`echo .env >> .gitignore`). Keep keys out of the files too:
 `stuntkey get <service>`.
 
+## Screens, reports and checks (round 16)
+
+Every status-like screen (`status`, `fix`, `test`, `doctor`, the end of `setup`) has the same shape: a title line with the verdict, one summary line, one row per check, and `Next:` with one command. A row is one of four levels, each with a word and a shape, never only a colour:
+
+- SAFE `[ok]` (a check mark on a terminal that can show it): this part works.
+- REVIEW `[!!]` (`!`): working, but worth a look.
+- BLOCKED `[xx]` (a cross): fix this first.
+- UNKNOWN `[??]` (`?`): optional, or not checked.
+
+The headline maps them to PROTECTED, NEEDS A LOOK and NOT PROTECTED. The rule is simple: the headline is PROTECTED only when no row is REVIEW or worse. `Next:` is the worst row's most useful command, and it is never the command that just failed.
+
+**Screen readers and scripts.** `--plain` (or `STUNTKEY_PLAIN=1`) prints no banner, no rules and no symbols: only `LEVEL: sentence` lines in plain ASCII, then `NEXT: command`. It works before or after the command name (`stuntkey --plain status`, `stuntkey status --plain`). Colour uses sixteen ANSI colours only and is off for `NO_COLOR`, `TERM=dumb`, a pipe, or a Windows console that cannot show it. `stuntkey status --json` returns the same checks in every state: `schema_version`, `level`, `headline`, `summary`, `checks` (each with `id`, `level`, `text`, `fix`) and `next`, next to the older keys (`setup`, `state`, `services`, `note`, `max_age_days`).
+
+**A page you can keep.** `stuntkey status --html` writes one self-contained web page (default `./stuntkey-status.html`, owner-only; `--out FILE` picks another place) and prints where it is. It has a banner with the level, the next step in a copy box, the checks, a keys table (service, state, where, added, age, last used; the value is never read, and folders are shown by file name only), the activity log result and recent notices, and the limits. It contains no script, loads nothing from the network (a Content-Security-Policy says so), switches to a dark theme when your system does, and prints cleanly.
+
+**The activity log.** `stuntkey log summary` checks the signed chain first, then shows the calls by service, how many were refused and why, the busiest hosts, and today's calls and tokens (stuntkey counts calls and tokens, not money). If the chain does not check out it says so at the top, because the numbers may be false. `stuntkey log export --csv [--out FILE]` writes a spreadsheet-safe copy (cells that would start a formula are quoted; default `./stuntkey-log.csv`, owner-only; `--out -` prints it).
+
+**Settings files.** `stuntkey config validate` reads your project policy (`.stuntkey/policy.json`), `~/.stuntkey/stuntkey.policy`, `caps.json`, your own recipes and `stuntkey.json`, and names the file and line that is wrong. `--json` is for scripts. It changes nothing.
+
+**Is the saved key still good?** `stuntkey test github` takes the key you saved and makes the one read-only call the recipe declares for checking it (the same call `get` makes). It is the only form of `test` that uses the network, and only because you named a service; a recipe without a check is not tested and nothing is sent. Plain `stuntkey test` still sends nothing real.
+
+**Other options named here.** `stuntkey gen-secret --bytes 32` sets the size of a random secret. `stuntkey hook install --agent cursor --experimental` allows an adapter whose documentation could not be verified. `stuntkey get` follows the store you chose (the keychain, or the owner-only `.env` file if you chose file storage).
+
 ## Commands
 
 ```bash

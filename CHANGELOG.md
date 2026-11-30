@@ -4,6 +4,27 @@
 
 Round 15, UX and onboarding. An independent newcomer-journey review on Linux found ten problems; each is fixed with a test (`tests/test_r18_onboarding.py`). Local only, not yet published.
 
+Round 16, design and everyday use (same 0.9.8). A design review of stuntkey and its sister product found that three screens answered the same question in three different styles. They now share one small design system (`stuntkey/ui.py`, tested by `tests/test_r16_ui.py` with golden files in `tests/golden/`).
+
+**One look for every screen**
+- `status`, `fix`, `test`, `doctor` and the end of `setup` show a title line with the verdict (PROTECTED, NEEDS A LOOK or NOT PROTECTED), one summary line ("1 thing to fix, 2 to look at, 2 fine."), one row per check and one `Next:` command. Rows use four levels, each with a word AND a shape, never only a colour: SAFE `[ok]`, REVIEW `[!!]`, BLOCKED `[xx]`, UNKNOWN `[??]` (a check mark, `!`, a cross and `?` on a terminal that can show them).
+- Colour is sixteen-colour ANSI only (default, bold, dim, green, yellow, red, cyan). The old blue and the gold of the banner were unreadable on dark and light backgrounds; the banner is now bold and dim in your own colours. `NO_COLOR`, `TERM=dumb`, a pipe and a legacy Windows console still turn colour off. Text wraps to the window (80 at most) with a hanging indent under the badge.
+- `--plain` (or `STUNTKEY_PLAIN=1`) is the screen-reader mode: no banner, no rules, no symbols, only `LEVEL: sentence` lines in plain ASCII.
+- `stuntkey test` is one row per check plus the footer (it was one 200-character FAIL line). `stuntkey doctor` shares the rows and adds the machine facts; it never says PROTECTED while a row is REVIEW or worse, and the self-attack row carries its real timing.
+
+**Fixed**
+- `status` in a folder with no `stuntkey.json` opened with "This folder has no stuntkey setup." and then printed a red report. It is now one headline with a note. `status --json` returns the same checks in both states (`schema_version`, `level`, `headline`, `summary`, `checks[]` of `{id, level, text, fix}`, `next`), and keeps every old key.
+- `Next:` is the worst item's most useful command and never repeats one that just failed: no keychain says `stuntkey setup --file-store`; after a `fix` that did not stick it says what you must do, not `stuntkey fix` again.
+- `stuntkey bogus` no longer answers "Did you mean: about" (closeness cutoff 0.75); `statsu` still finds `status`.
+- `setup` in a folder where `.gitignore` cannot be written said both "could not edit .gitignore" and "it is listed in .gitignore so it is not committed". The second sentence is now said only when the file really lists `.env`.
+- `help --all` no longer cuts a description off with `...` at a fixed width; it wraps under the command name. The `get` help follows the store you chose (keychain or file storage).
+- `undo` puts a file's permission bits back (it used to leave a restored `.env` at 0600); a record from an older stuntkey is said to be restored at 0600.
+
+**New**
+- `stuntkey status --html [--out FILE]` writes the same report as one private (0600) page with no script and no key: banner, next step, checks, keys (service, state, where, added, age, last used; the value is never read), activity and limits. A Content-Security-Policy blocks everything but its own style; it has a dark mode, a print style and a 360 px layout.
+- `stuntkey log summary` (calls by service, refusals and why, top hosts, calls and tokens today) and `stuntkey log export --csv` (spreadsheet-safe) read the signed activity log; the chain is checked first and a broken one is said loudly. `stuntkey config validate` reads your policy, recipe, caps and manifest files and names the line that is wrong. `stuntkey test SERVICE` asks the real service whether the saved key still works, only when the recipe declares a check. `status` has a "last used" column per service.
+- README: the first screen is now what it is, install, `stuntkey setup`, what you will see (a short real transcript per level) and the honest limits.
+
 Round 19, speed and polish (same 0.9.8). Measured on a Linux VM with a copy of the tree installed in a fresh virtual environment, 200 calls for the hook and 100 for the others, medians; the VM is noisy, so read these as ratios.
 
 **Faster** (no change to any answer; `tests/test_r19_speed.py` checks each one against the slow way)

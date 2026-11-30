@@ -270,20 +270,20 @@ class TestTest(Home):
     def test_fails_before_setup_with_one_line_and_one_step(self):
         code, out, _ = self.run_cli("test")
         self.assertEqual(code, 1)
-        lines = out.strip().splitlines()
-        # one FAIL line with the one next step, then one friendly summary line
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(out.startswith("FAIL"))
-        self.assertIn("Next:", lines[0])
-        self.assertIn("Summary:", lines[1])
+        # round 16: a verdict line, one row per check, ONE Next: command (never a 200-character line)
+        self.assertIn("NOT PROTECTED", out)
+        self.assertIn("[xx]", out)
+        self.assertEqual(out.count("Next:"), 1)
+        self.assertTrue(all(len(ln) <= 80 for ln in out.splitlines()), out)
 
     def test_passes_after_setup_on_one_line(self):
         self.use_claude_code()
         self.run_cli("setup", "--yes")
         code, out, _ = self.run_cli("test")
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(out.strip().splitlines()), 1)
-        self.assertTrue(out.startswith("PASS"))
+        self.assertIn("PROTECTED", out)
+        self.assertNotIn("NOT PROTECTED", out)
+        self.assertNotIn("[xx]", out)
 
     def test_the_other_names_work(self):
         self.use_claude_code()
@@ -291,7 +291,8 @@ class TestTest(Home):
         for name in ("check", "try-it"):
             code, out, _ = self.run_cli(name)
             self.assertEqual(code, 0, (name, out))
-            self.assertTrue(out.startswith("PASS"))
+            self.assertNotIn("NOT PROTECTED", out)
+            self.assertIn("PROTECTED", out)
 
     def test_the_pretend_call_really_goes_through_the_broker_and_hides_the_key(self):
         ok, why = setupcmd._fake_round_trip()
@@ -316,7 +317,8 @@ class TestTest(Home):
         with mock.patch.object(setupcmd, "_fake_round_trip", lambda: (False, "it broke")):
             code, out, _ = self.run_cli("test")
         self.assertEqual(code, 1)
-        self.assertIn("FAIL: it broke", out)
+        self.assertIn("it broke", out)
+        self.assertIn("[xx]", out)
         self.assertIn("Next:", out)
 
     def test_never_prints_a_key(self):

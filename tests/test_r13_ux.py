@@ -230,7 +230,7 @@ class TestUninstallIsAnUndo(Home):
 class TestHealthScreen(Home):
     def test_status_screen_has_levels_and_one_next_step_each(self):
         code, out, _ = self.run_cli("status")
-        self.assertIn("[x]", out)
+        self.assertIn("[xx]", out)
         self.assertRegex(out, r"Next: stuntkey fix")
         for item in fixcmd.collect():
             if item.level != fixcmd.GREEN and item.step:

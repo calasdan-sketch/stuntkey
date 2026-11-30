@@ -695,67 +695,45 @@ def headline(items: list) -> tuple:
     return GREEN, "GREEN - protected: your keys are safe and the safety check is on."
 
 
+def remember_failed(keys) -> None:
+    """See views.remember_failed."""
+    from . import views
+    views.remember_failed(keys)
+
+
+def recent_failed(items=None) -> set:
+    """See views.recent_failed."""
+    from . import views
+    return views.recent_failed(items)
+
+
 def _command_in(step: str) -> str:
-    import re
-    m = re.search(r"`(stuntkey [^`]+)`", step or "")
-    return m.group(1) if m else ""
+    from . import views
+    return views.command_in(step)
 
 
 def next_command(items: list, tried: set | None = None) -> str:
-    """The ONE next step, as a sentence or a command. "" when nothing is needed.
-    A step `fix` already tried (and failed) is never answered with `fix` again:
-    it is the manual command, said once."""
-    tried = tried or set()
-    order = {RED: 0, YELLOW: 1}
-    todo = sorted((i for i in items if i.level != GREEN and not i.optional),
-                  key=lambda i: order[i.level])
-    if not todo:
-        return ""
-    if any(i.fixer and i.key not in tried for i in todo):
-        return "stuntkey fix"
-    first = todo[0]
-    if first.key in tried:
-        m = manual_for(first)
-        return _command_in(m) or m
-    return _command_in(first.step) or first.step
+    """The ONE next step (see views.next_command): the most useful command for the worst
+    item, never `fix` again after `fix` failed, never `fix` for an item it cannot repair."""
+    from . import views
+    return views.next_command(items, tried)
 
 
 def manual_for(it: Item) -> str:
     """What a person does when `fix` could not fix this item: said once."""
-    return it.manual or "Run `stuntkey doctor` and read the first red line."
+    from . import views
+    return views.manual_for(it)
 
 
-def render(items: list, tried: set | None = None) -> str:
-    """The `status` screen: one colour headline, a legend, the items, ONE next
-    command. `tried`: keys of items `fix` just attempted and failed: for those
-    the manual step is shown instead of "run fix" again."""
-    from . import __version__
-    tried = tried or set()
-    lvl, words = headline(items)
-    order = {RED: 0, YELLOW: 1, GREEN: 2}
-    rows = sorted(items, key=lambda i: order[i.level])
-    head = f"\n  stuntkey {__version__}: {words}\n  {LEGEND}\n"
-    lines = []
-    for i in rows:
-        if i.key in tried and i.level != GREEN:
-            from . import brand
-            fn = brand.fail if i.level == RED else brand.warn
-            lines.append("  " + fn(_p(i.text)) + f"\n      Needs you: {_p(manual_for(i))}")
-        else:
-            lines.append(_line(i))
-    body = "\n".join(lines)
-    nxt = next_command(items, tried)
-    if nxt:
-        tail = f"\n\n  Next: {_p(nxt)}"
-        fixable = [i for i in items if i.fixer and i.level != GREEN and i.key not in tried]
-        if nxt == "stuntkey fix" and fixable:
-            need = sum(i.level != GREEN for i in items)
-            tail += f"   (repairs {len(fixable)} of the {need} marked above)"
-    elif lvl == GREEN:
-        tail = "\n\n  Next: nothing. (Not everything is covered: `stuntkey limits`.)"
-    else:
-        tail = "\n\n  Next: nothing is required."
-    return head + "\n" + body + tail + "\n"
+def render(items: list, tried: set | None = None, notes=(), stream=None,
+           after_rows: str = "") -> str:
+    """The `status` screen (shared design: see views.py / ui.py): a verdict, one
+    count, a row per check, ONE next command. `tried`: keys of items `fix` just
+    attempted and failed: for those the manual step is shown instead of "run fix"
+    again."""
+    from . import views
+    return views.render_items("stuntkey status", items, tried or set(), notes=notes,
+                              stream=stream, after_rows=after_rows)
 
 
 def cmd_health(args=None, catalog=None, out=None) -> int:
@@ -826,6 +804,7 @@ def cmd_fix(args, catalog=None, out=None, ask=None, collector=None) -> int:
     # the manual step is said once ("Needs you") instead of "run fix" in a loop
     still = {a.key for a in after if a.level != GREEN}
     tried = {i.key for i in fixable if i.key in still}
+    remember_failed(tried)
     out.write(render(after, tried))
     if any(i.key.startswith(("hook", "client", "claude-code")) for i in fixable) and failed == 0:
         out.write("  Close and reopen Claude Code and your other AI apps so they pick "
@@ -880,7 +859,7 @@ def apply_fixes(fixable: list, out, succeeded: list | None = None,
 
 LIMITS = [
     ("It lowers the risk. It cannot make it zero.",
-     "No independent security expert has reviewed StuntKey yet. It is beta software."),
+     "No independent security expert has reviewed stuntkey yet. It is beta software."),
     ("It cannot stop an AI misusing a key it is allowed to use.",
      "If you let your AI read your GitHub, it can read everything that key can read. "
      "Give each key only the permissions it needs, on the service's own website."),
@@ -909,14 +888,14 @@ LIMITS = [
     ("The activity log shows accidents and casual edits, not a determined attacker.",
      "Someone using your account can rewrite it."),
     ("It does not phone home.",
-     "StuntKey sends nothing about you. It talks only to the services you call. "
+     "stuntkey sends nothing about you. It talks only to the services you call. "
      "`stuntkey update-check --online` is the one thing that looks outside, and "
      "only when you type it."),
 ]
 
 
 def render_limits() -> str:
-    lines = ["", "  What StuntKey does NOT protect against", ""]
+    lines = ["", "  What stuntkey does NOT protect against", ""]
     for i, (head, body) in enumerate(LIMITS, 1):
         import textwrap
         lines.append(f"  {i}. {head}")
@@ -968,7 +947,7 @@ GROUPS = [
     ("Get started", ["setup", "get", "try", "test", "fix"]),
     ("Use a key", ["run", "call", "list", "rotate", "forget"]),
     ("Keep keys out of your AI's sight", ["scan", "scan-git", "hook", "clean-env"]),
-    ("Check that it is working", ["status", "doctor", "audit", "limits", "about"]),
+    ("Check that it is working", ["status", "doctor", "audit", "log", "config", "limits", "about"]),
     ("Undo, stop, or recover", ["undo", "uninstall", "stop", "resume", "panic"]),
 ]
 
@@ -978,7 +957,7 @@ GROUPS_EVERYTHING = [
     ("Use a key", ["run", "call", "serve", "list", "rotate", "recipe"]),
     ("Keep keys out of your AI's sight", ["install", "hook", "scan", "scan-git", "clean-env",
                                            "skill", "setup-agent", "mcp", "wrap"]),
-    ("Check that it is working", ["status", "doctor", "overview", "audit", "verify",
+    ("Check that it is working", ["status", "doctor", "overview", "audit", "log", "config", "verify",
                                    "explain", "age", "selftest",
                                    "limits", "about", "update-check", "sessions"]),
     ("Undo, stop, or recover", ["undo", "uninstall", "forget", "stop", "resume", "panic",
@@ -1066,17 +1045,19 @@ def render_help(parser, everything: bool = False) -> str:
 
 
 def _short(text: str) -> str:
-    """The first sentence, never cut in the middle of a word."""
+    """The first sentence, whole: long ones are wrapped under the name by `_row`, never
+    cut with `...`."""
     text = " ".join(str(text).split())
-    first = text.split(". ")[0].rstrip(".")
-    if len(first) <= 72:
-        return first
-    cut = first[:69].rsplit(" ", 1)[0].rstrip(",:;")
-    return cut + " ..."
+    return text.split(". ")[0].rstrip(".")
 
 
 def _row(name: str, text: str) -> str:
-    return f"    stuntkey {name:<14} {_short(text)}"
+    from . import ui
+    lead = f"    stuntkey {name:<14} "
+    import re
+    # never let a wrapped line START with "stuntkey ...": it would look like another command
+    glued = re.sub(r"(\S+) (stuntkey) (\S+)", "\\1\x00\\2\x00\\3", _short(text))
+    return ui.wrap(glued, first=lead, hang=len(lead)).replace("\x00", " ")
 
 
 # ----------------------------------------------------------------- update-check

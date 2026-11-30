@@ -96,6 +96,10 @@ class Change:
             return
         entry = {"path": path, "existed": os.path.isfile(path), "snapshot": None}
         if entry["existed"]:
+            try:                        # so undo can put the permissions back too
+                entry["mode"] = os.stat(path).st_mode & 0o7777
+            except OSError:
+                pass
             folder = os.path.join(undo_dir(self.home), self.id)
             _private(folder)
             dest = os.path.join(folder, f"{len(self.files)}.snap")
@@ -212,6 +216,8 @@ def _restore(f: dict) -> str | None:
         try:
             with os.fdopen(fd, "wb") as dst:
                 dst.write(data)
+            if isinstance(f.get("mode"), int) and os.name == "posix":
+                os.chmod(tmp, f["mode"])        # the mode the file had, not the temp file's 0600
             os.replace(tmp, path)
         except BaseException:
             if os.path.exists(tmp):
@@ -291,7 +297,10 @@ def cmd_undo(args=None, out=None, ask=None, interactive=None, home: str | None =
     changes = [x for x in _load(home) if x.get("id") != c.get("id")]
     _save(changes, home)
     _forget_snapshots(c, home)
-    out.write("  Done. It is back the way it was. "
+    no_mode = [f for f in c.get("files", []) if f.get("existed") and "mode" not in f]
+    out.write("  Done. It is back the way it was"
+              + (" (files from an older stuntkey were put back readable only by you, mode 0600). "
+                 if no_mode and os.name == "posix" else ". ")
               + ("Close and reopen Claude so it notices.\n"
                  if c.get("files") or c.get("claude_user") else "\n"))
     return 0

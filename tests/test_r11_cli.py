@@ -75,9 +75,17 @@ class PlainErrors(unittest.TestCase):
         with in_empty_dir():
             code, out, _e = run(["status"])
             self.assertEqual(code, 0)
-            self.assertIn("This folder has no stuntkey setup. Run `stuntkey setup` to set it up.", out)
+            # round 16: a headline (verdict + note), not a note followed by a red report
+            self.assertIn("No stuntkey.json in this folder. Run `stuntkey setup`", out)
+            self.assertNotIn("This folder has no stuntkey setup", out)
             code, out, _e = run(["status", "--json"])
-            self.assertEqual(json.loads(out)["services"], [])
+            doc = json.loads(out)
+            self.assertEqual(doc["services"], [])
+            # the same stable keys with or without a project file
+            for key in ("schema_version", "level", "headline", "checks", "next", "setup", "state", "note"):
+                self.assertIn(key, doc)
+            self.assertEqual(doc["schema_version"], 1)
+            self.assertTrue(all({"level", "text", "fix"} <= set(c) for c in doc["checks"]))
 
     def test_project_dir_names_folder_and_reason(self):
         with in_empty_dir() as d:

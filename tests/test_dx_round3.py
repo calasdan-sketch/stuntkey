@@ -397,7 +397,7 @@ class PlainStatusLines(unittest.TestCase):
                  fixcmd.Item("c", fixcmd.YELLOW, "three", "s"),
                  fixcmd.Item("d", fixcmd.GREEN, "four", "", fixer=fix, fix_text="h")]
         text = fixcmd.render(items)
-        self.assertIn("1 thing needs fixing and 2 to look at", text)
+        self.assertIn("1 thing to fix, 2 to look at, 1 fine.", text)
         self.assertIn("repairs 2 of the 3 marked above", text)
 
     def test_a_fresh_machine_fails_with_a_friendly_summary(self):
@@ -408,9 +408,11 @@ class PlainStatusLines(unittest.TestCase):
             code = setupcmd.cmd_test(None, None, out=out)
         text = out.getvalue()
         self.assertEqual(code, 1)
-        self.assertTrue(text.startswith("FAIL:"))
-        self.assertIn("Summary: 2 things still to switch on", text)
+        self.assertIn("NOT PROTECTED", text.splitlines()[1])      # round 16: one verdict line first
+        self.assertEqual(text.count("[xx]"), 3)                   # the verdict line + one row per problem
+        self.assertIn("2 things to fix", text)
         self.assertIn("normal", text)
+        self.assertIn("Next:", text)
 
     def test_a_real_fault_is_not_called_normal(self):
         res = setupcmd.Result(False, "FAIL: the pretend call was refused. Next: doctor.", ["a"], fault=True)
