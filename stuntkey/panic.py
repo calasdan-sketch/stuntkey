@@ -31,22 +31,8 @@ MIN_LEN = 12        # shorter values are not searched for (too many false hits)
 
 
 def add_parser(sub) -> None:
-    pn = sub.add_parser(
-        "panic", help="I leaked a key: revoke it, get a new one, find where "
-                      "the old one is still written down.",
-        description="Shows the plan and asks first. Revokes the stored key "
-                    "through the vendor's official API when there is one "
-                    "(else opens the revoke page and waits for you), gets a "
-                    "new key with the guided `get` flow, then looks for the "
-                    "OLD key in this project, its .env files, MCP configs "
-                    "and git history. Never prints a key. Terminal only.")
-    pn.add_argument("service", help="Service slug.")
-    pn.add_argument("--dry-run", action="store_true",
-                    help="Show the plan; change nothing, send nothing.")
-    pn.add_argument("--env-file", default=None,
-                    help="The .env file (default: the manifest's env_file, else .env).")
-    pn.add_argument("--no-browser", action="store_true",
-                    help="Don't auto-open the revoke and key pages.")
+    from . import cliparsers
+    cliparsers.panic_parser(sub)
 
 
 # --------------------------------------------------------------- fingerprint

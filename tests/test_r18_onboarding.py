@@ -99,10 +99,9 @@ class OsWording(unittest.TestCase):
             self.assertNotIn("password vault did not answer", " ".join(text.split()), src)
             self.assertNotIn("sign in to Windows", " ".join(text.split()), src)
 
-    @unittest.expectedFailure
     def test_proxy_and_session_say_nothing_windows_in_their_messages(self):
-        # proxy.py and session.py were owned by another builder in round 15: their
-        # "Windows password vault" messages still need ostext.vault_did_not_answer().
+        # proxy.py and session.py name the keychain through ostext (round 19: they
+        # still said "Windows password vault" on every operating system)
         for src in ("proxy.py", "session.py"):
             with open(os.path.join(ROOT, "stuntkey", src), encoding="utf-8") as f:
                 text = f.read()

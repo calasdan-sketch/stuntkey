@@ -76,6 +76,8 @@ can still get past that check: code-based leaking cannot be fully stopped by pat
 - Windows Credential Manager (and the macOS and Linux keychains) can be read by any program running as you. The keychain keeps keys from other users and machines, not from your own programs.
 - The hook is for Claude Code. Cursor, Codex, Gemini and Claude Desktop file tools have no hook, so their file reads are not checked.
 - Screenshots and the clipboard are not covered.
+- The hook reads the text of a command. Since 0.9.8 it also fails closed on shell syntax it cannot work out (`cat $(printf '.en%s' v)`), but only where a real `.env`-style file is in the working folder (or a `cd` target cannot be resolved); elsewhere that command passes. A key in an ordinary-named file (`config.txt`) is not a `.env` read: its output is masked only if stuntkey stores the key, it has a known key format or a secret-looking name beside it.
+- A program that builds a module or file name from something the command text does not show (`importlib.import_module(os.environ['M'])`) gets past any pattern. Against that, run the agent as a separate operating-system user, or in a container, that cannot open your keychain.
 - A brokered call hides the key from the agent; it cannot stop an agent misusing a key it is allowed to use.
 
 Threat model: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). Known gaps and

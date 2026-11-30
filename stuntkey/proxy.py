@@ -43,8 +43,8 @@ sk_ph_<service>_<random> (mint_tokens). It is accepted only for that service; us
 another one it is refused and written to the activity log. Every run also has a signed
 session file (stuntkey/session.py) with a time limit (`--ttl`, default 8 hours) that
 `stuntkey revoke` and `stuntkey sessions` manage; `--max-calls N` caps a run. What a
-placeholder does NOT prevent: a program running as you can still ask the Windows
-password vault for a key itself, or delete the sessions folder. It stops a leaked
+placeholder does NOT prevent: a program running as you can still ask the computer's
+keychain for a key itself, or delete the sessions folder. It stops a leaked
 environment from working for other services, after the run, or once revoked.
 
 What the program gets in its environment: an ALLOW-LIST (see ALLOW_ENV), not a
@@ -91,7 +91,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-from . import broker, caps, httpd
+from . import broker, caps, httpd, ostext
 from . import session as session_mod
 from . import policy as route
 from . import recipes as recipes_mod
@@ -713,9 +713,7 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             except Exception as e:
                 log("refused")
                 if "did not answer" in str(e):
-                    raise broker.BrokerError(
-                        "The computer's password vault did not answer, so no call was "
-                        "made. Unlock it (sign in to Windows again) and retry.", 5) from None
+                    raise broker.BrokerError(ostext.vault_did_not_answer(), 5) from None
                 from . import remote            # (was used without being imported: a NameError)
                 if isinstance(e, remote.RecipeNotApproved):
                     raise broker.BrokerError(str(e), 5) from None
@@ -880,59 +878,8 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
 # ---- commands --------------------------------------------------------------------
 
 def add_parsers(sub) -> None:
-    import argparse
-    pr = sub.add_parser("proxy", help="Run a program with AI base URLs pointing at a "
-                                      "local proxy; it never gets the real key.",
-                        usage="stuntkey proxy [--env-file F] [--print-env] [-- COMMAND ...]")
-    pr.add_argument("--env-file", default=".env")
-    pr.add_argument("--print-env", action="store_true",
-                    help="Print the variables to set and keep the proxy open "
-                         "(for tools you start yourself).")
-    pr.add_argument("--keep-env", dest="keep_env", action="append", metavar="NAME",
-                    help="Also pass this one environment variable to the program "
-                         "(it gets only a short safe list otherwise). Repeat for more; "
-                         "or set STUNTKEY_KEEP_ENV=NAME,NAME.")
-    pr.add_argument("--generic", action="store_true",
-                    help="Give the program a stand-in key and a proxy address "
-                         "(STUNTKEY_URL_<SERVICE>) for every service stuntkey can carry.")
-    pr.add_argument("--map", action="append", metavar="NAME=service[/path]",
-                    help="Make the variable NAME hold the proxy address of a service, "
-                         "for a program that reads its web address from NAME.")
-    pr.add_argument("--tunnel", action="store_true",
-                    help="Also set HTTPS_PROXY to a tunnel that only reaches the AI "
-                         "services' hosts (it adds no key and sees nothing inside).")
-    pr.add_argument("--allow-host", dest="allow_host", action="append", metavar="HOST",
-                    help="With the tunnel: one more host the program may reach "
-                         "(for example api.github.com). Repeat for more.")
-    pr.add_argument("--port", type=int, default=0,
-                    help="Use this port for the proxy (default: any free one).")
-    pr.add_argument("--ttl", default=None, metavar="TIME",
-                    help="How long this run may last, like 30m, 2h or 1d (default 8h; "
-                         "0 = no limit). When time is up the proxy refuses every call.")
-    pr.add_argument("--max-calls", dest="max_calls", type=int, default=None, metavar="N",
-                    help="Stop after N calls through this run (all services together).")
-    pr.add_argument("command", nargs=argparse.REMAINDER)
-    rv = sub.add_parser("revoke", help="Switch off running proxy runs at once "
-                                       "(`--all`, or one service).")
-    rv.add_argument("service", nargs="?", default=None, help="Cut off just this service.")
-    rv.add_argument("--all", action="store_true", help="End every open proxy run.")
-    sub.add_parser("sessions", help="List the open proxy runs (services, time left, "
-                                    "process number; never placeholders).")
-    cp = sub.add_parser("caps", help="Show or set per-key call and token caps.")
-    cps = cp.add_subparsers(dest="caps_cmd", required=True)
-    cps.add_parser("show", help="Caps and today's usage.")
-    cs = cps.add_parser("set", help="Set caps for one service (asks you first).")
-    cs.add_argument("service")
-    cs.add_argument("--calls-session", dest="calls_session", type=int)
-    cs.add_argument("--calls-hour", dest="calls_hour", type=int)
-    cs.add_argument("--calls-day", dest="calls_day", type=int)
-    cs.add_argument("--tokens-day", dest="tokens_day", type=int)
-    cs.add_argument("--clear", action="store_true", help="Remove this service's caps.")
-    sub.add_parser("stop", help="Kill switch: no API call is made through stuntkey "
-                                "until `stuntkey resume`.")
-    sub.add_parser("resume", help="Undo `stuntkey stop` (asks you first).")
-    po = sub.add_parser("policy", help="Show or approve the route policy (stuntkey.policy).")
-    po.add_argument("policy_cmd", choices=["show", "approve"])
+    from . import cliparsers
+    cliparsers.proxy_parsers(sub)
 
 
 COMMANDS = {"proxy", "caps", "stop", "resume", "policy", "revoke", "sessions"}
@@ -1065,8 +1012,8 @@ def cmd_proxy(catalog: dict, args, home: str) -> int:
                   "question. Anything else (for example GET /github/user) opens a "
                   "permission window the first time for each service, and after 3 'no' "
                   "answers nothing more is allowed. If no window can open, it is refused. "
-                  "A placeholder does not stop a program running as you from asking the "
-                  "Windows password vault for a key itself.",
+                  "A placeholder does not stop a program running as you from asking "
+                  f"{ostext.keychain_name()} for a key itself.",
                   file=sys.stderr, flush=True)
             watch(srv, guard)
             httpd.serve_forever(srv)

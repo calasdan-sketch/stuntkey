@@ -18,8 +18,8 @@ read again only when it changed). A run stops serving at once when:
     counter): treated as ended,
   * the service is on the file's revoked list (`stuntkey revoke <service>`).
 
-What this does NOT do (plain list): a program running as the same Windows user
-can still ask the Windows password vault for a key directly, so a placeholder
+What this does NOT do (plain list): a program running as the same user
+can still ask the computer's keychain for a key directly, so a placeholder
 or a session is not a lock against it, and a same-user program can delete the
 folder to end a session (that only ever makes things stricter). What it does
 give: the key never sits in the program's environment, a placeholder leaked
@@ -36,6 +36,8 @@ import re
 import secrets
 import sys
 import time
+
+from . import ostext
 
 DIR = "sessions"
 VERSION = 1
@@ -209,9 +211,9 @@ def create(home: str, tokens: dict, ttl: float = DEFAULT_TTL, max_calls: int = 0
     be reached (no run starts without a way to switch it off)."""
     key = _key(home, create=True)
     if key is None:
-        raise SessionError("stuntkey cannot reach its signing secret (the Windows password "
-                           "vault did not answer), so it cannot start a run that can be "
-                           "ended later. Unlock the vault and try again.")
+        raise SessionError("stuntkey cannot reach its signing secret ("
+                           + ostext.keychain_name() + " did not answer), so it cannot "
+                           "start a run that can be ended later. Unlock it and try again.")
     pid = os.getpid() if pid is None else pid
     now = clock()
     expires = now + ttl if ttl and ttl > 0 else 0.0

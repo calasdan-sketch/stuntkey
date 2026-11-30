@@ -495,7 +495,8 @@ def _proxy_attacks():
         srv = proxy.make_proxy({"selftest": recipe}, lambda r: {"SELFTEST_KEY": key},
                                tok, _pol(max_calls=50), resolver=_resolver(PUBLIC_IP),
                                connect=Conn)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01},
+                         daemon=True).start()
         try:
             c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
             h = {"Authorization": f"Bearer {auth or tok}", "Content-Type": "application/json"}

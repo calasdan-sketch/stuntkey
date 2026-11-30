@@ -39,6 +39,7 @@ import collections
 import contextlib
 import dataclasses
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -219,6 +220,9 @@ class Rule:
     literal: str | None = None  # text every match contains: a cheap pre-check
     trusted: bool = True        # False: a pattern from YOUR recipe, run under a timer
     disabled: bool = False
+    literals: tuple | None = None   # any-of texts every match contains (see _rule_literals)
+    literals_known: bool = False    # literals was worked out (it may still be None)
+    minwidth: int = 0               # no match is shorter than this many characters
 
 
 def _literal_prefix(pattern: str) -> int:
@@ -248,6 +252,94 @@ def _required_literal(pattern: str) -> str | None:
             break
         run += ch
     return run if len(run) >= 2 else None
+
+
+def _required_any_of(regex: re.Pattern) -> tuple[str, ...] | None:
+    """A short list of texts such that EVERY match of `regex` contains at least
+    one of them, worked out from the pattern's parse tree; None when that cannot
+    be told (a case-insensitive pattern, nothing literal in it, a parser that
+    looks different on this Python). Literal runs are joined across small
+    character sets, so `gh[pousr]_` gives ghp_, gho_, ghu_, ghs_, ghr_. Used only
+    to skip text that cannot hold a key; never to decide that something does."""
+    try:
+        if regex.flags & re.IGNORECASE:
+            return None
+        try:
+            from re import _constants as sc, _parser as sp      # 3.11 and later
+        except ImportError:
+            import sre_constants as sc
+            import sre_parse as sp
+        parsed = sp.parse(regex.pattern, regex.flags)
+        if parsed.state.flags & re.IGNORECASE:
+            return None
+
+        def requirement(items):
+            cands: list = []
+            runs = [""]
+
+            def flush():
+                nonlocal runs
+                if all(runs):
+                    cands.append(tuple(sorted(set(runs))))
+                runs = [""]
+
+            for op, av in items:
+                if op is sc.LITERAL:
+                    runs = [r + chr(av) for r in runs]
+                elif op is sc.IN and 0 < len(av) <= 8 and all(o is sc.LITERAL for o, _ in av) \
+                        and len(runs) * len(av) <= 16:
+                    runs = [r + chr(v) for r in runs for _, v in av]
+                elif op is sc.SUBPATTERN:
+                    flush()
+                    if not (av[1] or av[2]):                    # no (?i:...) style flags
+                        found = requirement(list(av[3]))
+                        if found:
+                            cands.append(found)
+                elif op is sc.BRANCH:
+                    flush()
+                    alts: list | None = []
+                    for branch in av[1]:
+                        found = requirement(list(branch))
+                        if not found:
+                            alts = None
+                            break
+                        alts.extend(found)
+                    if alts:
+                        cands.append(tuple(sorted(set(alts))))
+                elif op in (sc.MAX_REPEAT, sc.MIN_REPEAT):
+                    flush()
+                    if av[0] >= 1:
+                        found = requirement(list(av[2]))
+                        if found:
+                            cands.append(found)
+                else:
+                    flush()
+            flush()
+            if not cands:
+                return None
+            return max(cands, key=lambda c: (min(len(s) for s in c), -len(c)))
+
+        found = requirement(list(parsed))
+        return found if found and all(found) else None
+    except Exception:                    # never let an odd pattern stop a scan
+        return None
+
+
+def _rule_literals(rule: "Rule") -> tuple[str, ...] | None:
+    """The texts a line must contain (one of them) for `rule` to match, or None."""
+    if not rule.literals_known:
+        rule.literals = (rule.literal,) if rule.literal else _required_any_of(rule.regex)
+        try:
+            try:
+                from re import _parser as sp                    # 3.11 and later
+            except ImportError:
+                import sre_parse as sp
+            rule.minwidth = max(0, int(sp.parse(rule.regex.pattern, rule.regex.flags)
+                                       .getwidth()[0]))
+        except Exception:
+            rule.minwidth = 0
+        rule.literals_known = True
+    return rule.literals
 
 
 def _wrap(pattern: str) -> re.Pattern | None:
@@ -555,12 +647,81 @@ def _password_value_ok(value: str) -> bool:
     return len(set(value)) >= 4 and entropy(value) >= 2.5
 
 
+# Lower-casing for the key-name search below, one character for one character
+# (str.lower() can change a line's length), with the two non-ASCII letters that a
+# case-insensitive pattern also reads as k and s (the Kelvin sign, the long s).
+_FOLD_TABLE = {**{c: c + 32 for c in range(65, 91)}, 0x212A: ord("k"), 0x17F: ord("s")}
+_NAME_WORDS = ("key", "token", "secret", "passw", "passp", "pwd")
+
+
+def _candidate_lines(text: str, lines: list[str], rules: list[Rule], pem: bool):
+    """(line numbers that could hold a finding, the rules worth running on them),
+    or None when that cannot be told and every line must be looked at.
+
+    A line produces a finding only if it has (1) a private key header, (2) the
+    text one of the rules requires, (3) "earer" or "EARER" (Bearer), (4) "://",
+    (5) "=" or ":" and a word the secret-name patterns need (key, token, secret,
+    pass...), or (6) nothing but one long token. Those are exactly the gates
+    _scan_line tests, found here for the whole file at once with str.find at
+    memory speed, so an ordinary source line costs nothing. Anything this skips
+    is a line _scan_line would have returned [] for."""
+    active = []
+    terms = ["PRIVATE KEY-----", "earer", "EARER", "://"]
+    weak = []                       # (texts, shortest possible match): too common to search for
+    for rule in rules:
+        lits = _rule_literals(rule)
+        if lits is None:
+            return None
+        here = [t for t in lits if t in text]
+        if here:
+            active.append(rule)
+            if min(map(len, here)) >= 3 or rule.minwidth < 24:
+                terms.extend(here)
+            elif rule.trusted:
+                weak.append(rule)
+            else:
+                return None         # a pattern of yours runs only under its timer
+    ends = list(itertools.accumulate(map(len, text.splitlines(True))))
+    if len(ends) != len(lines):
+        return None
+    hit: set[int] = set()
+    for rule in weak:           # a short common text: ask the pattern itself, on lines long enough
+        width, search = rule.minwidth, rule.regex.search
+        hit.update(i for i, line in enumerate(lines)
+                   if len(line) >= width and (len(line) > CHUNK or search(line)))
+    find = text.find
+    for term in set(terms):
+        i = find(term)
+        while i >= 0:
+            hit.add(bisect.bisect_right(ends, i))
+            i = find(term, i + 1)
+    low = text.lower() if text.isascii() else text.translate(_FOLD_TABLE)
+    if len(low) == len(text):
+        for term in _NAME_WORDS:
+            i = low.find(term)
+            while i >= 0:
+                n = bisect.bisect_right(ends, i)
+                if n not in hit:
+                    line = lines[n]
+                    if "=" in line or ":" in line:
+                        hit.add(n)
+                i = low.find(term, i + 1)
+    else:
+        return None
+    if not pem:
+        hit.update(i for i, line in enumerate(lines)
+                   if len(line) > 23 and " " not in (s := line.strip()) and len(s) > 23)
+    return sorted(hit), active
+
+
 def scan_text(text: str, rel: str, rules: list[Rule], catalog: dict,
               words: dict[str, str] | None = None,
-              budget: Budget | None = None) -> list[Finding]:
+              budget: Budget | None = None, _gate: bool = True) -> list[Finding]:
     """Find keys in one file's text. Pure: no files, no network. Every pattern
     runs on a piece of a line of at most CHUNK characters (or ASSIGN_WINDOW),
-    so the time is proportional to the size; `budget` stops it early."""
+    so the time is proportional to the size; `budget` stops it early. Only lines
+    that could hold a finding are examined (`_gate=False` examines every line:
+    the same answer, slower; the tests compare the two)."""
     words = words if words is not None else _name_tokens(catalog)
     budget = budget or Budget(FILE_SECONDS)
     findings: list[Finding] = []
@@ -572,9 +733,19 @@ def scan_text(text: str, rel: str, rules: list[Rule], catalog: dict,
     # sitting beside a PEM block in the same file is missed; track the BEGIN/END
     # range per line if that turns up in practice.
     pem = "-----BEGIN " in text
-    for number, raw in enumerate(lines, 1):
+    numbers = None
+    if _gate:
+        picked = _candidate_lines(text, lines, rules, pem)
+        if picked is not None:
+            numbers, rules = ([i + 1 for i in picked[0]], picked[1])
+    if numbers is None:
+        numbers = range(1, len(lines) + 1)
+    elif lines:
+        budget.expired()            # as the first line's check would have
+    for number in numbers:
         if budget.expired():
             break
+        raw = lines[number - 1]
         nxt = lines[number] if number < len(lines) else ""
         room = MAX_FINDINGS_PER_FILE - len(findings)
         found = _scan_line(raw, nxt, number, rel, rules, catalog, words, budget, room,

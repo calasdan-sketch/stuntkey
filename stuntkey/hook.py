@@ -29,28 +29,33 @@ README for what could not be confirmed).
 
 from __future__ import annotations
 
-import base64
-import binascii
-import datetime
-import difflib
-import hashlib
 import json
 import os
 import fnmatch
 import posixpath
 import re
-import shlex
-import shutil
-import subprocess
 import sys
-import sysconfig
-import tempfile
 import time
-import urllib.parse
 
+from ._lazy import LazyModule as _LazyModule
 from . import hooksec
 from . import logfacts
 from . import recipes as recipes_mod
+
+# Needed only on a rare path (installing the hook, a backup, a diff, a base64
+# disguise to decode), so loaded when first used: this program starts again for
+# every tool call, and each of these is a millisecond or two.
+base64 = _LazyModule("base64")
+binascii = _LazyModule("binascii")
+datetime = _LazyModule("datetime")
+difflib = _LazyModule("difflib")
+hashlib = _LazyModule("hashlib")
+shlex = _LazyModule("shlex")
+shutil = _LazyModule("shutil")
+subprocess = _LazyModule("subprocess")
+sysconfig = _LazyModule("sysconfig")
+tempfile = _LazyModule("tempfile")
+urlparse = _LazyModule("urllib.parse")
 
 # Tools that can show a file's contents or run a command that does:
 #   Read, Grep      - the file tools (tool_input: file_path / path / glob)
@@ -1268,7 +1273,7 @@ def decide_mcp_paths(payload) -> str | None:
             continue
         s = raw
         if s[:5].lower() == "file:":
-            s = re.sub(r"^//[^/]*", "", urllib.parse.unquote(s[5:]))
+            s = re.sub(r"^//[^/]*", "", urlparse.unquote(s[5:]))
             if re.match(r"^/[A-Za-z]:[/\\]", s):
                 s = s[1:]
         for v in {s, expand_short_names(s), *_real_paths(s, _payload_cwd(payload))}:
@@ -3209,11 +3214,12 @@ def save_settings(path: str, data: dict, had_file: bool) -> str | None:
     return backup
 
 
-def self_test(handler: dict | str, run=subprocess.run) -> bool:
+def self_test(handler: dict | str, run=None) -> bool:
     """Start the hook the way Claude Code does - exec form: the program with
     its arguments, no shell; shell form: `sh -c <string>` - on a made-up Read
     of .env and see that it says no. `handler` is always one THIS install
     generated, never one read from a file."""
+    run = run or subprocess.run
     if isinstance(handler, str):
         handler = {"command": handler}
     sample = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Read",
@@ -3246,12 +3252,13 @@ def _backup_note(backup: str | None, project: bool) -> str:
     return text
 
 
-def cmd_hook(args, out=None, err=None, run=subprocess.run) -> int:
+def cmd_hook(args, out=None, err=None, run=None) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
     action = args.hook_cmd
     if action == "check":
         return cmd_check()
+    run = run or subprocess.run
     path = _resolve_path(args)
     shown = recipes_mod.printable(path)
     try:

@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from . import __version__
-from . import extras, ostext
+from . import ostext
 from . import recipes as recipes_mod
 
 
@@ -44,6 +44,7 @@ class _Lazy:
         delattr(self._mod(), attr)
 
 
+extras = _Lazy("extras")
 connect_mod = _Lazy("connect")
 keychain_mod = _Lazy("keychain")
 mcp_mod = _Lazy("mcp")
@@ -70,14 +71,22 @@ def _harden_streams() -> None:
             pass
 
 
-from . import fixcmd as _fixcmd  # noqa: E402  (the one "Start here" text)
+def _next_steps() -> str:
+    """What `stuntkey` alone prints. Built when asked for (it needs fixcmd,
+    which the hook's start-up must not load); `cli.NEXT_STEPS` still works."""
+    from . import fixcmd as _fixcmd  # the one "Start here" text
+    return ("stuntkey: let your AI use your API keys without holding them.\n\n"
+            + _fixcmd.render_start_here().rstrip("\n") + "\n\n"
+            "Is something not working? `stuntkey status` shows green, yellow or red; "
+            "`stuntkey fix` repairs it.\n"
+            "`stuntkey help` shows the five commands you need; `stuntkey help --all` lists "
+            "about two dozen; `stuntkey help --everything` lists every one.")
 
-NEXT_STEPS = ("stuntkey: let your AI use your API keys without holding them.\n\n"
-              + _fixcmd.render_start_here().rstrip("\n") + "\n\n"
-              "Is something not working? `stuntkey status` shows green, yellow or red; "
-              "`stuntkey fix` repairs it.\n"
-              "`stuntkey help` shows the five commands you need; `stuntkey help --all` lists "
-              "about two dozen; `stuntkey help --everything` lists every one.")
+
+def __getattr__(name: str):
+    if name == "NEXT_STEPS":
+        return _next_steps()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _show_banner(cmd: str) -> None:
@@ -122,6 +131,102 @@ class _Parser(argparse.ArgumentParser):
         return ()
 
 
+class _Recorder:
+    """What a deferred parser hands back for add_argument(), add_subparsers() and
+    the like: it remembers the call, and replays it on the real object later."""
+
+    def __init__(self):
+        self.__dict__["_calls"] = []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def record(*args, **kwargs):
+            child = _Recorder()
+            self._calls.append((name, args, kwargs, child))
+            return child
+        return record
+
+    def __setattr__(self, name, value):
+        self._calls.append((None, (name, value), {}, None))
+
+
+def _replay(recorder: "_Recorder", real) -> None:
+    for name, args, kwargs, child in recorder._calls:
+        if name is None:
+            setattr(real, *args)
+        else:
+            made = getattr(real, name)(*args, **kwargs)
+            if child is not None:
+                _replay(child, made)
+
+
+class _DeferredParser(_Recorder):
+    """One command's parser, built the first time it is used.
+
+    ~60 commands are defined every time stuntkey starts, and only one runs
+    (`--help` shows none of their options). Defining a command's name and help
+    line is cheap; its parser and options are only built when that command is
+    parsed, asked for help, or looked into. Everything else sees it through
+    `.choices` like any parser."""
+
+    _BUILDERS = frozenset({"add_argument", "add_mutually_exclusive_group",
+                           "add_argument_group", "add_subparsers", "set_defaults"})
+
+    def __init__(self, action, name, kwargs):
+        super().__init__()
+        self.__dict__.update(_action=action, _name=name, _kwargs=kwargs, _real=None)
+
+    def _build(self):
+        real = self.__dict__["_real"]
+        if real is None:
+            action = self._action
+            saved = list(action._choices_actions)       # the help line is in already
+            real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            action._choices_actions[:] = saved
+            self.__dict__["_real"] = real
+            _replay(self, real)
+        return real
+
+    def __getattr__(self, name):
+        if name in self._BUILDERS and self.__dict__["_real"] is None:
+            return super().__getattr__(name)
+        return getattr(self._build(), name)
+
+    def __setattr__(self, name, value):
+        if self.__dict__["_real"] is None:
+            super().__setattr__(name, value)
+        else:
+            setattr(self._real, name, value)
+
+    def parse_known_args(self, *args, **kwargs):
+        return self._build().parse_known_args(*args, **kwargs)
+
+
+def _defer_subparsers(sub) -> None:
+    """Make sub.add_parser(...) record the command instead of building it. Any
+    surprise (an argparse that looks different) means: build everything now."""
+    real_add = sub.add_parser
+
+    def add_parser(name, **kwargs):
+        try:
+            aliases = tuple(kwargs.get("aliases", ()))
+            if "help" in kwargs:
+                sub._choices_actions.append(
+                    sub._ChoicesPseudoAction(name, aliases, kwargs["help"]))
+            kw = dict(kwargs)
+            kw.pop("help", None)
+            deferred = _DeferredParser(sub, name, kw)
+            sub._name_parser_map[name] = deferred
+            for alias in aliases:
+                sub._name_parser_map[alias] = deferred
+            return deferred
+        except (AttributeError, TypeError):
+            return real_add(name, **kwargs)
+    sub.add_parser = add_parser
+
+
 def _build_parser() -> argparse.ArgumentParser:
     from . import fixcmd
     p = _Parser(
@@ -142,6 +247,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         ".env live). Without it, stuntkey.json is looked for "
                         "here and up to the git project's top folder, no further.")
     sub = p.add_subparsers(dest="cmd")
+    _defer_subparsers(sub)
 
     sc = sub.add_parser(
         "scan", help="Find API keys that leaked into files an AI agent can read.",
@@ -481,12 +587,10 @@ def _build_parser() -> argparse.ArgumentParser:
     f.add_argument("--refresh", action="store_true",
                    help="Re-download the directory (cached 7 days).")
     extras.add_parsers(sub)
-    from . import panic as panic_mod
-    panic_mod.add_parser(sub)
-    from . import mint as mint_mod
-    mint_mod.add_parser(sub)
-    from . import proxy as proxy_mod
-    proxy_mod.add_parsers(sub)
+    from . import cliparsers        # argparse only: not panic, mint and proxy
+    cliparsers.panic_parser(sub)
+    cliparsers.mint_parser(sub)
+    cliparsers.proxy_parsers(sub)
     rs = sub.choices.get("resume")
     if rs is not None:
         rs.add_argument("--yes", action="store_true",
@@ -1104,6 +1208,23 @@ def _store_where_key_lives(recipe: dict) -> str:
 
 def _main(argv: list[str] | None = None) -> int:
     _harden_streams()
+    raw = sys.argv[1:] if argv is None else argv
+    if len(raw) == 2 and raw[0] == "hook" and raw[1] == "check":
+        # The program Claude Code starts before EVERY tool call. It does exactly
+        # what the general path below does for `hook check` (settle the old
+        # ~/.oathkey folder, run the check) but without building the 60-command
+        # parser or loading anything else: ~25 ms, not ~100 ms.
+        if argv is None:        # a real start, not a test calling main([...])
+            from . import _recache
+            _recache.install()
+        from . import migrate as migrate_mod
+        migrate_mod.copy_home()
+        from . import hook as hook_mod
+        return hook_mod.cmd_check()
+    if len(raw) == 1 and raw[0] == "--version":
+        # same words argparse prints for --version, without building the parser
+        sys.stdout.write(f"stuntkey {__version__}\n")
+        raise SystemExit(0)
     from . import migrate as migrate_mod
     parser = _build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1114,7 +1235,7 @@ def _main(argv: list[str] | None = None) -> int:
         # run: it must not open anything of the person's.
         migrate_mod.copy_home()
     if args.cmd is None:
-        print(NEXT_STEPS)
+        print(_next_steps())
         return 0
     if args.cmd in ("help", "completion"):      # need the parser itself
         from . import fixcmd

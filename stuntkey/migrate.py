@@ -15,9 +15,7 @@ Nothing here ever prints a key.
 from __future__ import annotations
 
 import os
-import shutil
 import sys
-import tempfile
 
 LEGACY_DIR = ".oathkey"
 NEW_DIR = ".stuntkey"
@@ -27,8 +25,21 @@ _noted: set = set()
 
 
 def _homes() -> list[str]:
-    from . import consent
-    return list(dict.fromkeys((os.path.expanduser("~"), consent.home_dir())))
+    # consent.home_dir() when consent is loaded (a test may have replaced it);
+    # otherwise the same lookup without loading consent, which this runs before
+    # EVERY command - the hook included - and which pulls in a dozen modules
+    consent = sys.modules.get((__package__ or "stuntkey") + ".consent")
+    if consent is not None:
+        home = consent.home_dir()
+    else:
+        home = os.path.expanduser("~")
+        if os.name == "posix":
+            try:
+                import pwd
+                home = pwd.getpwuid(os.getuid()).pw_dir
+            except (ImportError, KeyError, OSError):
+                pass
+    return list(dict.fromkeys((os.path.expanduser("~"), home)))
 
 
 def _unused(new: str) -> bool:
@@ -51,6 +62,8 @@ def copy_home(home: str | None = None, err=None) -> bool:
         if not os.path.isdir(old) or not _unused(new):
             continue
         tmp = None
+        import shutil
+        import tempfile
         try:
             tmp = tempfile.mkdtemp(prefix=".stuntkey-migrate-", dir=base)
             dest = os.path.join(tmp, NEW_DIR)

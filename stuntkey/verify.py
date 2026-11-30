@@ -113,7 +113,7 @@ def run_checks() -> list:
         with _throwaway_home() as home:
             _Upstream.hits = []
             up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-            threading.Thread(target=up.serve_forever, daemon=True).start()
+            threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
             tokens = proxy.mint_tokens(catalog)
             policy = broker.Policy(home=home, project_dir=home, max_calls=100)
             connect = lambda host, timeout: http.client.HTTPConnection(   # noqa: E731
@@ -121,7 +121,7 @@ def run_checks() -> list:
             srv = proxy.make_proxy(catalog, lambda r: {var: fake}, tokens, policy, None,
                                    port=0, resolver=PUBLIC, connect=connect)
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
             path = f"/{service}/v1/chat/completions"
             stopped = False
             try:

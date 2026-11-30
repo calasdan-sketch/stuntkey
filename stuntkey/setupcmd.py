@@ -70,7 +70,10 @@ def _fake_round_trip() -> tuple:
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Fake)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # poll_interval: shutdown() waits for the next poll (0.5 s by default), which
+    # was most of the time `stuntkey test` took
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                              daemon=True)
     thread.start()
     work = tempfile.mkdtemp(prefix="skcheck")
     try:
