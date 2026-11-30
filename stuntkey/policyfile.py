@@ -40,6 +40,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import time
 
 from .brokererror import BrokerError
@@ -61,6 +62,12 @@ _SECRETISH = re.compile(
     r"(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
     r"AKIA[0-9A-Z]{12,}|sk_(live|test)_[A-Za-z0-9]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY)")
 _HOST = re.compile(r"(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
+_SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}", re.ASCII)
+
+
+def _q(value, n: int = 40) -> str:
+    """A name from the file, safe to print: escapes and control characters shown as text."""
+    return json.dumps(str(value)[:n])[1:-1]
 
 
 def policy_path(project_dir: str) -> str:
@@ -121,13 +128,13 @@ def validate(text: str):
         return None, [(1, f"not valid JSON: {str(e)[:60]}")]
     w = _Where(text)
     for d in dups:
-        errors.append((w.line(d), f'the name "{str(d)[:40]}" appears twice in one object '
+        errors.append((w.line(d), f'the name "{_q(d)}" appears twice in one object '
                                   "(the last would win silently)"))
     if not isinstance(data, dict):
         return None, [(1, "the file must be a JSON object")]
     for k in data:
         if k not in TOP_KEYS:
-            errors.append((w.line(k), f'unknown key "{str(k)[:40]}"{_near(k, TOP_KEYS)} '
+            errors.append((w.line(k), f'unknown key "{_q(k)}"{_near(k, TOP_KEYS)} '
                                       f"(allowed: {', '.join(TOP_KEYS)})"))
     if data.get("version", 1) != 1:
         errors.append((w.line("version"), "version must be 1"))
@@ -138,7 +145,7 @@ def validate(text: str):
     else:
         for k in eg:
             if k not in EGRESS_KEYS:
-                errors.append((w.line("egress", k), f'unknown key "{str(k)[:40]}" in egress'
+                errors.append((w.line("egress", k), f'unknown key "{_q(k)}" in egress'
                                                     f"{_near(k, EGRESS_KEYS)}"))
         if not isinstance(eg.get("deny_unmatched", False), bool):
             errors.append((w.line("egress", "deny_unmatched"), "deny_unmatched must be true or false"))
@@ -153,13 +160,21 @@ def validate(text: str):
     w.move_to("services")
     for name, rule in services.items():
         w.move_to(name)
+        if not _SERVICE.fullmatch(name):
+            errors.append((w.line(name), f'the service name "{_q(name)}" must be letters, digits, ".", "_" or "-" '
+                                         "only (a name with a space or an odd character would never match a service)"))
+            continue
+        if str(name).lower() in rules:
+            errors.append((w.line(name), f'"{_q(name)}" is the same service as an earlier name in a different '
+                                         "letter case (the last would win silently)"))
+            continue
         if not isinstance(rule, dict):
-            errors.append((w.line(name), f'"{str(name)[:40]}" must be an object'))
+            errors.append((w.line(name), f'"{_q(name)}" must be an object'))
             continue
         for k in rule:
             if k not in SERVICE_KEYS:
-                errors.append((w.line(name, k), f'"{str(name)[:40]}" has an unknown key '
-                               f'"{str(k)[:40]}"{_near(k, SERVICE_KEYS)} (allowed: {", ".join(SERVICE_KEYS)})'))
+                errors.append((w.line(name, k), f'"{_q(name)}" has an unknown key '
+                               f'"{_q(k)}"{_near(k, SERVICE_KEYS)} (allowed: {", ".join(SERVICE_KEYS)})'))
         r = {"hosts": None, "methods": None, "paths": None, "approval": DEFAULT_MODE,
              "max_calls": None}
         if "hosts" in rule:
@@ -171,7 +186,7 @@ def validate(text: str):
             else:
                 for m in ms:
                     if m.upper() not in KNOWN_METHODS:
-                        errors.append((w.line(name, "methods"), f'unknown method "{m[:20]}"'
+                        errors.append((w.line(name, "methods"), f'unknown method "{_q(m, 20)}"'
                                        f"{_near(m, [x.lower() for x in KNOWN_METHODS])}"))
                 r["methods"] = frozenset(m.upper() for m in ms) & KNOWN_METHODS
         ro = rule.get("read_only", False)
@@ -228,7 +243,7 @@ def _hosts(value, w, where, errors):
     for h in value:
         h2 = h.strip().lower()
         if not _HOST.fullmatch(h2) or h2 in ("*", "*."):
-            errors.append((w.line(*where), f'"{h[:40]}" is not a host name (no scheme, port or path)'))
+            errors.append((w.line(*where), f'"{_q(h)}" is not a host name (no scheme, port or path)'))
         else:
             out.append(h2)
     return out
@@ -305,9 +320,19 @@ def _within(host: str, patterns) -> bool:
     return host in patterns or host_ok(host, patterns)
 
 
-def _rule_tighter(old: dict, new: dict) -> bool:
-    if old["hosts"] is not None:
-        if new["hosts"] is None or not all(_within(h, old["hosts"]) for h in new["hosts"]):
+def _eff_hosts(rules: dict, rule: dict):
+    """The hosts a rule really allows: its own, else (under deny_unmatched) the egress list, else any."""
+    if rule["hosts"] is not None:
+        return rule["hosts"]
+    eg = rules["egress"]
+    return tuple(eg["allow_hosts"]) if eg["deny_unmatched"] else None
+
+
+def _rule_tighter(old: dict, new: dict, old_hosts="same", new_hosts="same") -> bool:
+    old_hosts = old["hosts"] if old_hosts == "same" else old_hosts
+    new_hosts = new["hosts"] if new_hosts == "same" else new_hosts
+    if old_hosts is not None:
+        if new_hosts is None or not all(_within(h, old_hosts) for h in new_hosts):
             return False
     if old["methods"] is not None:
         if new["methods"] is None or not new["methods"] <= old["methods"]:
@@ -336,7 +361,12 @@ def is_tightening(old: dict | None, new: dict) -> bool:
         if svc not in new["services"]:
             return False          # dropping a rule loosens
     for svc, nr in new["services"].items():
-        if not _rule_tighter(old["services"].get(svc, _DEFAULT), nr):
+        orr = old["services"].get(svc)
+        if orr is None:
+            if oe["deny_unmatched"]:
+                return False      # a service the old file refused outright is now allowed
+            orr = _DEFAULT
+        if not _rule_tighter(orr, nr, _eff_hosts(old, orr), _eff_hosts(new, nr)):
             return False
     return True
 
@@ -389,7 +419,9 @@ def _key(home: str, create: bool = False):
 def read_store(home: str) -> tuple[dict, str]:
     """({file key: entry}, problem). A record that does not verify counts as empty."""
     path = _store_path(home)
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
+        if _key(home) is not None:       # a key exists, so a record was written once and is gone now
+            return {}, "the policy approval record is missing"
         return {}, ""
     try:
         with open(path, "rb") as f:
@@ -404,6 +436,8 @@ def read_store(home: str) -> tuple[dict, str]:
         if not isinstance(sig, str) or not hmac.compare_digest(
                 sig, hmac.new(key, _canon(entries), hashlib.sha256).hexdigest()):
             return {}, "the policy approval record does not match its signature"
+    elif sig:
+        return {}, "the policy approval record is signed but its key cannot be reached"
     return entries, ""
 
 
@@ -422,13 +456,38 @@ def _fkey(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _find(entries: dict, fk: str) -> str:
+    """The record's own spelling of this file's key: a project reached as /Home/X on a
+    case-insensitive disk is the same project as /home/x."""
+    if fk in entries:
+        return fk
+    low = fk.lower()
+    for k in entries:
+        if isinstance(k, str) and k.lower() == low:
+            return k
+    return fk
+
+
 def _read_file(path: str):
+    parent = os.path.dirname(path)
+    if os.path.islink(parent):
+        raise BrokerError(f"{parent} is a link, so no call was made (a linked folder could hold a "
+                          "different policy file than the one that was approved).", 5)
     if not os.path.lexists(path):
         return None
     if os.path.islink(path) or not os.path.isfile(path):
         raise BrokerError(f"{path} is not a plain file, so no call was made.", 5)
-    with open(path, "rb") as f:
-        raw = f.read(MAX_BYTES + 1)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise BrokerError(f"{path} could not be opened as a plain file, so no call was made.", 5) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):     # swapped for a pipe or a device after the check
+            raise BrokerError(f"{path} is not a plain file, so no call was made.", 5)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(MAX_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(raw) > MAX_BYTES:
         raise BrokerError(f"{path} is too big to be a policy file.", 5)
     return raw
@@ -469,7 +528,7 @@ def load_checked(home: str, project_dir: str):
 def _load_uncached(home: str, path: str):
     raw = _read_file(path)
     entries, problem = read_store(home)
-    fk = _fkey(path)
+    fk = _find(entries, _fkey(path))
     entry = entries.get(fk)
     if raw is None:
         if entry:
@@ -527,8 +586,9 @@ def approve(home: str, project_dir: str, ask) -> int:
     if not ask(f"Use this project policy ({path}):\n" + describe(rules)):
         return 0
     entries, _p = read_store(home)
-    old = entries.get(_fkey(path)) or {}
-    entries[_fkey(path)] = {"sha256": hashlib.sha256(raw).hexdigest(),
+    fk = _find(entries, _fkey(path))
+    old = entries.get(fk) or {}
+    entries[fk] = {"sha256": hashlib.sha256(raw).hexdigest(),
                             "rules": _jsonable(rules), "auto": False, "at": int(time.time()),
                             "once": old.get("once", [])}
     _write_store(home, entries)
@@ -538,7 +598,7 @@ def approve(home: str, project_dir: str, ask) -> int:
 
 def forget(home: str, project_dir: str) -> bool:
     entries, _p = read_store(home)
-    gone = entries.pop(_fkey(policy_path(project_dir)), None) is not None
+    gone = entries.pop(_find(entries, _fkey(policy_path(project_dir))), None) is not None
     if gone:
         _write_store(home, entries)
     _cache.clear()
@@ -549,13 +609,13 @@ def forget(home: str, project_dir: str) -> bool:
 
 def seen_once(home: str, project_dir: str, service: str, host: str) -> bool:
     entries, _p = read_store(home)
-    e = entries.get(_fkey(policy_path(project_dir))) or {}
+    e = entries.get(_find(entries, _fkey(policy_path(project_dir)))) or {}
     return f"{service}|{host}" in (e.get("once") or [])
 
 
 def remember_once(home: str, project_dir: str, service: str, host: str) -> None:
     entries, _p = read_store(home)
-    fk = _fkey(policy_path(project_dir))
+    fk = _find(entries, _fkey(policy_path(project_dir)))
     e = entries.get(fk)
     if not e:
         return
