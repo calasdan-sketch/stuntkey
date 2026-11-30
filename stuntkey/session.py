@@ -149,9 +149,9 @@ def _open_private(path: str, exclusive: bool = False):
 
 def _file_sig(st) -> tuple:
     """What tells one file from another with the same name: time of change, size,
-    inode and the inode's change time (a copy, a restore or a hard link put back
+    inode, the inode's change time and its link count (a copy, a restore or a hard link put back
     changes at least one of them, even when `cp -p` copied the modified time)."""
-    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_nlink)
 
 
 def _put(path: str, doc: dict) -> None:
