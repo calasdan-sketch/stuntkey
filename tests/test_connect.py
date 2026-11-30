@@ -93,7 +93,7 @@ class TestConnect(unittest.TestCase):
         env = os.path.join(tmp, ".env")
         code, output, _ = self._run(["bad-key", SECRET], [False, True], env)
         self.assertEqual(code, 0)
-        self.assertIn("key rejected", output)
+        self.assertIn("key was rejected by", output)
         with open(env, encoding="utf-8") as f:
             self.assertIn(SECRET, f.read())
         self.assertNotIn("bad-key", output)

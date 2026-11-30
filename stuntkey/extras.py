@@ -122,12 +122,16 @@ def add_parsers(sub) -> None:
     fx.add_argument("--json", action="store_true",
                     help="Only list what could be repaired, as JSON (changes nothing "
                          "unless --yes is also given).")
-    hp = sub.add_parser("help", help="The commands you use every day; --all lists "
-                                     "every command.")
+    hp = sub.add_parser("help", help="The five commands you use every day; --all lists "
+                                     "about two dozen, --everything lists every one.")
     hp.add_argument("topic", nargs="?", default=None,
                     help="A command name, for more about that one.")
     hp.add_argument("--all", action="store_true",
-                    help="List every command, grouped by what you want to do.")
+                    help="List the commands most people ever need (about two dozen), "
+                         "grouped by what you want to do.")
+    hp.add_argument("--everything", action="store_true",
+                    help="List every command, including older spellings (connect, add, "
+                         "import, mint, init, install) and expert tools.")
     for tname in ("test", "check", "try-it"):       # check and try-it are the same command
         kw = {"help": "Check that it all works: one line, PASS or FAIL, and the "
                       "next step."} if tname == "test" else {}

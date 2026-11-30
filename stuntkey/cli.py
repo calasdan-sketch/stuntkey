@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from . import __version__
-from . import extras
+from . import extras, ostext
 from . import recipes as recipes_mod
 
 
@@ -76,7 +76,8 @@ NEXT_STEPS = ("stuntkey: let your AI use your API keys without holding them.\n\n
               + _fixcmd.render_start_here().rstrip("\n") + "\n\n"
               "Is something not working? `stuntkey status` shows green, yellow or red; "
               "`stuntkey fix` repairs it.\n"
-              "`stuntkey help` lists the everyday commands; `stuntkey help --all` lists all of them.")
+              "`stuntkey help` shows the five commands you need; `stuntkey help --all` lists "
+              "about two dozen; `stuntkey help --everything` lists every one.")
 
 
 def _show_banner(cmd: str) -> None:
@@ -127,10 +128,11 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="stuntkey",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Let your AI use your API keys without holding them: guided "
-                    "setup, tested, kept in your computer's safe store (on Windows, "
-                    "Credential Manager). The key is never shown or written to a log.\n\n"
+                    "setup, tested, kept in your computer's safe store ("
+                    + ostext.keychain_name() + "). The key is never shown or written to a log.\n\n"
                     + fixcmd.render_start_here().rstrip("\n") + "\n\n"
-                    "The main commands are below. `stuntkey help --all` lists every command (more than 50):",
+                    "The five main commands are below. `stuntkey help --all` lists about two "
+                    "dozen; `stuntkey help --everything` lists every command (more than 50):",
         epilog="Find keys lying around in your files: `stuntkey scan`. "
                "What stuntkey does not protect: `stuntkey limits`.")
     p.add_argument("--version", action="version",
@@ -145,15 +147,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "scan", help="Find API keys that leaked into files an AI agent can read.",
         description="Find API keys in the files an AI agent reads (.env files, "
                     "CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules, the .claude "
-                    "folder) and say what to do about each. Works offline; a "
+                    "folder) and in ordinary source and config files (.js, .py, "
+                    ".yml, .json ... up to 256 KB each), and say what to do about "
+                    "each service found. The result line says how many files were "
+                    "NOT looked at. Works offline; a "
                     "key is never shown in full. Exit status: 0 nothing found, "
                     "1 keys found, 2 could not run or the scan was INCOMPLETE "
                     "(a limit was hit, so a clean result cannot be trusted).")
     sc.add_argument("path", nargs="?", default=".",
                     help="Folder to scan (default: this folder), or one file.")
     sc.add_argument("--all", action="store_true",
-                    help="Scan every text file in the folder, not just the "
-                         "files an AI agent reads.")
+                    help="Scan every text file in the folder, with no size or "
+                         "count limit (the default reads agent, .env, source and "
+                         "config files).")
     fmt = sc.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="Print the result as JSON.")
     fmt.add_argument("--sarif", action="store_true",
@@ -295,17 +301,22 @@ def _build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--json", action="store_true", help="Machine-readable output.")
 
     dr = sub.add_parser(
-        "doctor-recipes", help="Check that the recipes' web addresses still work.",
-        description="Visit every recipe's key page, docs link and test server "
-                    "over HTTPS - with NO key, nothing secret - and report "
-                    "moved or gone pages. Exit status: 0 nothing rotted, 1 "
-                    "something rotted, 2 could not run.")
+        "doctor-recipes", help="Check that the recipes' web addresses still work "
+                               "(makes live network calls).",
+        description="LIVE NETWORK CALLS: visits every recipe's key page, docs link "
+                    "and test server over HTTPS - with NO key, nothing secret - and "
+                    "reports moved or gone pages. You are asked first (add --live to "
+                    "agree in advance; a script must). Exit status: 0 nothing rotted, "
+                    "1 something rotted, 2 could not run or not agreed.")
     dr.add_argument("service", nargs="*", help="Only these services.")
     dr.add_argument("--json", action="store_true", help="Print the result as JSON.")
     dr.add_argument("--timeout", type=float, default=15.0,
                     help="Seconds to wait for each address (default 15).")
     dr.add_argument("--my-recipes", action="store_true",
                     help="Also check the recipes in ~/.stuntkey/recipes.")
+    dr.add_argument("--live", action="store_true",
+                    help="Agree to the network calls (no key is sent). Without it you "
+                         "are asked first, and a script must pass --live.")
 
     fg = sub.add_parser("forget", help="Remove a stored key: from the OS "
                                        "keychain and from the .env file.")
@@ -388,6 +399,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Connect the services in this project's stuntkey.json, "
                          "one by one (the old behaviour of this command).")
     su.add_argument("--env-file", default=None, help="Override the .env file.")
+    su.add_argument("--file-store", action="store_true",
+                    help="This computer has no OS keychain: keep keys in an owner-only "
+                         ".env file instead (weaker than a keychain; added to .gitignore). "
+                         "Asked about automatically when no keychain is found.")
     su.add_argument("--dry-run", action="store_true", help="Say what would be done.")
     su.add_argument("--no-browser", action="store_true", help="Don't auto-open key pages.")
     su.add_argument("--clipboard", action="store_true", help="Copy-and-go for each key.")
@@ -484,7 +499,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 # What `stuntkey --help` lists. Every other command still works and is listed by
 # `stuntkey help --all`; showing ~65 names at once hid the three that matter.
-CORE_COMMANDS = ("setup", "get", "try", "test", "status", "undo", "limits", "help")
+CORE_COMMANDS = ("setup", "get", "status", "run", "undo", "help")
 
 
 def _trim_visible_help(parser, sub) -> None:
@@ -964,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             sys.stderr.write("\nI could not read your answer: this window cannot take "
                              "typing. Run the command in a normal terminal window "
-                             "(Command Prompt, PowerShell or Terminal). Nothing was "
+                             f"({ostext.terminal_list()}). Nothing was "
                              "saved.\n")
             sys.stderr.flush()
         except (OSError, ValueError):
@@ -1055,7 +1070,6 @@ def _status_without_project(args) -> int:
         print(note)
     sys.stdout.write(fixcmd.render(items))
     sys.stdout.write(_status_extras(args, catalog))
-    sys.stdout.write("\n  " + fixcmd.protected_line(items) + "\n")
     return _maybe_fix(args, catalog, 0)
 
 
@@ -1111,7 +1125,9 @@ def _main(argv: list[str] | None = None) -> int:
                 parser.parse_args([args.topic, "--help"])
             except SystemExit as e:
                 return int(e.code or 0)
-        if getattr(args, "all", False):
+        if getattr(args, "everything", False):
+            sys.stdout.write(fixcmd.render_help(parser, everything=True))
+        elif getattr(args, "all", False):
             sys.stdout.write(fixcmd.render_help(parser))
         else:
             sys.stdout.write(fixcmd.render_everyday())
@@ -1237,7 +1253,6 @@ def _main(argv: list[str] | None = None) -> int:
             items = fixcmd.collect(catalog)
             sys.stdout.write(fixcmd.render(items))
             sys.stdout.write(_status_extras(args, catalog))
-            sys.stdout.write("\n  " + fixcmd.protected_line(items) + "\n")
         return _maybe_fix(args, catalog, code)
     if args.cmd == "setup":
         from . import projectcmds
@@ -1274,7 +1289,10 @@ def _main(argv: list[str] | None = None) -> int:
                 return 2
         args.clipboard = (args.clipboard or not args.no_clipboard) and not stdin_key
         if args.store is None:
-            args.store = "keychain"
+            from . import filestore
+            # no keychain and the person chose file storage (`setup`): go straight
+            # to the owner-only .env file, no "keychain failed" detour
+            args.store = "env" if filestore.active() else "keychain"
     if getattr(args, "store", "env") is None and args.cmd != "rotate":
         args.store = "env"
     if args.cmd in ("connect", "rotate", "forget", "export") and getattr(args, "env_file", None) is None:
@@ -1449,8 +1467,10 @@ def _what_will_happen(recipe: dict, store: str, env_file: str, no_browser: bool,
                       clipboard: bool, via_cli: bool, stdin_key: bool) -> str:
     """One plain line, shown before anything is done."""
     name = recipes_mod.printable(recipe["display"], words=True)
+    from . import filestore
     where = ("your computer's keychain" if store == "keychain"
-             else f"the file {recipes_mod.printable(env_file)}")
+             else f"the file {recipes_mod.printable(env_file)}"
+             + (" (file storage: weaker than a keychain)" if filestore.active() else ""))
     if stdin_key:
         return f"This will read the {name} key from the pipe, test it and save it in {where}."
     if via_cli:
@@ -1504,10 +1524,17 @@ def connect_service(recipe: dict, env_file: str = ".env", store: str = "env",
         extra["prompt"] = _next_line
     if no_browser:
         extra["opens_browser"] = False
+    if stdin_key:
+        extra["retries"] = False
     had_key = store == "keychain" and not rotate and _keychain_has(recipe)
     code = connect_mod.connect(recipe, env_file=env_file, browser_open=opener,
                                store_fn=store_fn, clipboard=clip, via_cli=via_cli,
                                **extra)
+    if code == 0 and store == "env":
+        from . import filestore
+        if filestore.active():
+            for line in filestore.protect_env_file(env_file):
+                print(f"  {recipes_mod.printable(line)}")
     if code == 0:
         from . import ledger as ledger_mod
         ledger_mod.record(_project_root(), recipe["service"], store, rotated=rotate)

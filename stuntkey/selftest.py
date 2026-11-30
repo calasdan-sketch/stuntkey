@@ -17,6 +17,7 @@ import os
 import secrets
 import tempfile
 import threading
+import time
 import unicodedata
 import urllib.parse
 
@@ -633,7 +634,6 @@ def checked(say=None, use_cache: bool = True, now=None) -> tuple:
     first (`say(text)`), unless a clean result from the last few minutes is
     still good: same stuntkey files, and only a full pass is ever kept. A
     replaced run_all (a test) is never cached."""
-    import time
     now = now or time.time
     real = getattr(run_all, "__module__", "") == __name__
     path = _cache_path() if (use_cache and real) else None
@@ -648,10 +648,14 @@ def checked(say=None, use_cache: bool = True, now=None) -> tuple:
             pass
     if say is not None:
         n = attack_count()
-        say(f"Checking {n} attack tests (about 6 seconds)..." if n
-            else "Checking the attack tests (about 6 seconds)...")
+        say(f"Running {n} attack tests..." if n else "Running the attack tests...")
+    started = time.monotonic()
     results = run_all()
+    elapsed = time.monotonic() - started
     passed = sum(1 for r in results if r["pass"])
+    if say is not None:
+        # the real time, not a guess (the old text promised a fixed wait that was never true)
+        say(f"{len(results)} attack tests took {elapsed:.1f} s.")
     if path and passed == len(results):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)

@@ -368,10 +368,11 @@ def make_server(catalog: dict, get_values, token: str, policy, audit=None,
             except Exception as e:
                 from . import remote
                 if isinstance(e, remote.RemoteError):
-                    # no key stored, or the password vault is locked: say which,
+                    # no key stored, or the keychain is locked: say which,
                     # and that no call was made (fail closed, plain words)
                     if "did not answer" in str(e):
-                        return self._send(503, {"error": "The computer's password vault "
+                        from . import ostext
+                        return self._send(503, {"error": f"{ostext.keychain_name_cap()} "
                                                 "did not answer, so no call was made. "
                                                 "A person needs to unlock it and retry."})
                     return self._send(404, {"error": "No key is saved for that service, "

@@ -78,6 +78,24 @@ FILE_SECONDS = 10.0                # time to scan one file
 SCAN_SECONDS = 300.0               # time to scan all of them
 USER_PATTERN_SECONDS = 0.25        # one of YOUR recipe patterns on one piece of a line
 
+# The default scan also reads ordinary source and config files, because that is
+# where keys really get typed in. Bounded so it stays quick on a big project:
+# a file over DEFAULT_SOURCE_BYTES, files past DEFAULT_SOURCE_FILES, and time past
+# DEFAULT_SOURCE_SECONDS are COUNTED as "not looked at" (shown on the result line),
+# never silently ignored. `--all` lifts the bounds.
+SOURCE_SUFFIXES = frozenset({
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".rb", ".go", ".java", ".kt",
+    ".php", ".cs", ".rs", ".swift", ".sh", ".bash", ".zsh", ".ps1", ".yml", ".yaml",
+    ".json", ".toml", ".ini", ".cfg", ".conf", ".properties", ".tf", ".tfvars",
+})
+SOURCE_SKIP_NAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock", "poetry.lock",
+    "cargo.lock", "npm-shrinkwrap.json", "tsconfig.json", "jsconfig.json",
+})
+DEFAULT_SOURCE_BYTES = 256 * 1024
+DEFAULT_SOURCE_FILES = 4000
+DEFAULT_SOURCE_SECONDS = 20.0
+
 PRUNE_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
     ".tox", ".mypy_cache", ".pytest_cache", ".idea", ".vscode",
@@ -485,10 +503,10 @@ def next_step_text(f: Finding) -> str:
                 "that uses it), then keep the new one out of files an AI agent reads.")
     if f.provider and f.key_url:
         base = (f"Rotate it at {printable(f.key_url)}, then run "
-                f"`stuntkey connect {f.provider}` to save the new one safely.")
+                f"`stuntkey get {f.provider}` to save the new one safely.")
     elif f.provider:
         base = (f"Rotate it in your {printable(f.provider_name, words=True)} "
-                f"account, then run `stuntkey connect {f.provider}`.")
+                f"account, then run `stuntkey get {f.provider}`.")
     else:
         base = ("Rotate it in the account of the service that issued it "
                 "(make a new key, then revoke this one). "
@@ -844,6 +862,20 @@ def read_text_safely(path: str, root_real: str,
     return data.decode("utf-8-sig", errors="replace"), None
 
 
+def _is_source_name(lower: str) -> bool:
+    """An ordinary source or config file the default scan reads (with bounds)."""
+    if lower in SOURCE_SKIP_NAMES or lower.endswith((".min.js", ".min.css", ".d.ts")):
+        return False
+    return os.path.splitext(lower)[1] in SOURCE_SUFFIXES
+
+
+def _small_enough(entry) -> bool:
+    try:
+        return entry.stat(follow_symlinks=False).st_size <= DEFAULT_SOURCE_BYTES
+    except OSError:
+        return False
+
+
 def collect_files(root: str, everything: bool = False
                   ) -> tuple[list[str], list[Skipped], int]:
     """(files worth reading under `root`, notes, how many files were passed
@@ -853,9 +885,11 @@ def collect_files(root: str, everything: bool = False
     never entered. Every limit that stops the walk early is reported as an
     incomplete Skipped note.
 
-    Without `everything` only an agent's instruction, settings and credential
-    files are queued; the third value counts the rest, so a caller can say how
-    much it did not look at instead of calling the result clean."""
+    Without `everything` an agent's instruction, settings and credential files
+    are queued, plus ordinary source and config files within the default bounds
+    (SOURCE_SUFFIXES, DEFAULT_SOURCE_BYTES, DEFAULT_SOURCE_FILES); the third value
+    counts the rest, so a caller can say how much it did not look at instead of
+    calling the result clean."""
     files: list[str] = []
     notes: list[Skipped] = []
     passed_over = 0
@@ -865,6 +899,7 @@ def collect_files(root: str, everything: bool = False
     raw_entries = 0
     dirs_opened = 0
     queue = collections.deque([(root, 0, False)])
+    source_count = 0
     while queue:
         directory, depth, in_agent = queue.popleft()
         if time.monotonic() > deadline:
@@ -925,7 +960,17 @@ def collect_files(root: str, everything: bool = False
                 queue.append((entry.path, depth + 1,
                               in_agent or entry.name.lower() in AGENT_DIRS))
                 continue
-            if everything or in_agent or _is_agent_name(entry.name.lower()):
+            lower = entry.name.lower()
+            if (not (everything or in_agent or _is_agent_name(lower))
+                    and _is_source_name(lower)):
+                # a source / config file: read under the default bounds
+                if source_count >= DEFAULT_SOURCE_FILES or not _small_enough(entry):
+                    passed_over += 1
+                    continue
+                source_count += 1
+                files.append(entry.path)
+                continue
+            if everything or in_agent or _is_agent_name(lower):
                 if len(files) >= MAX_CANDIDATES:
                     notes.append(Skipped(".", f"stopped after queueing {MAX_CANDIDATES} "
                                               f"files to read", True))
@@ -991,7 +1036,13 @@ def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResul
     done: set[str] = set()
     folders: dict[str, str] = {}
     total = Budget(SCAN_SECONDS)
+    source_budget = Budget(DEFAULT_SOURCE_SECONDS)
     for index, path in enumerate(files):
+        if (not everything and source_budget.expired()
+                and not _is_agent_path(tuple(os.path.relpath(path, root).replace("\\", "/")
+                                             .lower().split("/")))):
+            not_considered += 1         # a source file past the default time bound
+            continue
         if total.expired():
             skipped.append(Skipped(".", f"stopped after {int(SCAN_SECONDS)} seconds; "
                                         f"{len(files) - index} files were not read", True))
@@ -1197,10 +1248,31 @@ def _incomplete_reasons(result: ScanResult) -> list[str]:
     return reasons
 
 
+def _coverage(result: ScanResult) -> str:
+    """"112 of 5,000 files" when the default scan passed files over, else ""."""
+    if not result.not_considered:
+        return ""
+    total = result.files_scanned + result.not_considered
+    return f"{result.files_scanned:,} of {total:,} files"
+
+
+def _group_findings(findings: list) -> list:
+    """[(label, provider, [findings])] - one group per service, in the order the
+    services were first found. A service nobody could name is grouped by the
+    name the scanner gave it."""
+    groups: dict = {}
+    for f in findings:
+        key = (f.provider, "" if f.provider else f.provider_name)
+        groups.setdefault(key, []).append(f)
+    return [(key[0] or key[1], key[0], fs) for key, fs in groups.items()]
+
+
 def render_text(result: ScanResult) -> str:
     out = []
     n = len(result.findings)
-    out.append(f"\n  stuntkey scan: looked at {result.files_scanned} "
+    bundle = result.kind == "bundle"
+    cover = _coverage(result)
+    out.append(f"\n  stuntkey scan: looked at {result.files_scanned:,} "
                f"file{'s' if result.files_scanned != 1 else ''} in "
                f"{printable(result.root)}")
     if result.incomplete:
@@ -1211,37 +1283,43 @@ def render_text(result: ScanResult) -> str:
             out.append(f"      - {r}")
         if len(reasons) > 8:
             out.append(f"      - ... and {len(reasons) - 8} more (--json lists them)")
-    bundle = result.kind == "bundle"
+    # the coverage rides on the SAME line as the result, so "no keys found" is
+    # never read without how much was looked at
+    partial = (f" PARTIAL: only {cover}; the other {result.not_considered:,} "
+               f"{'were' if result.not_considered != 1 else 'was'} NOT looked at "
+               f"(`stuntkey scan --all` looks at every file)." if cover else "")
     if n == 0:
-        out.append("  No keys found in the files that were scanned."
+        out.append("  No keys found in the files that were scanned." + partial
                    if result.incomplete else
-                   "  No secret keys found in the files a browser downloads."
+                   "  No secret keys found in the files a browser downloads." + partial
                    if bundle else
-                   "  No keys found in the agent instruction, settings, .env "
-                   "and credential files that were scanned.")
+                   ("  No keys found in the source, config, agent instruction, .env and "
+                    "credential files that were scanned." if cover or result.files_scanned
+                    else "  No keys found: no source, config, agent or .env files here.")
+                   + partial)
     elif bundle:
         out.append(f"  Found {n} key{'s' if n != 1 else ''} in the files your "
-                   f"site sends to every visitor's browser.")
+                   f"site sends to every visitor's browser." + partial)
     else:
-        out.append(f"  Found {n} key{'s' if n != 1 else ''} an AI agent can "
-                   f"read. Anything it reads can end up in its memory and logs.")
-    if result.not_considered:
-        out.append(f"  {result.not_considered} other file"
-                   f"{'s were' if result.not_considered != 1 else ' was'} NOT "
-                   f"looked at: by default only an AI agent's instruction, "
-                   f"settings, .env and credential files are scanned. "
-                   f"Run with --all to scan every file.")
-    for f in result.findings:
-        out.append(f"\n  {printable(f.file)}:{f.line}   "
-                   f"{printable(f.provider_name, words=True)}   {f.redacted}   "
-                   f"{STATUS_WORDS[f.status]}{_confidence_note(f)}")
-        if f.detail:
-            out.append(f"      note: {f.detail}")
-        out.append(f"      next: {f.next_step}")
-        if f.provider and not bundle:
-            out.append(f"      after saving, delete that line from .env or run "
-                       f"stuntkey forget {f.provider}, then start your app with "
-                       f"stuntkey run {f.provider} -- <your command>")
+        groups = _group_findings(result.findings)
+        out.append(f"  Found {n} key{'s' if n != 1 else ''} in {len(groups)} "
+                   f"service{'s' if len(groups) != 1 else ''} an AI agent can "
+                   f"read. Anything it reads can end up in its memory and logs." + partial)
+    for label, provider, fs in ([] if not n else _group_findings(result.findings)):
+        name = printable(fs[0].provider_name if provider else label, words=True)
+        out.append(f"\n  {name}   ({len(fs)} key{'s' if len(fs) != 1 else ''})")
+        for f in fs:
+            out.append(f"      {printable(f.file)}:{f.line}   {f.redacted}   "
+                       f"{STATUS_WORDS[f.status]}{_confidence_note(f)}")
+            if f.detail:
+                out.append(f"          note: {f.detail}")
+        steps = list(dict.fromkeys(f.next_step for f in fs))
+        for step in steps:
+            out.append(f"    next: {step}")
+        if provider and not bundle:
+            out.append(f"    then: delete those lines from the files above (or run "
+                       f"stuntkey forget {provider}), and start your app with "
+                       f"stuntkey run {provider} -- <your command>")
     quiet = [s for s in result.skipped if not s.incomplete]
     if quiet:
         counts = collections.Counter(s.reason for s in quiet)

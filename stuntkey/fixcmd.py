@@ -18,6 +18,7 @@ import shlex
 import socket
 import sys
 
+from . import filestore, ostext
 from . import recipes as recipes_mod
 
 GREEN, YELLOW, RED = "green", "yellow", "red"
@@ -33,9 +34,13 @@ HELPERS: dict = {"self_check": None, "ensure_log_key": None}
 
 class Item:
     def __init__(self, key: str, level: str, text: str, step: str = "",
-                 fixer=None, fix_text: str = ""):
+                 fixer=None, fix_text: str = "", optional: bool = False,
+                 manual: str = ""):
         self.key, self.level, self.text = key, level, text
         self.step, self.fixer, self.fix_text = step, fixer, fix_text
+        # optional: yellow on purpose, nothing is required (file storage).
+        # manual: what a person types when `fix` cannot do it (said once).
+        self.optional, self.manual = optional, manual
 
     def as_dict(self) -> dict:
         return {"check": self.key, "level": self.level, "text": self.text,
@@ -117,7 +122,7 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         return [Item(f"hook:{label}", RED,
                      f"Claude Code's settings file cannot be read, so I left it alone "
                      f"({_p(e)[:160]}).",
-                     f"Open {_p(path)} in Notepad, fix or delete it, then run `stuntkey fix`.")]
+                     f"Open {_p(path)} in {ostext.text_editor()}, fix or delete it, then run `stuntkey fix`.")]
     mine = list(hook._our_handlers(groups))
     fixer = lambda p=path: fix_hook(p)       # noqa: E731
     if not mine:
@@ -194,7 +199,7 @@ def _client_items() -> list:
             out.append(Item(f"client:{name}", YELLOW,
                             f"{clients.LABELS.get(name, name)}'s settings file cannot be "
                             f"read ({_p(path)}), so I left it alone.",
-                            "Open it in Notepad and fix or delete it, then run `stuntkey fix`."))
+                            f"Open it in {ostext.text_editor()} and fix or delete it, then run `stuntkey fix`."))
             continue
         if legacy is not None:
             outdated.append(name)
@@ -283,7 +288,7 @@ def _claude_code_items() -> list:
         return [Item("claude-code:user", YELLOW,
                      "Claude Code's own settings file (~/.claude.json) cannot be read, "
                      "so I left it alone.",
-                     "Open it in Notepad and fix or delete it, then run `stuntkey fix`.")]
+                     f"Open it in {ostext.text_editor()} and fix or delete it, then run `stuntkey fix`.")]
     what = ("is out of date" if state == "outdated" else "is not plugged into Claude Code "
             "for all your folders (only a folder that has its own .mcp.json)")
     if cli is None:
@@ -295,7 +300,9 @@ def _claude_code_items() -> list:
                  f"stuntkey {what}.",
                  "Run `stuntkey fix`, then close and reopen Claude Code.",
                  fix_claude_code,
-                 "plug stuntkey into Claude Code for all your folders")]
+                 "plug stuntkey into Claude Code for all your folders",
+                 manual="Type this one command in a terminal, then close and reopen "
+                        "Claude Code: " + claudecode.one_command())]
 
 
 def _keychain_item() -> Item:
@@ -305,17 +312,26 @@ def _keychain_item() -> Item:
     except Exception:           # noqa: BLE001
         backend = None
     if backend is None:
+        if filestore.chosen():
+            return Item("keychain", YELLOW,
+                        "File storage: this computer has no OS keychain, so your keys are "
+                        "kept in an owner-only .env file. It works, but it is weaker than "
+                        "a keychain (any program running as you can read the file).",
+                        "To get a keychain later: "
+                        + ostext.install_keyring_step() + ", then run `stuntkey setup`.",
+                        optional=True)
         return Item("keychain", RED,
-                    "There is no safe place on this computer to keep keys (on Windows "
-                    "that is Credential Manager).",
-                    "Sign out of Windows and back in, then run `stuntkey status` again.")
+                    ostext.no_keychain_text(),
+                    "Run `stuntkey setup --file-store` to keep keys in an owner-only .env "
+                    "file (weaker than a keychain), or " + ostext.install_keyring_step()
+                    + " and run `stuntkey status` again.",
+                    manual="Run `stuntkey setup --file-store`")
     try:
         keychain.read("stuntkey-health-check", "PROBE", backend)
     except Exception:           # noqa: BLE001
         return Item("keychain", RED,
                     f"{keychain.label(backend)} did not answer. It may be locked or busy.",
-                    "Unlock your computer (sign out and in if needed), then run "
-                    "`stuntkey status` again.")
+                    ostext.unlock_step() + ", then run `stuntkey status` again.")
     return Item("keychain", GREEN, f"{keychain.label(backend)} works.")
 
 
@@ -454,18 +470,54 @@ def key_places(catalog: dict | None = None, env_file: str = ".env") -> tuple:
     return r["safe"], r["loose"]
 
 
+def pending_recipe_keys(catalog: dict | None, env_file: str = ".env") -> list:
+    """Services whose key is in the .env file but whose recipe (made by you with
+    `get <site>`) is not approved yet: stuntkey will not use or count that key
+    until `stuntkey recipe approve <service>`. Never returns a value."""
+    out = []
+    try:
+        from . import connect_import, remote
+        cat = catalog if catalog is not None else recipes_mod.load_recipes()
+        waiting = [r for r in cat.values()
+                   if r.get("_needs_approval") and remote.recipe_use_problem(r)]
+        if not waiting or not os.path.isfile(env_file):
+            return out
+        with open(env_file, encoding="utf-8", errors="replace") as f:
+            pairs = connect_import.parse_env(f.read())
+        have = {k for k, v in pairs if v}
+        for r in waiting:
+            if any(v in have for v in recipes_mod.env_vars(r)):
+                out.append(r["service"])
+    except Exception:           # noqa: BLE001 - advice only
+        return []
+    return sorted(out)
+
+
 def _keys_item(catalog: dict | None, env_file: str = ".env") -> Item:
     try:
         r = key_places_full(catalog, env_file)
     except Exception:           # noqa: BLE001
         return Item("keys", YELLOW, "Could not look up which keys are saved.", "")
     have, loose, both, down = r["safe"], r["loose"], r["both"], r["unavailable"]
+    if filestore.active():
+        # no keychain here and the person chose file storage: a key in the .env
+        # file is where keys are SUPPOSED to be, not a leak to move
+        down = []
+        have, loose = [], sorted(set(loose) | set(r["safe"]))
+        if loose:
+            return Item("keys", GREEN, f"{len(loose)} key(s) saved in the .env file "
+                        "(file storage): " + ", ".join(loose[:8])
+                        + ("..." if len(loose) > 8 else "") + ".")
+        waiting = pending_recipe_keys(catalog, env_file)
+        if waiting:
+            return _waiting_item(waiting)
+        return Item("keys", YELLOW, "No key is saved yet.",
+                    "Run `stuntkey get github` (or `stuntkey try` for a practice run).")
     if down and not have and not loose:
         return Item("keys", YELLOW,
                     "Keychain unavailable: I could not check which keys are saved "
                     "(it may be locked or busy).",
-                    "Unlock your computer (sign out and in if needed), then run "
-                    "`stuntkey status` again.")
+                    ostext.unlock_step() + ", then run `stuntkey status` again.")
     note = ""
     if loose:
         note = (f"{len(loose)} more only in a .env file, not protected: "
@@ -492,8 +544,21 @@ def _keys_item(catalog: dict | None, env_file: str = ".env") -> Item:
         return Item("keys", YELLOW,
                     "No key is in your keychain. " + note,
                     "Run `stuntkey setup` to move them into the keychain.")
+    waiting = pending_recipe_keys(catalog, env_file)
+    if waiting:
+        return _waiting_item(waiting)
     return Item("keys", YELLOW, "No key is saved yet.",
                 "Run `stuntkey get github` (or `stuntkey try` for a practice run).")
+
+
+def _waiting_item(waiting: list) -> Item:
+    names = ", ".join(waiting[:4]) + ("..." if len(waiting) > 4 else "")
+    return Item("keys", YELLOW,
+                f"{len(waiting)} key(s) are saved ({names}) but the recipe for "
+                f"{'it is' if len(waiting) == 1 else 'them is'} not approved yet, so "
+                "stuntkey will not use it.",
+                f"Open a terminal and run `stuntkey recipe approve {waiting[0]}`, "
+                "read what it says, and answer yes.")
 
 
 def collect(catalog: dict | None = None, port: int = DEFAULT_PORT,
@@ -530,7 +595,7 @@ def _line(it: Item) -> str:
         fn = brand.note
     text = fn(_p(it.text))
     if it.step and it.level != GREEN:
-        text += f"\n      Next: {_p(it.step)}"
+        text += f"\n      {'Optional' if it.optional else 'To fix'}: {_p(it.step)}"
     return "  " + text
 
 
@@ -613,24 +678,83 @@ def stale_program_warning(which=None, run=None, version=None, practice=None) -> 
     return ""
 
 
-def render(items: list) -> str:
+LEGEND = "\u2713 done    ! worth a look    \u2717 needs fixing"
+
+
+def headline(items: list) -> tuple:
+    """(GREEN | YELLOW | RED, one plain line). The ONE headline of `status`."""
+    red = sum(i.level == RED for i in items)
+    yellow = sum(i.level == YELLOW for i in items)
+    if red:
+        more = f" and {yellow} to look at" if yellow else ""
+        return RED, (f"RED - not protected yet: {red} thing{'' if red == 1 else 's'} "
+                     f"need{'s' if red == 1 else ''} fixing{more}.")
+    if yellow:
+        return YELLOW, (f"YELLOW - working, with {yellow} thing{'' if yellow == 1 else 's'} "
+                        "to look at.")
+    return GREEN, "GREEN - protected: your keys are safe and the safety check is on."
+
+
+def _command_in(step: str) -> str:
+    import re
+    m = re.search(r"`(stuntkey [^`]+)`", step or "")
+    return m.group(1) if m else ""
+
+
+def next_command(items: list, tried: set | None = None) -> str:
+    """The ONE next step, as a sentence or a command. "" when nothing is needed.
+    A step `fix` already tried (and failed) is never answered with `fix` again:
+    it is the manual command, said once."""
+    tried = tried or set()
+    order = {RED: 0, YELLOW: 1}
+    todo = sorted((i for i in items if i.level != GREEN and not i.optional),
+                  key=lambda i: order[i.level])
+    if not todo:
+        return ""
+    if any(i.fixer and i.key not in tried for i in todo):
+        return "stuntkey fix"
+    first = todo[0]
+    if first.key in tried:
+        m = manual_for(first)
+        return _command_in(m) or m
+    return _command_in(first.step) or first.step
+
+
+def manual_for(it: Item) -> str:
+    """What a person does when `fix` could not fix this item: said once."""
+    return it.manual or "Run `stuntkey doctor` and read the first red line."
+
+
+def render(items: list, tried: set | None = None) -> str:
+    """The `status` screen: one colour headline, a legend, the items, ONE next
+    command. `tried`: keys of items `fix` just attempted and failed: for those
+    the manual step is shown instead of "run fix" again."""
     from . import __version__
-    lvl, words = verdict(items)
+    tried = tried or set()
+    lvl, words = headline(items)
     order = {RED: 0, YELLOW: 1, GREEN: 2}
     rows = sorted(items, key=lambda i: order[i.level])
-    head = f"\n  stuntkey {__version__}: {words}\n"
-    body = "\n".join(_line(i) for i in rows)
-    fixable = [i for i in items if i.fixer]
-    tail = ""
-    if fixable:
-        # the same things the headline counts: only the ones that are not green
-        need = sum(i.level != GREEN for i in items)
-        mine = sum(i.level != GREEN for i in fixable)
-        if need and mine:
-            tail = (f"\n\n  I can repair {mine} of the {need} item"
-                    f"{'' if need == 1 else 's'} marked above: run `stuntkey fix`.")
+    head = f"\n  stuntkey {__version__}: {words}\n  {LEGEND}\n"
+    lines = []
+    for i in rows:
+        if i.key in tried and i.level != GREEN:
+            from . import brand
+            fn = brand.fail if i.level == RED else brand.warn
+            lines.append("  " + fn(_p(i.text)) + f"\n      Needs you: {_p(manual_for(i))}")
         else:
-            tail = "\n\n  I can repair some of these for you: run `stuntkey fix`."
+            lines.append(_line(i))
+    body = "\n".join(lines)
+    nxt = next_command(items, tried)
+    if nxt:
+        tail = f"\n\n  Next: {_p(nxt)}"
+        fixable = [i for i in items if i.fixer and i.level != GREEN and i.key not in tried]
+        if nxt == "stuntkey fix" and fixable:
+            need = sum(i.level != GREEN for i in items)
+            tail += f"   (repairs {len(fixable)} of the {need} marked above)"
+    elif lvl == GREEN:
+        tail = "\n\n  Next: nothing. (Not everything is covered: `stuntkey limits`.)"
+    else:
+        tail = "\n\n  Next: nothing is required."
     return head + "\n" + body + tail + "\n"
 
 
@@ -698,7 +822,11 @@ def cmd_fix(args, catalog=None, out=None, ask=None, collector=None) -> int:
         change.commit()
     out.write("\n  Now I will check again.\n")
     after = (collector or collect)(catalog)
-    out.write(render(after))
+    # a repair that ran and still left its item not green is not offered again:
+    # the manual step is said once ("Needs you") instead of "run fix" in a loop
+    still = {a.key for a in after if a.level != GREEN}
+    tried = {i.key for i in fixable if i.key in still}
+    out.write(render(after, tried))
     if any(i.key.startswith(("hook", "client", "claude-code")) for i in fixable) and failed == 0:
         out.write("  Close and reopen Claude Code and your other AI apps so they pick "
                   "this up. Changed your mind? `stuntkey undo`.\n")
@@ -720,10 +848,12 @@ def snapshot_files(change) -> None:
         pass
 
 
-def apply_fixes(fixable: list, out, succeeded: list | None = None) -> int:
+def apply_fixes(fixable: list, out, succeeded: list | None = None,
+                errors: dict | None = None) -> int:
     """Run each repair once (several items may share one). Returns how many
     failed. `succeeded`, when given, receives the items whose repair worked
-    (and ONLY those: a failed step is never reported as done)."""
+    (and ONLY those: a failed step is never reported as done). `errors`, when
+    given, maps an item's key to the plain reason its repair failed."""
     failed = 0
     done_fixers = []
     for i in fixable:
@@ -737,8 +867,12 @@ def apply_fixes(fixable: list, out, succeeded: list | None = None) -> int:
                 succeeded.append(i)
         except Exception as e:      # noqa: BLE001
             failed += 1
-            out.write(f"  Could not do this one ({_p(i.fix_text or i.key)}): "
-                      f"{_p(getattr(e, 'strerror', None) or e)[:300]}\n")
+            why = _p(getattr(e, 'strerror', None) or e)[:300]
+            if errors is not None:
+                for j in fixable:
+                    if j.fixer is i.fixer:
+                        errors[j.key] = why
+            out.write(f"  Could not do this one ({_p(i.fix_text or i.key)}): {why}\n")
     return failed
 
 
@@ -827,7 +961,19 @@ def render_start_here() -> str:
     return "\n".join(lines) + "\n"
 
 
+# `help --all`: the commands a person may need, 24 in all. Everything else
+# (older spellings such as connect / add / import / mint / init / install, and
+# expert tools) still works and is listed by `help --everything`.
 GROUPS = [
+    ("Get started", ["setup", "get", "try", "test", "fix"]),
+    ("Use a key", ["run", "call", "list", "rotate", "forget"]),
+    ("Keep keys out of your AI's sight", ["scan", "scan-git", "hook", "clean-env"]),
+    ("Check that it is working", ["status", "doctor", "audit", "limits", "about"]),
+    ("Undo, stop, or recover", ["undo", "uninstall", "stop", "resume", "panic"]),
+]
+
+# Every command in the order `help --everything` shows it (the old long list).
+GROUPS_EVERYTHING = [
     ("Get started", ["setup", "start", "try", "get", "import", "fix", "test"]),
     ("Use a key", ["run", "call", "serve", "list", "rotate", "recipe"]),
     ("Keep keys out of your AI's sight", ["install", "hook", "scan", "scan-git", "clean-env",
@@ -839,18 +985,26 @@ GROUPS = [
                                  "revoke", "migrate"]),
 ]
 
-# The few commands a person uses every day. Shown by plain `stuntkey help`;
-# everything else is behind `stuntkey help --all`. Fixed text, so showing
-# this does not need to build the whole command parser.
+# Older spellings and expert tools: kept working, never in the default help.
+COMPAT_NOTE = {
+    "connect": "older spelling of `get`",
+    "add": "make your own service recipe (expert)",
+    "import": "move keys from a file (`setup` does this for you)",
+    "mint": "make a key at the vendor by API (expert)",
+    "init": "write stuntkey.json for a project (expert)",
+    "install": "`setup` does this for you",
+}
+
+# The five commands a person needs. Shown by plain `stuntkey help` and
+# `stuntkey --help`; everything else is behind `help --all`. Fixed text, so
+# showing this does not need to build the whole command parser.
+CORE = ("setup", "get", "status", "run", "undo")
 EVERYDAY = [
     ("setup", "Do it all in one go: find keys, protect them, switch it on, test it."),
-    ("get", "Add a key: copy it on the service's page; I name it, test it, save it."),
-    ("test", "Check that it all works: one line, PASS or FAIL, and what to do next."),
-    ("status", "One screen: is everything fine? Green, yellow or red."),
-    ("fix", "Repair the usual problems by itself (asks once)."),
-    ("undo", "Put back what setup, fix or get changed last."),
+    ("get", "Add a key (any service, or any site: `stuntkey get example.com`)."),
+    ("status", "One screen: green, yellow or red, and the one next command."),
     ("run", "Start a program that needs a key. The key stays hidden."),
-    ("scan", "Find keys lying around in files your AI can read."),
+    ("undo", "Put back what setup, fix or get changed last."),
 ]
 
 
@@ -864,44 +1018,49 @@ def _help_texts(parser) -> dict:
 
 
 def render_everyday() -> str:
-    """The short help: eight commands, in plain words."""
+    """The short help: five commands, in plain words."""
     lines = ["", "  stuntkey: let your AI use your API keys without holding them.", ""]
     lines += render_start_here().rstrip("\n").split("\n")
-    lines += ["", "  The commands you use every day", ""]
+    lines += ["", "  The five commands", ""]
     for name, text in EVERYDAY:
         lines.append(_row(name, text))
-    lines += ["", "  Undo, stop, or recover",
-              "    Take back the last change: stuntkey undo (shown above).",
-              "    Remove one key: stuntkey forget <service>. Take it all out: stuntkey uninstall (your keys stay).",
-              "    Switch everything off: stuntkey stop (stuntkey resume turns it back on).",
-              "    Leaked a key: stuntkey panic <service>."]
-    lines += ["", "  `stuntkey help --all` lists every command (more than 50).",
+    lines += ["", "  Something not working? `stuntkey status` shows green, yellow or red and the",
+              "  one next command; `stuntkey fix` repairs the usual problems.",
+              "",
+              f"  `stuntkey help --all` lists the {sum(len(n) for _t, n in GROUPS)} commands most people ever need.",
+              "  `stuntkey help --everything` lists every command, including older spellings.",
               "  `stuntkey help <command>` says more about one.",
               "  What stuntkey does NOT protect against: `stuntkey limits`."]
     return "\n".join(lines) + "\n"
 
 
-def render_help(parser) -> str:
+def render_help(parser, everything: bool = False) -> str:
+    """`help --all` (the curated list) or, with everything=True, every command."""
     texts = _help_texts(parser)
     shown = set()
     lines = ["", "  stuntkey: let your AI use your API keys without holding them.", ""]
     lines += render_start_here().rstrip("\n").split("\n") + [""]
-    for title, names in GROUPS:
+    for title, names in (GROUPS_EVERYTHING if everything else GROUPS):
         lines.append(f"  {title}")
         for n in names:
             if n in texts:
                 lines.append(_row(n, texts[n]))
                 shown.add(n)
         lines.append("")
-    rest = [n for n in texts if n not in shown]
-    if rest:
-        lines.append("  More (for people who know what they need)")
-        for n in sorted(rest):
-            lines.append(_row(n, texts[n]))
-        lines.append("")
-    lines.append(f"  That is {len(shown) + len(rest)} commands in all.")
+    if everything:
+        rest = [n for n in texts if n not in shown]
+        if rest:
+            lines.append("  More (older spellings and expert tools; all still work)")
+            for n in sorted(rest):
+                note = COMPAT_NOTE.get(n)
+                lines.append(_row(n, (note[0].upper() + note[1:]) if note else texts[n]))
+            lines.append("")
+        lines.append(f"  That is {len(shown) + len(rest)} commands in all.")
+    else:
+        lines.append(f"  That is {len(shown)} commands. `stuntkey help --everything` lists every")
+        lines.append("  one, including older spellings (connect, add, import, mint, ...).")
     lines.append("  `stuntkey <command> --help` says more about one command.")
-    lines.append("  Something wrong? `stuntkey fix` repairs the common problems.")
+    lines.append("  Something wrong? `stuntkey status`, then `stuntkey fix`.")
     lines.append("  What stuntkey does NOT protect against: `stuntkey limits`.")
     return "\n".join(lines) + "\n"
 

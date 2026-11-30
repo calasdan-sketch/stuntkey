@@ -234,7 +234,7 @@ class TestRunAndRender(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(doctor, "fetch", fake({})), \
                 mock.patch("sys.stdout", out):
-            code = cli_mod.main(["doctor-recipes", "stripe"])
+            code = cli_mod.main(["doctor-recipes", "stripe", "--live"])
         self.assertEqual(code, 0)
         self.assertIn("stripe", out.getvalue())
 
@@ -242,7 +242,7 @@ class TestRunAndRender(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(doctor, "fetch", fake({CAT["stripe"]["docs"]: (404, None, None)})), \
                 mock.patch("sys.stdout", out):
-            self.assertEqual(cli_mod.main(["doctor-recipes", "stripe"]), 1)
+            self.assertEqual(cli_mod.main(["doctor-recipes", "stripe", "--live"]), 1)
 
 
 class TestWorkflow(unittest.TestCase):

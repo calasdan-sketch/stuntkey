@@ -201,12 +201,12 @@ def status_rows(manifest: dict, root: str, catalog: dict, env_file: str,
             state = "missing"
         hint = None
         if state == "missing":
-            hint = f"stuntkey connect {slug}"
+            hint = f"stuntkey get {slug}"
         elif age is not None and age >= max_age:
             hint = (f"{age} days old (limit {max_age}) - consider `stuntkey rotate {slug}`"
                     f" (or `stuntkey panic {slug}` if it may have leaked)")
         elif state == "partly stored":
-            hint = f"missing {', '.join(where['missing'])} - stuntkey connect {slug}"
+            hint = f"missing {', '.join(where['missing'])} - stuntkey get {slug}"
         rows.append({"service": slug, "state": state, "where": places,
                      "missing": where["missing"],
                      "added": (entry or {}).get("created_at"),

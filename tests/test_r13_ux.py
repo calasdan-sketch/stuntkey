@@ -231,7 +231,7 @@ class TestHealthScreen(Home):
     def test_status_screen_has_levels_and_one_next_step_each(self):
         code, out, _ = self.run_cli("status")
         self.assertIn("[x]", out)
-        self.assertRegex(out, r"Next: Run `stuntkey fix`")
+        self.assertRegex(out, r"Next: stuntkey fix")
         for item in fixcmd.collect():
             if item.level != fixcmd.GREEN and item.step:
                 self.assertEqual(item.step.count("`") % 2, 0)
@@ -282,18 +282,19 @@ class TestHealthScreen(Home):
 
 class TestHelpAndCompletion(Home):
     def test_every_command_is_in_the_grouped_help(self):
-        code, out, _ = self.run_cli("help", "--all")      # plain `help` is the short list (round 14)
+        code, out, _ = self.run_cli("help", "--everything")   # `help` is 5 commands, `--all` about two dozen (round 15)
         parser = cli._build_parser()
         for name in fixcmd._help_texts(parser):
             self.assertIn(f"stuntkey {name} ", out + " ", name)
-        for title, _names in fixcmd.GROUPS:
+        for title, _names in fixcmd.GROUPS_EVERYTHING:
             self.assertIn(title, out)
 
     def test_help_lines_are_not_cut_mid_word(self):
-        code, out, _ = self.run_cli("help", "--all")
-        for line in out.splitlines():
-            self.assertLessEqual(len(line), 110, line)
-        self.assertNotRegex(out, r"\w\.\.\.\s*$")
+        for flag in ("--all", "--everything", None):
+            code, out, _ = self.run_cli(*(("help", flag) if flag else ("help",)))
+            for line in out.splitlines():
+                self.assertLessEqual(len(line), 110, line)
+            self.assertNotRegex(out, r"\w\.\.\.\s*$")
 
     def test_help_about_one_command(self):
         code, out, _ = self.run_cli("help", "fix")
@@ -527,7 +528,7 @@ class TestFixIsCareful(Home):
 
 class TestUndoOfEverySetupStep(Home):
     def test_every_setup_command_has_an_undo_in_help(self):
-        code, out, _ = self.run_cli("help")
+        code, out, _ = self.run_cli("help", "--all")
         self.assertIn("Undo, stop, or recover", out)
         for undo in ("uninstall", "forget", "stop", "resume", "panic"):
             self.assertIn(f"stuntkey {undo} ", out)

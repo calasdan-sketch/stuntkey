@@ -614,7 +614,7 @@ class TestStatus(unittest.TestCase):
         d = self.fixture("", "openai")
         code, text = self.status(d, os.path.join(_isolation.mktemp(), "i.json"))
         self.assertEqual(code, 1)
-        self.assertIn("stuntkey connect openai", text)
+        self.assertIn("stuntkey get openai", text)
 
     def test_age_and_rotate_hint_beyond_the_limit(self):
         d = self.fixture(f"OPENAI_API_KEY={KEY}\n", "openai")

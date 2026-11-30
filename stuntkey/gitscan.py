@@ -145,7 +145,7 @@ def scan(paths: list[str], home: str | None = None, include_home: bool = True,
         if found and any(norm.endswith(a) for a in AGENT_FILES):
             warnings.append({"file": f, "why": "an AI-tool settings/config file holds a "
                              "key. Keys saved here are readable by the assistant and often "
-                             "get committed. Move it to the keychain: `stuntkey connect`."})
+                             "get committed. Move it to the keychain: `stuntkey get <service>`."})
         if base == ".env" or base.startswith(".env."):
             if os.name != "nt":
                 try:
@@ -216,8 +216,14 @@ def doctor(env=None, which=shutil.which) -> dict:
     add("python", sys.version_info >= (3, 10), platform.python_version(),
         "stuntkey needs Python 3.10 or newer.")
     backend = keychain_mod.detect_backend()
-    add("keychain", backend is not None, keychain_mod.label(backend) if backend else "none",
-        keychain_fix_hint())
+    from . import filestore
+    if backend is None and filestore.chosen():
+        add("keychain", True, "file storage: no OS keychain, keys are in an owner-only "
+            ".env file (weaker than a keychain)", keychain_fix_hint(), info=True)
+    else:
+        add("keychain", backend is not None, keychain_mod.label(backend) if backend else "none",
+            keychain_fix_hint() + " Or run `stuntkey setup --file-store` to keep keys in an "
+            "owner-only .env file.")
     if keychain_mod.test_backend():
         add("keychain", True, f"test backend {env.get(keychain_mod.TEST_ENV, '')}", info=True)
     have_ssh = bool(which("ssh"))
@@ -274,7 +280,7 @@ def _doctor_stuntkey_checks(add) -> None:
     try:
         from . import selftest
         # one short line first (to stderr, so --json stays clean), and a clean
-        # result from the last few minutes is reused instead of running 6 seconds again
+        # result from the last few minutes is reused instead of running the attacks again
         passed, total, cached = selftest.checked(
             say=lambda t: print("  " + t, file=sys.stderr, flush=True))
         add("self-attack test", passed == total,

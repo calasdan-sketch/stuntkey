@@ -303,7 +303,7 @@ class TestHonestScope(NoNetwork):
 
     def test_files_passed_over_by_default_are_counted_and_named(self):
         write(self.root, "README.md", "nothing here\n")
-        write(self.root, "src/app.py", "print('hi')\n")
+        write(self.root, "notes.txt", "print('hi')\n")
         result = scan_mod.scan_path(self.root, CATALOG)
         self.assertEqual(result.not_considered, 2)
         self.assertIn("were NOT looked at", scan_mod.render_text(result))
@@ -315,7 +315,7 @@ class TestHonestScope(NoNetwork):
         write(self.root, ".token", BARE_HEX)
         write(self.root, "README.md", "nothing here\n")
         text = scan_mod.render_text(scan_mod.scan_path(self.root, CATALOG))
-        self.assertIn("Found 1 key an AI agent can read", text)
+        self.assertIn("Found 1 key in 1 service an AI agent can read", text)
         self.assertIn("NOT looked at", text)
 
     def test_with_all_nothing_is_passed_over(self):
@@ -340,7 +340,7 @@ class TestWhichFiles(NoNetwork):
                     ".claude/settings.json", ".claude/commands/deploy.md",
                     ".claude/memory/notes.md", "prod.env"):
             write(self.root, rel, key)
-        for rel in ("README.md", "src/app.py", "notes.txt"):
+        for rel in ("README.md", "notes.txt"):
             write(self.root, rel, key)
         result = scan_mod.scan_path(self.root, CATALOG)
         self.assertEqual(
@@ -351,7 +351,7 @@ class TestWhichFiles(NoNetwork):
                     ".claude/memory/notes.md", "prod.env"]))
 
     def test_all_flag_reads_every_text_file(self):
-        write(self.root, "src/app.py", f"X_API_KEY={GENERIC}\n")
+        write(self.root, "notes.txt", f"X_API_KEY={GENERIC}\n")
         self.assertEqual(scan_mod.scan_path(self.root, CATALOG).findings, [])
         self.assertEqual(len(scan_mod.scan_path(self.root, CATALOG, everything=True).findings), 1)
 
@@ -455,7 +455,7 @@ class TestOutput(NoNetwork):
         self.assertIn(".env:1", out)
         self.assertIn("OpenAI", out)
         self.assertIn("not checked", out)
-        self.assertIn("stuntkey connect openai", out)
+        self.assertIn("stuntkey get openai", out)
         self.assertIn("https://platform.openai.com/api-keys", out)
 
     def test_json_fields(self):
@@ -696,5 +696,5 @@ class TestVersionAndHelp(unittest.TestCase):
         self.assertIn("help --all", out)   # short list; scan and hook are under `help --all`
         self.assertNotIn("doctor-recipes", out)
         code, out, _ = run_cli("help", "--all")
-        self.assertLess(out.index("stuntkey scan"), out.index("stuntkey connect"))
+        self.assertLess(out.index("stuntkey scan"), out.index("stuntkey status"))
         self.assertIn("hook", out)

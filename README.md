@@ -7,11 +7,29 @@
 agent's environment when used through the broker, and a hook (Claude Code only)
 blocks common leaks.
 
+## Start here
+
 ```bash
-pipx install stuntkey && stuntkey setup
+pipx install stuntkey          # needs Python 3.10 or newer; no pipx? `pip install stuntkey` works too
+stuntkey setup                 # 1. one yes: finds loose keys, moves them into your keychain, switches the protection on, tests it
+stuntkey get github            # 2. adds a key: opens the key page, you click Copy; stuntkey tests the key and saves it
+                               #    any other site works too: stuntkey get example.com
+                               # 3. close and reopen your AI app, then ask it: "Who am I on GitHub?"
 ```
 
-Needs Python 3.10 or newer. No pipx? `pip install stuntkey` works too (more under *Start here*). To add a key, run `stuntkey get github` (for any other site: `stuntkey get example.com`).
+- **`stuntkey setup`** finds keys lying around in your project, moves them into the keychain, switches everything on, asks once, and checks the result. `stuntkey setup --dry-run` shows the plan and changes nothing. Changed your mind? `stuntkey undo` takes back the last change.
+- **`stuntkey get`** with no name shows a short menu of everyday services. `stuntkey get example.com` works for any other site: the key is saved untested, and stuntkey asks you one yes/no to approve the recipe that sends it only to that site. From a script or an AI tool it cannot ask, so it prints the one command to run in a terminal.
+- **No keychain on this computer** (a Linux server, or a desktop without libsecret)? `setup` says so and keeps your keys in an owner-only `.env` file that it adds to `.gitignore` (`stuntkey setup --file-store` asks for it by name). That is weaker than a keychain, because any program running as you can read the file, and `stuntkey status` shows it as yellow "file storage". To get a real keychain instead: `sudo apt install libsecret-tools` (Debian/Ubuntu), then `stuntkey setup` again.
+- **Check it any time:** `stuntkey status` is one screen, green, yellow or red, with exactly one next command. `stuntkey test` proves it works without touching a real service. `stuntkey fix` repairs the usual breakage (after an upgrade, for example).
+- **Practise first:** `stuntkey try` uses a pretend key and touches nothing real.
+- **Help:** `stuntkey help` shows the five commands you need (setup, get, status, run, undo). `stuntkey help --all` lists about two dozen. `stuntkey help --everything` lists every command, including older spellings (`connect`, `add`, `import`, `mint`) that still work.
+- **Undo and limits:** `stuntkey uninstall` undoes the setup (your saved keys stay). `stuntkey limits` lists what stuntkey does not protect you from. `stuntkey update-check` says which version you have; it looks online only if you add `--online`. For Tab completion in PowerShell: `stuntkey completion powershell`.
+- **Installing pipx:** pipx is a small helper that installs a Python program on its own, so its command (`stuntkey`) works from any folder. If it is not on your computer yet, install Python 3.10 or newer from python.org, run `py -m pip install --user pipx` and `pipx ensurepath` (on Mac or Linux use `python3` in place of `py`), and open a new terminal window. Need pipx? https://pipx.pypa.io
+- **One step at a time:** `stuntkey install --dry-run` shows which AI-app files it would change and changes nothing. `stuntkey install` (AI apps) and `stuntkey hook install` (Claude Code's safety check) do the same one at a time. Claude Code and VS Code are set up per folder (`.mcp.json`, `.vscode/mcp.json`); Claude Desktop and Cursor are set up once for all projects. The hook stops the agent running `stuntkey run`; you start your app yourself with `stuntkey run <svc> -- <your command>`.
+- **Permissions:** when a key page asks which permissions to give, pick read-only or the minimum it offers.
+- **First question:** ask your AI *"Who am I on GitHub?"* The AI asks stuntkey for `GET /user`; stuntkey makes the call with your key and hands back only the answer. The first time, a window titled "stuntkey - permission needed" asks you to allow GitHub reads for this session: click Yes for reads, and read the full request before approving anything that changes data. To see what it did: `stuntkey audit show`. More in [The permission windows](#the-permission-windows).
+- **Compared with others:** how it compares with 1Password, Infisical and Doppler is on the Compare page, `docs/site/compare.html`.
+- **Other ways to install:** download `stuntkey.pyz` from the latest release and run `python stuntkey.pyz doctor`, or `pipx install git+https://github.com/calasdan-sketch/stuntkey` for the latest unreleased code. On Linux the keychain needs `secret-tool` (package `libsecret-tools`). If your computer says `stuntkey` is not found, close the window and open a new one, or run `python -m stuntkey`.
 
 [![CI](https://github.com/calasdan-sketch/stuntkey/actions/workflows/ci.yml/badge.svg)](https://github.com/calasdan-sketch/stuntkey/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/stuntkey)](https://pypi.org/project/stuntkey/)
@@ -126,42 +144,6 @@ the key is: [REDACTED]
 
 ![Recording of a terminal running stuntkey list, selftest and audit show. The output is real; the demo does not show saving a key.](https://raw.githubusercontent.com/calasdan-sketch/stuntkey/main/docs/demo.svg)
 
-## Start here
-
-pipx is a small helper that installs a Python program on its own, so its command (`stuntkey`) works from any folder. If `pipx` is not on your computer yet, install Python 3.10 or newer from python.org, then run these two lines (on Mac or Linux use `python3` in place of `py`), and open a new terminal window:
-
-```
-py -m pip install --user pipx
-pipx ensurepath
-```
-
-Need pipx? https://pipx.pypa.io
-
-```
-pipx install stuntkey
-stuntkey setup                 # 1. one yes: finds loose keys, moves them into your keychain, switches the protection on, tests it
-stuntkey get github            # 2. adds a key: opens the key page, you click Copy; stuntkey tests the key and saves it
-                               # 3. close and reopen your AI app, then ask it: "Who am I on GitHub?"
-```
-
-Want to practise first? `stuntkey try` uses a pretend key and touches nothing real. Check it any time with `stuntkey test`; `stuntkey status` shows green, yellow or red for each part and what to do about any that is not green. That is the whole path; the rest of this page explains the pieces.
-
-More on the same path: `stuntkey setup` finds keys lying around in your project, moves them into the keychain, switches everything on, asks once, and checks the result. Then `stuntkey get` (no name) shows a short menu of everyday services, and `stuntkey test` proves it works without touching a real service. `stuntkey install --dry-run` shows which AI-app files it would change and changes nothing. Changed your mind? `stuntkey undo` takes back the last change. `stuntkey help` shows the eight everyday commands; `stuntkey help --all` lists every command. How it compares with 1Password, Infisical and Doppler: see the Compare page in `docs/site/compare.html`. The longer way, step by step: three commands do the whole setup. `stuntkey fix` lists what it will change, asks once, backs up every file it touches, and checks again. It also repairs the usual breakage later (for example after an upgrade moves the program), so if something stops working, run `stuntkey status`, then `stuntkey fix`. `stuntkey help` lists every command grouped by what you want to do, `stuntkey limits` lists what stuntkey does not protect you from, and `stuntkey uninstall` undoes the setup (your saved keys stay). `stuntkey update-check` says which version you have; it looks online only if you add `--online`. To get Tab completion in PowerShell: `stuntkey completion powershell`.
-
-If you prefer the single steps: `stuntkey install` (AI apps) and `stuntkey hook install` (Claude Code's safety check) do the same one at a time.
-
-The hook stops the agent running `stuntkey run`; you start your app yourself with `stuntkey run <svc> -- <your command>`.
-
-Run `stuntkey install` in your project folder. Claude Code and VS Code are set up per folder (`.mcp.json`, `.vscode/mcp.json`); Claude Desktop and Cursor are set up once for all projects.
-
-When a key page asks which permissions to give, pick read-only or the minimum it offers.
-
-Now ask your AI: *"Who am I on GitHub?"* The AI asks stuntkey for `GET /user`; stuntkey makes the call with your key and hands back only the answer. The first time, a window asks you to allow GitHub reads for this session. To see what it did: `stuntkey audit show`.
-
-Restart the AI app after `install`, then ask. A window titled "stuntkey - permission needed" appears; click Yes for reads like `GET /user`, and read the full request before approving anything that changes data. See [The permission windows](#the-permission-windows).
-
-> No `pipx`? `pip install stuntkey` works too. Or download `stuntkey.pyz` from the latest release and run `python stuntkey.pyz doctor`. Latest unreleased code: `pipx install git+https://github.com/calasdan-sketch/stuntkey`.
-> Needs Python 3.10 or newer. On Linux the keychain needs `secret-tool` (package `libsecret-tools`). If your computer says `stuntkey` is not found, close the window and open a new one, or run `python -m stuntkey`.
 
 ## When your AI writes normal code
 
@@ -236,7 +218,7 @@ stuntkey uses only Python's own standard library, and a test in the repository (
 - `import <file>` - move keys you already have (a `.env` file, a Doppler or Bitwarden JSON export, a 1Password or Bitwarden CSV export) into the keychain. It shows only the names, asks first, and then tells you to delete the file (`--delete-source` does that for you). `--paste` takes pasted `NAME=value` lines instead of a file.
 - `fix` - repair the usual problems by itself (safety check missing, program moved after an upgrade, AI app not plugged in), or switch everything on the first time. Asks once; backs up first. `doctor --fix` is the same after the health check; `--yes` skips the question.
 - `status` - one screen: green, yellow or red for the safety check, the AI apps, the keychain, the activity log and the web page's port, each with one next step. In a project folder it also lists the project's keys.
-- `help` - every command, grouped by what you want to do. `limits` - what stuntkey does not protect you from. `update-check` - your version (`--online` asks pypi.org for the newest). `completion powershell|bash` - Tab completion.
+- `help` - the five commands you need; `help --all` lists about two dozen, `help --everything` every command. `limits` - what stuntkey does not protect you from. `update-check` - your version (`--online` asks pypi.org for the newest). `completion powershell|bash` - Tab completion.
 - `install` / `uninstall` - plug stuntkey into (or remove it from) Claude Desktop, Cursor, Claude Code and VS Code. `uninstall` also takes the Claude Code safety check out of `~/.claude/settings.json` (other hooks stay; `--keep-hook` leaves it) and keeps a backup of every file it changes.
 - `doctor` - the health check above. `doctor --self` instead checks that the installed stuntkey files are unchanged since you installed them.
 - `start` - a short guided tour: what is connected and what to do next.
@@ -276,6 +258,7 @@ stuntkey uses only Python's own standard library, and a test in the repository (
 - `wrap <client> <server>` - move a key out of an MCP server's settings into the keychain; the server is then started through `stuntkey run`. `--all --dry-run` previews every server, `--undo` puts that server's old entry back (the rest of the file stays as it is), `--file` picks a config file.
 - `proxy -- <command>` - see "When your AI writes normal code".
 - `add` - make your own service recipe. `find` - look for free public APIs.
+- `doctor-recipes [--live]` - visits every recipe's web addresses over HTTPS (no key is sent) to see whether any page moved or vanished. It makes live network calls, so it asks first; `--live` agrees in advance (a script must pass it).
 
 Coming from `oathkey` (0.8)? The first run copies `~/.oathkey` to `~/.stuntkey` (the old folder stays), old `oathkey.json` / `oathkey.policy` files are still read, and `stuntkey doctor` points at what is left: `stuntkey migrate` copies saved keychain keys to the new names and reads each one back (add `--remove-old` to then delete the old entries), and `stuntkey install` / `stuntkey hook install` replace old `oathkey` hook and MCP entries after showing the change and asking (`hook install --yes` skips the question). Coming from the older `safeeasyapi` name? Nothing is migrated from it: re-run `stuntkey get <service>` and `stuntkey install`, and remove any old `safeeasyapi` hook or MCP entry by hand.
 

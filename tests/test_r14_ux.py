@@ -326,9 +326,9 @@ class TestTest(Home):
 
 
 class TestHelp(Home):
-    EVERYDAY = ("setup", "get", "test", "status", "fix", "undo", "run", "scan")
+    EVERYDAY = ("setup", "get", "status", "run", "undo")
 
-    def test_plain_help_shows_about_eight_commands(self):
+    def test_plain_help_shows_the_five_core_commands(self):
         code, out, _ = self.run_cli("help")
         rows = re.findall(r"^\s+stuntkey (\S+)\s", out, re.M)
         self.assertEqual(tuple(rows), self.EVERYDAY)
@@ -336,8 +336,9 @@ class TestHelp(Home):
         self.assertIn("help --all", out)
 
     def test_help_all_lists_the_rest(self):
-        code, out, _ = self.run_cli("help", "--all")
-        for name in ("wrap", "panic", "undo", "test", "recipe", "revoke", "sessions", "setup"):
+        code, out, _ = self.run_cli("help", "--everything")
+        for name in ("wrap", "panic", "undo", "test", "recipe", "revoke", "sessions", "setup",
+                     "connect", "import", "mint"):
             self.assertIn(f"stuntkey {name} ", out + " ", name)
 
     def test_help_for_one_command_still_works(self):

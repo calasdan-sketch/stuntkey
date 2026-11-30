@@ -458,7 +458,7 @@ class TestExportFlow(unittest.TestCase):
     def test_no_stored_key(self):
         code, text = self.go("", lambda *a, **k: self.fail("must not run"))
         self.assertEqual(code, 1)
-        self.assertIn("stuntkey connect groq", text)
+        self.assertIn("stuntkey get groq", text)
 
     def test_asks_first_without_yes_and_declines_by_default(self):
         d = proj(f"GROQ_API_KEY={KEY}\n")

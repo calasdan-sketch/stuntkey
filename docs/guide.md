@@ -25,11 +25,12 @@ pipx install stuntkey          # Python 3.10+, no other dependencies
 stuntkey scan                  # find keys an AI agent can read (works offline)
 stuntkey hook install          # stop Claude Code reading your .env files
 stuntkey list                  # the services it knows (37 built in)
-stuntkey connect github        # opens the key page, shows the exact steps
+stuntkey get github            # opens the key page, shows the exact steps (any site: stuntkey get example.com)
 #   paste the key when asked (typing is hidden), or use --clipboard and
 #   click the vendor's Copy button; the key is tested with one API call
-#   and only then saved to .env (owner-only) - or to the OS keychain:
-stuntkey connect openai --store keychain
+#   and only then saved to the OS keychain (or, with no keychain and your yes
+#   at `stuntkey setup`, to an owner-only .env: "file storage"):
+stuntkey get openai --store env    # an owner-only .env file on purpose
 stuntkey run openai -- python app.py     # keychain key goes to that command only
 stuntkey forget openai --yes       # remove it from the keychain and .env
 # Test-only: STUNTKEY_KEYCHAIN=memory (or file:<folder>) swaps the OS keychain for a
@@ -58,7 +59,7 @@ right file. `stuntkey get github` does it in one step: it opens the exact key
 page, takes the key when you click Copy (or from hidden typing), **validates it
 with a test API call**, and saves it in your OS keychain.
 
-`stuntkey connect github` is the older, longer way: it walks the saved steps and
+`stuntkey connect github` is the older spelling of `get` and still works: it walks the saved steps and
 writes the key to `.env` with owner-only permissions unless you add
 `--store keychain`. If the keychain does not work, it asks before using `.env`
 instead; nothing is saved to a file without your yes. The key is never
@@ -231,7 +232,7 @@ stuntkey scan                  # this folder, offline, nothing leaves your compu
 stuntkey scan ~/projects/app   # another folder (or one file)
 stuntkey scan --validate       # ALSO ask each key's service if it still works
 stuntkey scan --json           # or --sarif, for scripts and code-scanning tools
-stuntkey scan --all            # every text file, not just the agent-readable ones
+stuntkey scan --all            # every text file (the default reads agent, .env, source and config files)
 ```
 
 It reads `.env` files (`.env`, `.env.local`, `prod.env` ...), `CLAUDE.md`,
@@ -270,7 +271,7 @@ first 4 and last 2 characters):
 ```
   .env:3   OpenAI   sk-p...Wx   not checked
       next: Rotate it at https://platform.openai.com/api-keys, then run
-      `stuntkey connect openai` to save the new one safely.
+      `stuntkey get openai` to save the new one safely.
 ```
 
 Each finding has one of four states: `unchecked` (the default; nothing was
@@ -349,7 +350,7 @@ busy until it times out).
 Writing is refused too (since 0.5.2): a real key an agent types into `.env`
 has passed through the agent, which is what this tool exists to prevent, and a
 `Write` can overwrite your keys. The agent is told: "Claude can't write to
-.env - your keys stay out of the chat. Run: stuntkey connect <service> (or
+.env - your keys stay out of the chat. Run: stuntkey get <service> (or
 edit the file yourself)." If your `.env` holds nothing secret and you want the
 agent to edit it (or those settings files), start Claude Code with
 `STUNTKEY_HOOK_ALLOW_WRITE=1` in its environment (only writes are allowed;
@@ -419,14 +420,14 @@ does not stop:
 And it blocks some harmless things: a virtual environment folder named
 `.env` (`source .env/bin/activate`), and a command that merely names the
 file (`echo .env >> .gitignore`). Keep keys out of the files too:
-`stuntkey connect <service> --store keychain`.
+`stuntkey get <service>`.
 
 ## Commands
 
 ```bash
 stuntkey fix [--yes] [--json]          # repair the usual problems (safety check missing, program moved after an upgrade, AI app not plugged in) or switch everything on the first time; lists the changes, asks once, backs up first
 stuntkey status                       # one screen: green, yellow or red per part, each with one next step (in a project folder it also lists the project's keys)
-stuntkey help [COMMAND]               # every command grouped by what you want to do; with a name, more about that command
+stuntkey help [--all | --everything] [COMMAND]   # the 5 core commands; --all about two dozen; --everything every command (older spellings too); with a name, more about that command
 stuntkey limits                       # what stuntkey does NOT protect you from, in plain words (also on the website)
 stuntkey update-check [--online]      # your version; looks up the newest one only if you add --online (asks pypi.org, sends nothing about you)
 stuntkey completion powershell|bash   # a script that completes commands when you press Tab
@@ -450,7 +451,7 @@ stuntkey resume [--yes]              # lift the kill switch; --yes skips the que
 stuntkey scan --validate [--yes]     # also check if they still work (sends them; asks first)
 stuntkey scan --json | --sarif       # machine-readable reports
 stuntkey scan --fail-on live         # exit 1 only for keys that still work
-stuntkey scan --all                  # every text file, not only agent-readable ones
+stuntkey scan --all                  # every text file (the default scan reads agent, .env, credential, source and config files up to 256 KB and says how many other files it did not look at)
 stuntkey hook install [--project] [--fail-open]    # stop Claude Code reading .env files (blocks if the hook breaks, unless --fail-open)
 stuntkey hook status | uninstall     # check it / remove it (--settings FILE for another file)
 stuntkey list                        # services with saved recipes
@@ -470,6 +471,7 @@ stuntkey skill install [--project] [--yes]   # copy the agent skill to ~/.claude
 stuntkey init [--write] [--add] [--force]   # write stuntkey.json from the project's variable names
 stuntkey setup [service ...] [--dry-run]    # connect every missing service in order (resumable)
 stuntkey setup --env-file FILE | --no-browser | --clipboard | --allow-clipboard-history
+stuntkey setup --file-store          # no OS keychain here: keep keys in an owner-only .env (added to .gitignore; weaker than a keychain)
 stuntkey status [--json] [--max-age DAYS] [--env-file FILE]   # where keys live, how old
 stuntkey export <service> --to github|vercel [--repo OWNER/REPO] [--environment NAME] [--overwrite] [--yes]
 stuntkey about                       # who made it and how to check it is the real one
@@ -480,7 +482,7 @@ stuntkey skill install --for cursor|codex|gemini|all   # the rules file for that
 stuntkey mcp --default-store keychain   # where agent-captured keys go (default: the keychain when there is one; install and setup-agent write it)
 stuntkey allow-agent <service> --allow-clipboard-history   # ... and accept Windows' clipboard history (terminal route only; with a window, turn history off)
 stuntkey allow-agent --list | --revoke [service]   # what is allowed in this project / take it back
-stuntkey doctor-recipes [service ...] [--json] [--timeout S] [--my-recipes]   # have recipe addresses rotted?
+stuntkey doctor-recipes [service ...] [--json] [--timeout S] [--my-recipes] [--live]   # have recipe addresses rotted? (live network calls: asks first, --live agrees)
 stuntkey connect <service> --allow-clipboard-history   # keep copy-and-go even if Windows keeps a history
 stuntkey rotate <service>            # replace a stored key
 stuntkey panic <service> [--dry-run] [--env-file FILE] [--no-browser]   # leaked key: revoke (API or page), get a new one, find the old one (terminal only)

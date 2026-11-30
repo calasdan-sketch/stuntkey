@@ -705,7 +705,7 @@ NEW = ("verify", "explain", "age", "clean-env")
 class DocsAndLists(Base):
     def test_help_all_lists_the_new_commands_and_counts_them(self):
         parser = cli._build_parser()
-        text = fixcmd.render_help(parser)
+        text = fixcmd.render_help(parser, everything=True)
         for name in NEW:
             self.assertIn(f"stuntkey {name}", text)
         n = len(fixcmd._help_texts(parser))

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.8 - unreleased
+
+Round 15, UX and onboarding. An independent newcomer-journey review on Linux found ten problems; each is fixed with a test (`tests/test_r18_onboarding.py`). Local only, not yet published.
+
+**Fixed**
+- **Words that fit your computer.** `status`, `test`, `setup`, `get`, `fix`, the MCP server and the web door no longer say "Windows", "Credential Manager", "Notepad" or "Command Prompt" on Linux or macOS. One module, `stuntkey/ostext.py`, holds those words; the Linux text names `libsecret-tools` as `doctor` already did. (`proxy.py` and `session.py` still carry two "Windows password vault" messages: they were being edited by another builder this round. A test for them is marked as an expected failure until `ostext.vault_did_not_answer()` is used there.)
+- **No keychain is no longer a dead end.** `setup` notices there is no OS keychain and keeps your keys in file storage instead: an owner-only `.env` (mode 0600) that it adds to `.gitignore`, with one honest line that this is weaker than a keychain. `setup --file-store` asks for it by name; `undo` takes it back. In that mode `status` shows a yellow "File storage" line (not red), `test` passes, `get` goes straight to the `.env` file, and `doctor` calls it file storage instead of FIX. Before you choose it, `status` points at the one command (`stuntkey setup --file-store`) instead of "run `fix`".
+- **`fix` and `setup` no longer loop.** A repair that ran but did not make its check green is said once with the manual step ("Needs you: ...") and is never answered with "run `stuntkey fix`" again; two problems with the same cause print their step once. `setup` also did "Done: X" and then listed X under "Almost done": a step is now called done only after the check is run again and shows it fixed. If switching on the Claude Code safety check makes Claude Code appear (it creates `~/.claude`), `setup` plugs it in during the same run.
+- **`get <any site>` can be used.** The recipe it saves was refused by `run` ("not been approved yet") because nobody could approve it from a script. Now `get example.com` at a terminal asks ONE yes/no ("let stuntkey send the key to api.example.com and nowhere else?") and approves on yes; from a script, a pipe or an AI tool it approves nothing (unchanged: only a person at a terminal can) and prints the single exact command, `stuntkey recipe approve <name>`. `status` no longer says "No key is saved yet" for a key that waits for that approval, or for keys kept in `.env` file storage.
+- **A rejected key says it was rejected.** With `--key-from-stdin` a rejected key ended with "I cannot take typing in this window". It now says "That key was rejected by <service>. Nothing was saved." and mentions typing only when typing really was the problem.
+- **`setup` without a terminal says `--yes` first**, before the plan, not at the end.
+- **`status` is one clear screen:** a green, yellow or red headline, a legend for the marks, each problem with a "To fix" line, and exactly one "Next:" command. "NOT PROTECTED YET" and "I can repair 1 of the 3" no longer repeat the headline.
+- **`scan` looks at more by default and says how much it did not.** Besides agent, `.env` and credential files it reads ordinary source and config files (`.js .ts .py .go .rb .php .sh .yml .yaml .json .toml .tf` and similar, up to 256 KB each, 4,000 files, 20 seconds), skips lock files and `.min.js`, and puts the coverage on the result line itself ("No keys found ... PARTIAL: only 112 of 5,000 files; the other 4,888 were NOT looked at"). Findings are grouped by service with one "next" block per service instead of three lines for each hit. `--all` lifts the limits.
+- **`doctor-recipes` tells you it is online.** It makes live network calls (no key is sent), so it now asks first; `--live` agrees in advance and a script must pass it.
+- **`doctor` no longer promises "about 6 seconds".** It prints the real time ("77 attack tests took 0.1 s").
+
+**Changed**
+- **One headline verb: `get`.** `stuntkey help` shows five commands (setup, get, status, run, undo); `help --all` shows 24; `help --everything` shows all of them, including the older spellings `connect`, `add`, `import`, `mint`, `init` and `install`, which keep working. Scan output, project `status`, `export` and the README say `get`. (The instructions stuntkey gives to AI tools and the Claude Code hook text still say `connect`; they are checked by other tests and owned by the hook, and `connect` still works.)
+- README: "Start here" (install, setup, get) is in the first 25 lines, and the long paragraph after it is bullets.
+
 ## 0.9.7 - 2026-11-27
 
 Round 4 of the clean-room review (second pass on `run`, the broker, the MCP server and the activity log; Read and Grep tested in a real Claude Code). Local only, not yet published.

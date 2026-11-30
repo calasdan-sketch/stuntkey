@@ -171,7 +171,7 @@ def cmd_export(args, catalog: dict, ask=None, interactive=None, out=None,
         return 1
     except keychain_mod.KeychainError as e:
         out.write(f"  I could not find the stored key to export: "
-                  f"{recipes_mod.printable(e)}. Run `stuntkey connect {args.service}` first.\n")
+                  f"{recipes_mod.printable(e)}. Run `stuntkey get {args.service}` first.\n")
         return 1
     names = ", ".join(values)
     where = (f"repository {repo}" if args.to == "github" else f"project {project}")

@@ -123,12 +123,15 @@ class PlainErrors(unittest.TestCase):
 
 class GetForSitesWithoutARecipe(unittest.TestCase):
     def test_get_run_forget_example_com(self):
-        # round 14: a recipe the person makes at a terminal is approved on the spot; this
-        # test plays that person (no real terminal here)
+        # round 15: a recipe the person makes at a terminal is approved after ONE yes/no;
+        # this test plays that person (no real terminal here) and answers y
         with memory_keychain(), in_empty_dir(), \
-                mock.patch("stuntkey.recipetrust._refusal", return_value=None):
+                mock.patch("stuntkey.recipetrust._refusal", return_value=None), \
+                mock.patch("builtins.input", return_value="y"):
             code, out, err = run(["get", "example.com", "--key-from-stdin"], stdin=FAKE + "\n")
             self.assertEqual(code, 0, out + err)
+            self.assertIn("One yes/no", out)
+            self.assertIn("Approved.", out)
             self.assertIn("keychain", out)
             self.assertNotIn(FAKE, out + err)
             self.assertNotIn("opens in your browser", out)
