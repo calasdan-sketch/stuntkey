@@ -45,7 +45,7 @@ stuntkey = "stuntkey.cli:main"
 packages = ["stuntkey"]
 
 [tool.setuptools.package-data]
-stuntkey = ["recipes/*.json", "skill/*.md", "web/*.html", "web/*.css", "web/*.svg", "web/*.png"]
+stuntkey = ["recipes/*.json", "data/*.txt", "skill/*.md", "web/*.html", "web/*.css", "web/*.svg", "web/*.png"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]

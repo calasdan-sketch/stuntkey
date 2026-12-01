@@ -1372,6 +1372,17 @@ class AuditLog:
         d = self.verify_detail()
         return d["ok"], d["n"]
 
+    def chain_head(self) -> dict:
+        """{"ok", "n", "head", "mode"}: the whole log checked once, and the hash
+        of its last line (64 zeros for an empty log). The head is a keyed hash
+        of the line and the one before it, so a copy kept somewhere else pins
+        the log's history up to that line: it reveals no entry and no key.
+        (`stuntkey log checkpoint` writes it out; `log verify --against` checks it.)"""
+        d = self.verify_detail()
+        s = self._scan_full(self._key())
+        return {"ok": bool(d["ok"] and s["ok"]), "n": s["n"], "head": s["last"],
+                "mode": d["mode"], "rotated_files": self.rotated_files()}
+
     def describe(self) -> str:
         """One plain line for `status` / `audit` to print: empty when the log
         is signed, the 'unkeyed' warning when it is not."""

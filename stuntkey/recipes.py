@@ -859,7 +859,7 @@ def _read_one(directory: str, fname: str, builtin: bool = False,
     try:
         with open(path, "rb") as f:
             raw = f.read()
-        modified = os.path.getmtime(path)
+            modified = os.fstat(f.fileno()).st_mtime
         # utf-8-sig: Windows PowerShell 5.1 and older Notepad start a UTF-8
         # file with a byte-order mark, which json.load refuses ("Unexpected
         # UTF-8 BOM"). This drops one at the very start and nothing else.

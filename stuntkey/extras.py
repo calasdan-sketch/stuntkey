@@ -50,6 +50,11 @@ def add_parsers(sub) -> None:
                     help="Only what is about to be committed (for the pre-commit hook).")
     sg.add_argument("--install-hook", action="store_true",
                     help="Install a git pre-commit hook that blocks commits containing keys.")
+    sg.add_argument("--pre-push", dest="pre_push", action="store_true",
+                    help="For a git pre-push hook: read the refs git is about to push "
+                         "from standard input and look only at those commits. With "
+                         "--install-hook: install the pre-push hook instead of the "
+                         "pre-commit one.")
     sg.add_argument("--json", action="store_true", help="Machine-readable output.")
 
     dc = sub.add_parser("doctor", help="Check this computer is ready (keychain, ssh, git, "
@@ -151,9 +156,16 @@ def add_parsers(sub) -> None:
         tp.add_argument("--env-file", default=None, help="Override the .env file.")
     lg = sub.add_parser("log", help="Summary of the activity log (calls, refusals, top hosts) "
                                     "or a CSV copy.")
-    lg.add_argument("action", nargs="?", default="summary", choices=["summary", "export"],
+    lg.add_argument("action", nargs="?", default="summary", choices=["summary", "export", "verify", "checkpoint"],
                     help="summary (the default): calls by service, refusals, top hosts; "
-                         "export: write a copy (needs --csv). The log is checked first.")
+                         "export: write a copy (needs --csv); verify: only check the "
+                         "signed chain and print the chain-head hash (with --against "
+                         "FILE: also check a saved checkpoint is still part of the log); "
+                         "checkpoint: write the chain-head hash as JSON, to keep somewhere "
+                         "else (--out FILE, default: print it). The log is checked first.")
+    lg.add_argument("--against", default=None, metavar="FILE",
+                    help="With verify: a file written by `log checkpoint`; says whether "
+                         "the log still contains that point (nothing cut off or rewritten since).")
     lg.add_argument("--csv", action="store_true", help="With export: a spreadsheet-safe CSV file.")
     lg.add_argument("--out", default=None, metavar="FILE",
                     help="With export: where to write it (default ./stuntkey-log.csv, "
@@ -591,11 +603,22 @@ def dispatch(args, catalog: dict):
         from . import gitscan
         if args.install_hook:
             try:
-                print("hook installed:", gitscan.install_hook(args.path))
+                kind = "pre-push" if getattr(args, "pre_push", False) else "pre-commit"
+                print("hook installed:", gitscan.install_hook(args.path, kind))
                 return 0
             except OSError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 1
+        if getattr(args, "pre_push", False):
+            g = gitscan.scan_push(args.path, sys.stdin.read(1 << 20))
+            if g.get("error"):
+                print(f"error: {g['error']}", file=sys.stderr)
+                return 2
+            if g["findings"]:
+                print("stuntkey: a commit you are about to push adds what looks like a key:\n"
+                      + gitscan.format_git(g), file=sys.stderr)
+                return 1
+            return 0
         g = gitscan.scan_git(args.path, staged=args.staged)
         if g.get("error"):
             print(f"error: {g['error']}", file=sys.stderr)

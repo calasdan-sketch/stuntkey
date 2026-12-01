@@ -238,5 +238,117 @@ def cmd_log(args, out=None, home: str | None = None) -> int:
             out.write(("WARNING: the activity log does not check out; this copy may be false.\n"
                        if not intact else "") + f"Wrote {target}\n")
         return 0 if intact else 1
-    out.write("Use `stuntkey log summary` or `stuntkey log export --csv`.\n")
+    if action == "verify":
+        return _cmd_verify(args, out, path)
+    if action == "checkpoint":
+        return _cmd_checkpoint(args, out, path)
+    out.write("Use `stuntkey log summary`, `stuntkey log verify`, `stuntkey log checkpoint` "
+              "or `stuntkey log export --csv`.\n")
     return 2
+
+
+def _head(path: str) -> dict:
+    from . import broker
+    try:
+        return broker.AuditLog(path).chain_head()
+    except Exception as e:      # noqa: BLE001 - a check that cannot run says so
+        return {"ok": False, "n": 0, "head": "", "mode": "unknown",
+                "rotated_files": [], "error": f"could not check ({type(e).__name__})"}
+
+
+def head_in_log(path: str, head: str, rotated=()) -> bool:
+    """Is a line with exactly this hash in the log (or a kept monthly file)?"""
+    needle = ('"hash": "%s"' % head).encode()
+    needle2 = ('"hash":"%s"' % head).encode()
+    folder = os.path.dirname(os.path.abspath(path))
+    for p in [path] + [os.path.join(folder, os.path.basename(n)) for n in rotated]:
+        try:
+            with open(p, "rb") as f:
+                for line in f:
+                    if needle in line or needle2 in line:
+                        try:
+                            if json.loads(line).get("hash") == head:
+                                return True
+                        except ValueError:
+                            continue
+        except OSError:
+            continue
+    return False
+
+
+def checkpoint_doc(h: dict) -> dict:
+    return {"schema_version": 1, "tool": "stuntkey", "kind": "log-checkpoint",
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "entries": h["n"], "head": h["head"], "mode": h["mode"]}
+
+
+def _cmd_verify(args, out, path: str) -> int:
+    h = _head(path)
+    against = getattr(args, "against", None)
+    result = {"schema_version": 1, "intact": bool(h["ok"]), "entries": h["n"],
+              "head": h["head"], "mode": h["mode"]}
+    if h.get("error"):
+        result["problem"] = h["error"]
+    code = 0 if h["ok"] else 1
+    if against:
+        try:
+            with open(against, encoding="utf-8") as f:
+                saved = json.load(f)
+            want = saved["head"]
+            if not (isinstance(want, str) and len(want) == 64):
+                raise ValueError("no head")
+        except (OSError, ValueError, KeyError, TypeError):
+            out.write(f"error: {against} is not a checkpoint written by `stuntkey log checkpoint`.\n")
+            return 2
+        zero = want == "0" * 64
+        still = zero or head_in_log(path, want, h.get("rotated_files", ()))
+        result["checkpoint"] = {"head": want, "entries": saved.get("entries"),
+                                "time": saved.get("time"), "still_in_log": still}
+        if not still:
+            code = 1
+    if getattr(args, "json", False):
+        out.write(json.dumps(result, indent=2) + "\n")
+        return code
+    if h["ok"]:
+        out.write(f"LOG INTACT: {h['n']} entries, chain {h['mode']} and unbroken.\n"
+                  f"Chain head: {h['head']}\n"
+                  "Keep a copy elsewhere with `stuntkey log checkpoint --out FILE`; later, "
+                  "`stuntkey log verify --against FILE` shows nothing was cut off or rewritten.\n")
+    else:
+        out.write("LOG DOES NOT CHECK OUT"
+                  + (f" ({h['error']})" if h.get("error") else "")
+                  + ". Entries may have been edited, cut off or deleted. Keep a copy of the "
+                    "file, then run `stuntkey audit show`.\n")
+    if against:
+        c = result["checkpoint"]
+        if c["still_in_log"]:
+            out.write(f"CHECKPOINT OK: the point saved {c['time'] or '(no time)'} "
+                      f"({c['entries']} entries) is still part of this log.\n")
+        else:
+            out.write(f"CHECKPOINT MISSING: the point saved {c['time'] or '(no time)'} "
+                      f"({c['entries']} entries) is NOT in this log. It was cut off, rewritten "
+                      "or replaced since (or this is a different log).\n")
+    return code
+
+
+def _cmd_checkpoint(args, out, path: str) -> int:
+    h = _head(path)
+    if not h["ok"]:
+        out.write("The activity log does not check out, so no checkpoint was written: "
+                  "it would pin a broken chain. Run `stuntkey log verify`.\n")
+        return 1
+    text = json.dumps(checkpoint_doc(h), indent=2) + "\n"
+    target = getattr(args, "out", None)
+    if not target or target == "-":
+        out.write(text)
+        return 0
+    from . import store
+    try:
+        store.write_private(target, text)
+    except Exception:           # noqa: BLE001
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+    out.write(f"Wrote {target} (chain head of {h['n']} entries). Keep it somewhere the "
+              "agent cannot write to.\n")
+    return 0

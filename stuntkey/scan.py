@@ -52,10 +52,13 @@ import time
 import urllib.parse
 
 from . import __version__
-from . import connect as connect_mod
-from . import validate as validate_mod
+from ._lazy import LazyModule
 from . import recipes as recipes_mod
 from . import safeprompt
+
+# --validate only: loading them costs ~75 ms a run that never validates
+connect_mod = LazyModule("stuntkey.connect")
+validate_mod = LazyModule("stuntkey.validate")
 from .recipes import printable
 
 MAX_FILE_BYTES = 1024 * 1024       # a bigger file is skipped, never read
@@ -377,6 +380,25 @@ KNOWN_PREFIXES = (
     ("notion", "Notion token", r"ntn_[A-Za-z0-9]{30,}", "guess", True),
     ("netlify", "Netlify token", r"nfp_[A-Za-z0-9]{30,}", "guess", True),
     ("pinecone", "Pinecone key", r"pcsk_[A-Za-z0-9_]{40,}", "guess", True),
+    # FROM-DOCS (fetched 2026-12-01): https://docs.sentry.io/security-legal-pii/security/token-formats/
+    #   personal sntryu_ + 64 hex; organization sntrys_ + base64 payload + _ + 43 chars;
+    #   single-use CLI setup code sntryc_ + same shape
+    (None, "Sentry user auth token", r"sntryu_[a-f0-9]{64}", "known", False),
+    (None, "Sentry organization auth token",
+     r"sntry[sc]_[A-Za-z0-9+/=]{16,}_[A-Za-z0-9+/]{43}", "known", False),
+    # FROM-DOCS (fetched 2026-12-01): https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+    #   "a distinct prefix followed by 40 characters and a checksum": cfk_ (global key),
+    #   cfut_ (user token), cfat_ (account token). The checksum length is not stated,
+    #   hence {40,64}. (cfut_ is also in the cloudflare recipe.)
+    ("cloudflare", "Cloudflare key", r"cf(?:k|ut|at)_[A-Za-z0-9_-]{40,64}", "known", False),
+    # NOT confirmed by any vendor page fetched on 2026-12-01 (the docs name no format):
+    # these shapes come from the vendors' public tooling, so a finding says "guess".
+    (None, "Linear API key", r"lin_api_[A-Za-z0-9]{40}", "guess", False),
+    (None, "DigitalOcean token", r"do[por]_v1_[a-f0-9]{64}", "guess", False),
+    (None, "Docker Hub access token", r"dckr_pat_[A-Za-z0-9_-]{27,}", "guess", False),
+    (None, "Atlassian API token", r"ATATT3[A-Za-z0-9_=-]{50,}", "guess", False),
+    (None, "Bitbucket app password", r"ATBB[A-Za-z0-9_=-]{28,}", "guess", False),
+    (None, "Mailgun API key", r"key-[a-f0-9]{32}", "guess", False),
 )
 # Fields whose "pattern" matches an identifier, not a secret.
 IDENTIFIER_FIELDS = frozenset({("twilio", "sid")})
@@ -756,7 +778,27 @@ def scan_text(text: str, rel: str, rules: list[Rule], catalog: dict,
             budget.notes.append(f"more than {MAX_FINDINGS_PER_FILE} keys in this "
                                 f"file; the rest were not listed")
             break
+    if len(findings) < MAX_FINDINGS_PER_FILE and not budget.expired():
+        findings.extend(_wallet_findings(text, rel, findings))
     return findings
+
+
+def _wallet_findings(text: str, rel: str, have: list[Finding]) -> list[Finding]:
+    """Checksum-valid BIP-39 phrases, WIF keys and xprv keys (see cryptokeys)."""
+    from . import cryptokeys
+    out = []
+    for line, col, rule, name, shown in cryptokeys.find(text):
+        # the same text may also have been reported as an unrecognised key:
+        # the checksum-proven finding replaces that guess
+        have[:] = [f for f in have if not (f.line == line and f.column == col
+                                           and f.provider is None
+                                           and f.confidence != "known")]
+        out.append(Finding(
+            file=rel, line=line, column=col, provider=None, provider_name=name,
+            rule=rule, confidence="known", redacted=shown, can_validate=False,
+            skip_reason="a wallet secret is not checked against a service",
+            fix=cryptokeys.WALLET_FIX))
+    return out
 
 
 def _scan_line(raw: str, nxt: str, number: int, rel: str, rules: list[Rule],
@@ -1191,6 +1233,49 @@ def _real_file(path: str, folders: dict[str, str]) -> str:
     return os.path.realpath(path)
 
 
+READ_AHEAD = 32                    # files read ahead by the helper threads
+READ_THREADS = 8
+PARALLEL_MIN = 24                  # fewer files than this: read them one by one
+
+
+class _Reader:
+    """Reads the queued files in order. With many files a few threads read ahead
+    (file reads wait on the disk or the network, and release the interpreter
+    lock while they wait); the text is still scanned one file at a time, in the
+    same order, so the result does not depend on the threads."""
+
+    def __init__(self, files: list[str], root_real: str):
+        self.files, self.root_real = files, root_real
+        self.pool = None
+        self.futures: dict = {}
+        self.submitted = 0
+        if len(files) >= PARALLEL_MIN:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                self.pool = ThreadPoolExecutor(max_workers=READ_THREADS,
+                                               thread_name_prefix="stuntkey-read")
+            except (ImportError, RuntimeError):
+                self.pool = None
+
+    def read(self, index: int):
+        if self.pool is None:
+            return read_text_safely(self.files[index], self.root_real)
+        top = min(len(self.files), index + READ_AHEAD)
+        while self.submitted < top:
+            i = max(self.submitted, index)
+            self.futures[i] = self.pool.submit(read_text_safely, self.files[i],
+                                               self.root_real)
+            self.submitted = i + 1
+        fut = self.futures.pop(index, None)
+        if fut is None:
+            return read_text_safely(self.files[index], self.root_real)
+        return fut.result()
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+
 def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResult:
     """Scan a folder (the agent-readable files in it) or one file."""
     target = os.path.abspath(target)
@@ -1203,12 +1288,23 @@ def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResul
     root_real = os.path.realpath(root)
     rules = build_rules(catalog)
     words = _name_tokens(catalog)
-    findings: list[Finding] = []
-    scanned = 0
     done: set[str] = set()
     folders: dict[str, str] = {}
     total = Budget(SCAN_SECONDS)
     source_budget = Budget(DEFAULT_SOURCE_SECONDS)
+    reader = _Reader(files, root_real)
+    try:
+        return _scan_files(files, reader, root, root_real, rules, words, catalog,
+                           everything, skipped, not_considered, total,
+                           source_budget, folders, done)
+    finally:
+        reader.close()
+
+
+def _scan_files(files, reader, root, root_real, rules, words, catalog, everything,
+                skipped, not_considered, total, source_budget, folders, done):
+    findings: list[Finding] = []
+    scanned = 0
     for index, path in enumerate(files):
         if (not everything and source_budget.expired()
                 and not _is_agent_path(tuple(os.path.relpath(path, root).replace("\\", "/")
@@ -1224,7 +1320,7 @@ def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResul
             continue
         done.add(real)
         rel = _display_path(path, real, root, root_real)
-        text, why = read_text_safely(path, root_real)
+        text, why = reader.read(index)
         if text is None:
             why = why or "skipped"
             parts = tuple(rel.split("/"))
@@ -1242,6 +1338,195 @@ def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResul
             skipped.append(Skipped(rel, note, True))
     return ScanResult(root, scanned, findings, skipped,
                       not_considered=not_considered)
+
+
+# ------------------------------------------------- many targets, stdin, a diff
+
+STDIN_BYTES = 8 * 1024 * 1024      # text read from `-`, at most
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def looks_like_diff(text: str) -> bool:
+    """True for the output of `git diff` / `git show` / `diff -u`."""
+    head = text[:4096].lstrip("\ufeff")
+    return (head.startswith("diff --git ") or "\ndiff --git " in head
+            or (head.startswith("--- ") and "\n+++ " in head and "\n@@ " in head)
+            or ("\n--- " in head and "\n+++ " in head and "\n@@ " in head))
+
+
+def diff_added_lines(text: str) -> dict[str, dict[int, str]]:
+    """{file: {line number in the new file: text}} for the lines a unified diff
+    ADDS. Removed and unchanged lines are not keys anybody is about to leak."""
+    files: dict[str, dict[int, str]] = {}
+    current: dict[int, str] | None = None
+    number = 0
+    in_hunk = False
+    for raw in text.splitlines():
+        if raw.startswith("diff --git "):
+            in_hunk = False
+            current = None
+            continue
+        if not in_hunk and raw.startswith("+++ "):
+            name = raw[4:].split("\t")[0].strip()
+            if name == "/dev/null":
+                current = None
+            else:
+                if name.startswith('"') and name.endswith('"'):
+                    name = name[1:-1]
+                if name.startswith("b/"):
+                    name = name[2:]
+                current = files.setdefault(name, {})
+            continue
+        m = _HUNK.match(raw)
+        if m:
+            in_hunk = True
+            number = int(m.group(1))
+            continue
+        if not in_hunk or current is None:
+            continue
+        if raw.startswith("+"):
+            current[number] = raw[1:]
+            number += 1
+        elif raw.startswith("-") or raw.startswith("\\"):
+            continue
+        else:
+            number += 1
+    return files
+
+
+def scan_diff_text(text: str, catalog: dict, name: str = "<stdin>") -> ScanResult:
+    """Scan only the added lines of a diff. Each file is rebuilt with its added
+    lines at their real line numbers, so a finding points at the line in the file."""
+    rules = build_rules(catalog)
+    words = _name_tokens(catalog)
+    findings: list[Finding] = []
+    skipped: list[Skipped] = []
+    scanned = 0
+    total = Budget(SCAN_SECONDS)
+    for fname, added in diff_added_lines(text).items():
+        if not added:
+            continue
+        if total.expired():
+            skipped.append(Skipped(".", f"stopped after {int(SCAN_SECONDS)} seconds", True))
+            break
+        scanned += 1
+        top = max(added)
+        if top > 5_000_000:
+            skipped.append(Skipped(fname, "a diff line number beyond 5,000,000", True))
+            continue
+        body = "\n".join(added.get(i, "") for i in range(1, top + 1))
+        budget = Budget(FILE_SECONDS)
+        findings.extend(scan_text(body, fname, rules, catalog, words, budget))
+        if budget.hit:
+            skipped.append(Skipped(fname, f"scanning stopped after {FILE_SECONDS:g} "
+                                          f"seconds; the rest was not looked at", True))
+    return ScanResult(os.getcwd(), scanned, findings, skipped, kind="diff")
+
+
+def scan_stdin_text(text: str, catalog: dict, name: str = "<stdin>",
+                    diff: bool | None = None) -> ScanResult:
+    """Scan text that was piped in. A unified diff (or diff=True) is read as a
+    diff: only the added lines count, under their file names."""
+    if diff or (diff is None and looks_like_diff(text)):
+        return scan_diff_text(text, catalog, name)
+    rules = build_rules(catalog)
+    words = _name_tokens(catalog)
+    budget = Budget(FILE_SECONDS)
+    findings = scan_text(text, name, rules, catalog, words, budget)
+    skipped = []
+    if budget.hit:
+        skipped.append(Skipped(name, f"scanning stopped after {FILE_SECONDS:g} seconds; "
+                                     f"the rest was not looked at", True))
+    for note in dict.fromkeys(budget.notes):
+        skipped.append(Skipped(name, note, True))
+    return ScanResult(os.getcwd(), 1, findings, skipped, kind="stdin")
+
+
+def read_stdin_text(stream=None) -> str:
+    """Up to STDIN_BYTES of stdin as text (UTF-8, UTF-16 with a byte-order mark)."""
+    stream = stream if stream is not None else sys.stdin
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        data = buf.read(STDIN_BYTES + 1)
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = data.decode("utf-16", errors="replace")
+        else:
+            text = data.decode("utf-8-sig", errors="replace")
+    else:
+        text = stream.read(STDIN_BYTES + 1)
+    return text
+
+
+def _shown(path: str, cwd: str) -> str:
+    """A path as a finding shows it when several targets are scanned at once:
+    relative to the folder you ran it in, absolute when it is outside."""
+    try:
+        rel = os.path.relpath(path, cwd)
+    except ValueError:
+        return path.replace("\\", "/")
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return path.replace("\\", "/")
+    return rel.replace("\\", "/")
+
+
+def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
+                 stdin_text: str | None = None, diff: bool | None = None,
+                 stdin_name: str = "<stdin>") -> ScanResult:
+    """Scan folders, files and `-` (stdin) in one run and give one result. With a
+    single folder or file this is scan_path(). With several, names are shown
+    relative to the current folder and a file reached twice is reported once."""
+    targets = list(targets) or ["."]
+    if len(targets) == 1 and targets[0] != "-":
+        return scan_path(targets[0], catalog, everything)
+    cwd = os.getcwd()
+    results: list[ScanResult] = []
+    roots: list[str] = []
+    seen_inputs: set[str] = set()
+    for t in targets:
+        if t == "-":
+            if "-" in seen_inputs:
+                continue
+            seen_inputs.add("-")
+            text = stdin_text if stdin_text is not None else read_stdin_text()
+            if len(text) > STDIN_BYTES:
+                text = text[:STDIN_BYTES]
+                r = scan_stdin_text(text, catalog, stdin_name, diff)
+                r.skipped.append(Skipped(stdin_name, f"only the first "
+                                         f"{STDIN_BYTES // (1024 * 1024)} MB of the input was read", True))
+            else:
+                r = scan_stdin_text(text, catalog, stdin_name, diff)
+            results.append(r)
+            continue
+        key = os.path.realpath(t)
+        if key in seen_inputs:
+            continue
+        seen_inputs.add(key)
+        r = scan_path(t, catalog, everything)
+        if r.kind != "stdin":
+            for f in r.findings:
+                f.file = _shown(os.path.join(r.root, f.file), cwd)
+            for sk in r.skipped:
+                sk.path = _shown(os.path.join(r.root, sk.path), cwd)
+            roots.append(r.root)
+        results.append(r)
+    findings: list[Finding] = []
+    seen: set[tuple] = set()
+    skipped: list[Skipped] = []
+    scanned = not_considered = 0
+    for r in results:
+        scanned += r.files_scanned
+        not_considered += r.not_considered
+        skipped.extend(r.skipped)
+        for f in r.findings:
+            k = (f.file, f.line, f.column, f.rule, f.redacted)
+            if k not in seen:
+                seen.add(k)
+                findings.append(f)
+    try:
+        root = os.path.commonpath(roots) if roots else cwd
+    except ValueError:
+        root = cwd
+    return ScanResult(root, scanned, findings, skipped, not_considered=not_considered)
 
 
 # ----------------------------------------------------------------- validation
@@ -1303,7 +1588,7 @@ def _mark(values: dict, status: str, detail: str) -> None:
 
 def run_validation(findings: list[Finding], catalog: dict, *, yes: bool,
                    err, ask=_ask_stderr, interactive=_stdin_is_terminal,
-                   validate_fn=validate_mod.validate_key) -> str | None:
+                   validate_fn=None) -> str | None:
     """Check keys against their own service. Returns None when done, or a
     message when nothing was sent because there was no consent (the findings
     are then left `unchecked`, so the report can still be printed). Statuses
@@ -1312,6 +1597,8 @@ def run_validation(findings: list[Finding], catalog: dict, *, yes: bool,
     Keys go only to the hosts of recipes shipped inside the package, after a
     `y` (or --yes). A recipe of your own (--my-recipes) decides where a key is
     sent, so it needs its own typed `y` EVERY time: --yes never covers it."""
+    if validate_fn is None:
+        validate_fn = validate_mod.validate_key
     plan, impossible = plan_validation(findings, catalog)
     for f, why in impossible:
         f.status, f.detail = "unknown", why
@@ -1593,11 +1880,16 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
     not run or the scan was incomplete."""
     out = out or sys.stdout
     err = err or sys.stderr
-    target = args.path
+    given = getattr(args, "paths", None) or args.path
+    targets = list(given) if isinstance(given, (list, tuple)) else [given]
+    targets = targets or ["."]
+    target = targets[0]
     bundle = getattr(args, "bundle", None)
-    if not bundle and not os.path.exists(target):
-        err.write(f"error: {printable(target)} does not exist.\n")
-        return 2
+    if not bundle:
+        for t in targets:
+            if t != "-" and not os.path.exists(t):
+                err.write(f"error: {printable(t)} does not exist.\n")
+                return 2
     mine = [s for s, r in catalog.items() if r.get("_builtin") is not True]
     if mine and not user_patterns_usable():
         err.write("note: the key formats in your own recipes were not used: this "
@@ -1609,8 +1901,12 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
             from . import bundle as bundle_mod
             result = bundle_mod.scan_bundle(bundle, catalog)
         else:
-            result = scan_path(target, catalog, everything=args.all)
-            if not getattr(args, "no_mcp", False):
+            if len(targets) == 1 and target != "-":
+                result = scan_path(target, catalog, everything=args.all)
+            else:
+                result = scan_targets(targets, catalog, everything=args.all,
+                                      diff=None)
+            if not getattr(args, "no_mcp", False) and target != "-":
                 from . import mcpwrap
                 mcpwrap.add_to_scan(result, catalog, root=target)
     except OSError as e:

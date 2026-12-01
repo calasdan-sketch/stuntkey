@@ -1,0 +1,116 @@
+"""`stuntkey doctor`: an advisory row about Claude Code's own sandbox credential
+settings (`sandbox.credentials`). Read only: it opens settings files, never
+changes them, and never prints a value (only variable NAMES and file PATHS the
+person already wrote there).
+
+FROM-DOCS (https://code.claude.com/docs/en/sandboxing, fetched 2026-12-01):
+  * `sandbox.credentials` has two lists, `files` and `envVars`; each entry has
+    a mode of "deny" or "mask". It affects the sandbox's Bash commands only
+    (the page points to CLAUDE_CODE_SUBPROCESS_ENV_SCRUB for all subprocesses).
+  * there is no built-in credential deny list: only the entries listed apply.
+  * "mask" gives a command a placeholder (a sentinel) that the sandbox proxy
+    swaps for the real value on requests to allowed hosts; it needs
+    `network.tlsTerminate` (an experimental setting).
+  * Claude Code honors mask entries, network.tlsTerminate and the other mask
+    options only from user settings, managed settings and the --settings flag;
+    it ignores them in .claude/settings.json and .claude/settings.local.json.
+Everything else in the row (how stuntkey layers with it) is about stuntkey.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+DOCS_URL = "https://code.claude.com/docs/en/sandboxing"
+DOCS_FETCHED = "2026-12-01"
+
+
+def _load(path: str):
+    try:
+        if os.path.getsize(path) > 2 * 1024 * 1024:
+            return None
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _entries(sandbox: dict, kind: str) -> list[dict]:
+    creds = sandbox.get("credentials") if isinstance(sandbox, dict) else None
+    items = creds.get(kind) if isinstance(creds, dict) else None
+    return [e for e in items if isinstance(e, dict)] if isinstance(items, list) else []
+
+
+def scan_settings(project: str | None = None, home: str | None = None) -> dict:
+    """What the settings files say. {"sources": {label: {...}}, ...}"""
+    home = home or os.path.expanduser("~")
+    project = project or os.getcwd()
+    places = (("user", os.path.join(home, ".claude", "settings.json")),
+              ("project", os.path.join(project, ".claude", "settings.json")),
+              ("project-local", os.path.join(project, ".claude", "settings.local.json")))
+    out: dict = {"sources": {}}
+    for label, path in places:
+        data = _load(path)
+        if data is None:
+            continue
+        sandbox = data.get("sandbox")
+        if not isinstance(sandbox, dict):
+            continue
+        env = _entries(sandbox, "envVars")
+        files = _entries(sandbox, "files")
+        net = sandbox.get("network") if isinstance(sandbox.get("network"), dict) else {}
+        if not (env or files or sandbox.get("enabled") is not None):
+            continue
+        out["sources"][label] = {
+            "path": path,
+            "enabled": sandbox.get("enabled") is True,
+            "env_deny": sorted(str(e.get("name")) for e in env if e.get("mode") == "deny" and e.get("name")),
+            "env_mask": sorted(str(e.get("name")) for e in env if e.get("mode") == "mask" and e.get("name")),
+            "file_deny": len([e for e in files if e.get("mode") == "deny"]),
+            "file_mask": len([e for e in files if e.get("mode") == "mask"]),
+            "tls_terminate": "tlsTerminate" in net,
+        }
+    return out
+
+
+def advisory(project: str | None = None, home: str | None = None) -> tuple[str, str]:
+    """(detail, fix) for one doctor row. Always informational."""
+    found = scan_settings(project, home)["sources"]
+    credentialed = {k: v for k, v in found.items()
+                    if v["env_deny"] or v["env_mask"] or v["file_deny"] or v["file_mask"]}
+    layer = ("stuntkey does not depend on it: the hook and the broker work whether or "
+             "not the sandbox is on, and the sandbox setting only reaches Bash commands "
+             "that run inside it (FROM-DOCS, " + DOCS_URL + ", fetched " + DOCS_FETCHED + ")")
+    if not credentialed:
+        return ("Claude Code's sandbox.credentials is not set in the settings files "
+                "checked (~/.claude/settings.json, .claude/settings.json, "
+                ".claude/settings.local.json). Managed settings and --settings are not read. "
+                "Layering: " + layer + ".",
+                "Optional: `sandbox.credentials` can deny or mask named variables for "
+                "sandboxed Bash commands; see " + DOCS_URL)
+    parts = []
+    notes = []
+    for label, v in credentialed.items():
+        bits = []
+        if v["env_deny"]:
+            bits.append("deny " + ", ".join(v["env_deny"][:6]))
+        if v["env_mask"]:
+            bits.append("mask " + ", ".join(v["env_mask"][:6]))
+        if v["file_deny"]:
+            bits.append(f"{v['file_deny']} file(s) denied")
+        if v["file_mask"]:
+            bits.append(f"{v['file_mask']} file(s) masked")
+        parts.append(f"{label} settings: " + "; ".join(bits))
+        if label.startswith("project") and (v["env_mask"] or v["file_mask"]):
+            notes.append(f"mask entries in {label} settings are ignored by Claude Code "
+                         "(it honors them only from user, managed and --settings)")
+        if (v["env_mask"] or v["file_mask"]) and not v["tls_terminate"] and label == "user":
+            notes.append("mask needs network.tlsTerminate, which is not set here "
+                         "(without it the placeholder reaches the server unchanged)")
+    detail = ("Claude Code sandbox.credentials found: " + " | ".join(parts)
+              + (". Note: " + "; ".join(notes) if notes else "")
+              + ". Layering: " + layer + ".")
+    return detail, ("Keep both: sandbox.credentials hides values from sandboxed commands, "
+                    "stuntkey keeps the key out of what the agent reads and calls. "
+                    "Check `claude doctor` for the sandbox's own warnings.")

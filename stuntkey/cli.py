@@ -267,8 +267,11 @@ def _build_parser() -> argparse.ArgumentParser:
                     "key is never shown in full. Exit status: 0 nothing found, "
                     "1 keys found, 2 could not run or the scan was INCOMPLETE "
                     "(a limit was hit, so a clean result cannot be trusted).")
-    sc.add_argument("path", nargs="?", default=".",
-                    help="Folder to scan (default: this folder), or one file.")
+    sc.add_argument("path", nargs="*", default=["."],
+                    help="Folders and files to scan, in one run (default: this "
+                         "folder). `-` reads text from standard input: a "
+                         "`git diff` there is read as a diff (only added lines "
+                         "count).")
     sc.add_argument("--all", action="store_true",
                     help="Scan every text file in the folder, with no size or "
                          "count limit (the default reads agent, .env, source and "
@@ -1326,6 +1329,9 @@ def _main(argv: list[str] | None = None) -> int:
         from . import hook as hook_mod
         return hook_mod.cmd_hook(args)
     if args.cmd == "scan":
+        paths = list(args.path) if isinstance(args.path, list) else [args.path]
+        args.paths = paths or ["."]
+        args.path = args.paths[0]
         from . import scan as scan_mod
         # only the recipes shipped in the package, unless --my-recipes: a recipe
         # of your own names the hosts keys are sent to and brings its own regex
