@@ -196,7 +196,8 @@ class MonthlyFiles(unittest.TestCase):
         d = log.verify_detail()
         self.assertTrue(d["ok"], d["reason"])
         self.assertEqual(d["rotated_files"], ["audit.log.2026-10"])
-        log.write(dict(ENTRY))                    # and keeps going quickly
+        with mock.patch.object(broker.time, "time", return_value=1792000000 + 40 * 86400):
+            log.write(dict(ENTRY))                # and keeps going quickly (same month, whatever today is)
         self.assertTrue(log.verify()[0])
         self.assertEqual(log.stats()["rotated_files"], ["audit.log.2026-10"])
 

@@ -1368,3 +1368,7 @@ These commands let an AI use a saved key while only stuntkey ever holds it.
 - `stuntkey selftest [--verbose]`: attack stuntkey with a made-up key; `--verbose` lists every attack.
 - `stuntkey scan-git [--staged] [--install-hook]`: look through git history, or what is about to be committed, for keys.
 - `stuntkey get SERVICE [--no-clipboard]`: one command: open the key page, take the key from your copy, test it, save it in the keychain.
+
+## Scanning more, and checking the log
+
+`stuntkey scan a b -` scans several files or folders in one go; `-` reads from stdin, and `git diff | stuntkey scan -` checks only the added lines. `stuntkey scan-git --install-hook --pre-push` also checks what you are about to push. `stuntkey log checkpoint --out FILE` saves the activity log's chain head; later, `stuntkey log verify --against FILE` shows whether the log was cut back or edited since.
