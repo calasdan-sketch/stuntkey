@@ -1,6 +1,8 @@
 # Changelog
 
-## Round 21 (same 0.9.8) - 2026-12-01
+## 0.9.8 - 2026-11-30
+
+Round 21 (same 0.9.8), 2026-12-01.
 
 **Speed**
 - `stuntkey scan` takes many folders and files in one run (`stuntkey scan a.env src/ b.py`), and `-` reads standard input. A `git diff` piped in (`git diff --cached | stuntkey scan -`) is read as a diff: only added lines count, reported under their file and line in the new file. The JSON and SARIF layout is unchanged (findings in several folders are named relative to where you ran it; a file reached twice is reported once). Many files are read ahead by a few threads; the text is still scanned one file at a time, in order.
@@ -14,8 +16,6 @@
 - `stuntkey scan-git --install-hook --pre-push` installs a git pre-push hook that scans only the commits about to be pushed (a new branch back to what the remote already has; a deleted branch is not scanned) and blocks the push if one adds a key. `scan-git --pre-push` is the check it runs.
 - `stuntkey log verify` checks the signed chain and prints its head hash; `stuntkey log checkpoint [--out FILE]` writes the head (entry count, time, hash; no entry text) to keep somewhere the agent cannot write to; `stuntkey log verify --against FILE` says whether that point is still part of the log, so a log that was cut back or rewritten is caught even when it still chains.
 - `stuntkey doctor` has an advisory row about Claude Code's own `sandbox.credentials` (deny/mask) settings: what the user, project and local settings files say (names only, never values), that Claude Code ignores mask entries in project settings and needs `network.tlsTerminate`, and how stuntkey layers with it. Read only. Facts from https://code.claude.com/docs/en/sandboxing, fetched 2026-12-01.
-
-## 0.9.8 - 2026-11-30
 
 Round 17, documentation and design (same 0.9.8). README: a first-screen "At a glance" (what it is, why trust it, 60-second start, what it does not do) and a short "How we compare" limited to checked facts. New: `ROADMAP.md` (next, deliberately out of scope, adding a recipe, detector or adapter in about 15 minutes, versioning and deprecation, disclosure, threat-model limits), a `docs/README.md` index, an offline link and anchor checker (`scripts/check_links.py`, run by a test), a CONTRIBUTING quickstart, and detector/adapter checkboxes in the pull request template. Fixed a Windows path in CONTRIBUTING that had a stray line break. The product site no longer loads Google Fonts: it uses the fonts installed on the reader's computer, then system fonts, so a visit makes no request to another server; a print style sheet was added. Colour contrast was computed for every text and background pair of `status --html` and the site (all meet 4.5:1).
 
