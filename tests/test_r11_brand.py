@@ -147,8 +147,8 @@ class Pages(unittest.TestCase):
             h = _read(os.path.join(SITE, name))
             self.assertIn("BY CALAS AUTOMATIONS", h, name)
             self.assertNotRegex(h, r"<script[^>]+src=", name)
-            for m in re.findall(r"<link(?![^>]*canonical)[^>]+href=\"(https?://[^\"]+)\"", h):
-                self.assertTrue(m.startswith("https://fonts.g"), (name, m))
+            # no third-party request at all (fonts included): decided 2026-12-01
+            self.assertEqual(re.findall(r"<link(?![^>]*canonical)[^>]+href=\"(https?://[^\"]+)\"", h), [], name)
         css = _read(os.path.join(SITE, "styles.css"))
         self.assertIn("-webkit-mask:var(--crest-img)", css)
         self.assertIn("base64,iVBORw0KGgo", css)

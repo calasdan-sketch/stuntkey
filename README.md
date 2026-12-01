@@ -9,6 +9,13 @@ blocks common leaks.
 
 stuntkey is a small program for your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, stuntkey adds the key, and the AI gets back only the answer. The hook also blocks the usual ways an agent leaks a key, such as reading `.env` or dumping the environment.
 
+## At a glance
+
+- **What it is:** a small program on your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, and gets back only the answer.
+- **Why trust it:** it uses only Python's standard library (a test fails if that changes), has no account, no server of ours and no usage reports, and every claim here can be run: `stuntkey selftest`, `stuntkey doctor` and the `leakbench` benchmark. It is MIT-licensed and **has not had an independent security review**.
+- **60-second start:** `pipx install stuntkey`, then `stuntkey try` (a practice run with a pretend key, nothing real touched; it took under a second on our test machine), then `stuntkey setup`.
+- **What it does not do:** it is not a firewall (it does not inspect your other network traffic), it does not stop an AI misusing a key it is allowed to use, it does not protect against malware or an AI that can run programs as you, and its hook works with Claude Code only. Full list: [What stuntkey does not do](#what-stuntkey-does-not-do) and `stuntkey limits`.
+
 ## Install
 
 ```bash
@@ -290,6 +297,12 @@ It reduces risk; it does not remove it, and no independent security review has b
 
 The threat model, with links to the code that does each job, is in [docs/THREAT_MODEL.md](https://github.com/calasdan-sketch/stuntkey/blob/main/docs/THREAT_MODEL.md). More known limits (a GET can read other secrets through a vendor's own endpoints, and others) are under "Known limits" in [SECURITY.md](https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md), which is also where to report a security problem privately.
 
+## How we compare
+
+stuntkey is a key broker plus a hook. It is not a firewall. Statements about other tools here are limited to what we have checked; for password managers and secrets platforms (1Password, Infisical, Doppler) see the Compare page, `docs/site/compare.html`.
+
+- **Pipelock** does more than stuntkey in three ways: it has broader egress data-loss prevention (it looks at what leaves, not only at keys stuntkey was told about), it adds operating-system containment, and it is faster per call. If you want to inspect or contain everything an agent sends out, use Pipelock. stuntkey's narrower job is to keep a stored key out of the agent's environment and to stop the common ways an agent leaks one.
+
 ## Check it yourself (don't trust us)
 
 | Command | What it shows |
@@ -366,6 +379,10 @@ Many commands accept `--json` (try `list`, `overview`, `selftest`, `doctor`, `au
 Not listed? `stuntkey add` makes a recipe in a minute. A recipe cannot send a built-in service's key to a different server. To share a recipe with everyone, see [CONTRIBUTING.md](https://github.com/calasdan-sketch/stuntkey/blob/main/CONTRIBUTING.md).
 
 The longer user guide (every flag, where keys are stored, two-value keys, testing) is in [docs/guide.md](https://github.com/calasdan-sketch/stuntkey/blob/main/docs/guide.md).
+
+## Part of a small family
+
+stuntkey is made by Calas Automations next to scoutvet, a separate tool that vets GitHub repos and install commands before an agent runs them. They have separate installs and neither needs the other; scoutvet can use a web-search key you saved with stuntkey. Where stuntkey is headed, and what it will deliberately not become: [ROADMAP.md](ROADMAP.md).
 
 ## License
 

@@ -2,6 +2,8 @@
 
 ## 0.9.8 - 2026-11-30
 
+Round 17, documentation and design (same 0.9.8). README: a first-screen "At a glance" (what it is, why trust it, 60-second start, what it does not do) and a short "How we compare" limited to checked facts. New: `ROADMAP.md` (next, deliberately out of scope, adding a recipe, detector or adapter in about 15 minutes, versioning and deprecation, disclosure, threat-model limits), a `docs/README.md` index, an offline link and anchor checker (`scripts/check_links.py`, run by a test), a CONTRIBUTING quickstart, and detector/adapter checkboxes in the pull request template. Fixed a Windows path in CONTRIBUTING that had a stray line break. The product site no longer loads Google Fonts: it uses the fonts installed on the reader's computer, then system fonts, so a visit makes no request to another server; a print style sheet was added. Colour contrast was computed for every text and background pair of `status --html` and the site (all meet 4.5:1).
+
 Release dry run (same 0.9.8): the sdist now carries the data files, docs, packaging scripts and shim packages the tests read, so the release workflow's "run the tests from the sdist" step passes (four test modules failed there before; `tests/test_release_manifest_in.py` guards it). A path given to the hook as a list instead of a string is now checked item by item instead of waved through (was a known gap in `tests/test_r13_e2e.py`). One config-error test no longer depends on the length of the temp path.
 
 Round 15, UX and onboarding. An independent newcomer-journey review on Linux found ten problems; each is fixed with a test (`tests/test_r18_onboarding.py`). Local only, not yet published.
