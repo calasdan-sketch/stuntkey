@@ -9,13 +9,6 @@ blocks common leaks.
 
 stuntkey is a small program for your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, stuntkey adds the key, and the AI gets back only the answer. The hook also blocks the usual ways an agent leaks a key, such as reading `.env` or dumping the environment.
 
-## At a glance
-
-- **What it is:** a small program on your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, and gets back only the answer.
-- **Why trust it:** it uses only Python's standard library (a test fails if that changes), has no account, no server of ours and no usage reports, and every claim here can be run: `stuntkey selftest`, `stuntkey doctor` and the `leakbench` benchmark. It is MIT-licensed and **has not had an independent security review**.
-- **60-second start:** `pipx install stuntkey`, then `stuntkey try` (a practice run with a pretend key, nothing real touched; it took under a second on our test machine), then `stuntkey setup`.
-- **What it does not do:** it is not a firewall (it does not inspect your other network traffic), it does not stop an AI misusing a key it is allowed to use, it does not protect against malware or an AI that can run programs as you, and its hook works with Claude Code only. Full list: [What stuntkey does not do](#what-stuntkey-does-not-do) and `stuntkey limits`.
-
 ## Install
 
 ```bash
@@ -32,6 +25,13 @@ stuntkey get github            # 2. adds a key: opens the key page, you click Co
 ```
 
 Check it any time with `stuntkey status`. It is one screen with one verdict and one next command. Changed your mind? `stuntkey undo` takes back the last change.
+
+## At a glance
+
+- **What it is:** a small program on your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, and gets back only the answer.
+- **Why trust it:** it uses only Python's standard library (a test fails if that changes), has no account, no server of ours and no usage reports, and every claim here can be run: `stuntkey selftest` and the `leakbench` benchmark. It is MIT-licensed and **has not had an independent security review**.
+- **60-second start:** `pipx install stuntkey`, then `stuntkey try` (a practice run with a pretend key, nothing real touched; it took under a second on our test machine), then `stuntkey setup`.
+- **What it does not do:** it is not a firewall (it does not inspect your other network traffic), it does not stop an AI misusing a key it is allowed to use, it does not protect against malware or an AI that can run programs as you, and its hook works with Claude Code only. Full list: [What stuntkey does not do](#what-stuntkey-does-not-do) and `stuntkey limits`.
 
 ## What you will see
 
