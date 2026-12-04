@@ -289,9 +289,12 @@ class GetSiteApproval(Home):
         self.assertIsNotNone(remote.recipe_use_problem(recipe))   # approval was NOT made
 
     def test_a_person_gets_one_yes_no_and_yes_approves(self):
+        # launch review: the yes is given in a permission window now, not typed (a
+        # program can type); this test plays the person answering that window
         asked = []
-        with mock.patch("stuntkey.recipetrust._refusal", return_value=None):
-            code, text, seen = self._get(ask=lambda q: asked.append(q) or "y")
+        with mock.patch("stuntkey.recipetrust._refusal", return_value=None), \
+                mock.patch("stuntkey.approve.ask_person", lambda q: asked.append(q) or True):
+            code, text, seen = self._get(ask=lambda q: "n")       # what is typed no longer counts
         slug = seen[0]["service"]
         self.assertEqual(len(asked), 1)
         self.assertIn("One yes/no", text)
@@ -300,8 +303,9 @@ class GetSiteApproval(Home):
         self.assertIsNone(remote.recipe_use_problem(recipe))
 
     def test_a_person_saying_no_leaves_it_unapproved_with_the_command(self):
-        with mock.patch("stuntkey.recipetrust._refusal", return_value=None):
-            code, text, seen = self._get(ask=lambda q: "n")
+        with mock.patch("stuntkey.recipetrust._refusal", return_value=None), \
+                mock.patch("stuntkey.approve.ask_person", lambda q: False):   # No in the window
+            code, text, seen = self._get(ask=lambda q: "y")       # typing y does not approve
         slug = seen[0]["service"]
         self.assertIn("Not approved", text)
         self.assertIn(f"stuntkey recipe approve {slug}", text)

@@ -363,17 +363,25 @@ class CallAndResume(Base):
             code, out, err = self.run_cli("resume", "--yes")
         self.assertEqual(code, 0, out + err)
         self.assertFalse(os.path.lexists(caps.stop_path(home)))
-        self.assertIn("A permission window has opened", err)       # no terminal here: a window decides
-        self.assertIn("only works when you type", err)
+        self.assertIn("A permission window has opened", err)       # a window decides
+        self.assertIn("--yes no longer skips", err)
 
-    def test_resume_yes_in_a_real_terminal_skips_the_question(self):
+    def test_resume_yes_in_a_real_terminal_no_longer_skips_the_question(self):
+        # launch review: a program can run `resume --yes` in a terminal of its own, so
+        # --yes at a terminal is not the person's yes any more: the window decides
         from stuntkey import caps, remote
         home = remote.home_dir()
         os.makedirs(home, exist_ok=True)
         with open(caps.stop_path(home), "w", encoding="utf-8") as f:
             f.write("stopped\n")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("stuntkey.approve.ask_person", lambda s: False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cmds.cmd_resume(argparse.Namespace(yes=True), home=home, interactive=True)
+        self.assertEqual(code, 5)
+        self.assertTrue(os.path.lexists(caps.stop_path(home)))
+        with mock.patch("stuntkey.approve.ask_person", lambda s: True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cmds.cmd_resume(argparse.Namespace(yes=True), home=home, interactive=True)
         self.assertEqual(code, 0)
         self.assertFalse(os.path.lexists(caps.stop_path(home)))

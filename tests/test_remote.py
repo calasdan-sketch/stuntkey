@@ -38,6 +38,14 @@ def _run(tmp_path, command=("git", "pull"), **kw):
     kw.setdefault("isatty", True)
     kw.setdefault("ask", lambda _q: "y")
     kw.setdefault("window", lambda *_a: None)          # no pop-up in tests: ask on the terminal
+    # launch review: the terminal is asked only where the person turned that on
+    # (`stuntkey headless on`); these tests play such a computer
+    from unittest import mock
+    with mock.patch("stuntkey.approve.terminal_answers_on", lambda: True):
+        return _run_remote(tmp_path, command, seen, runner, kw)
+
+
+def _run_remote(tmp_path, command, seen, runner, kw):
     kw.setdefault("scan", lambda *_a: (None, None))     # no ssh-keyscan either
     code = remote.run_remote(GITHUB, "root@203.0.113.7", list(command),
                              env_file=_env(tmp_path), runner=runner,

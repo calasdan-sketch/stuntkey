@@ -254,11 +254,13 @@ For other programs, `stuntkey run openai -- python app.py` puts the key in that 
 stuntkey asks you, not the AI, before anything risky. The question appears in a window from your operating system (outside the AI app, so the AI cannot type the answer):
 
 - **Windows:** a standard message box titled "stuntkey - permission needed". No is the default button.
-- **macOS:** a system dialog. **Linux:** a `zenity` or `kdialog` window, if one is installed in a system folder.
+- **macOS:** a system dialog. **Linux:** a `zenity` or `kdialog` window, if one is installed in a system folder. No is the default button in all of them.
 - **When it asks:** the first read of each service in an AI session (one yes covers that service's reads until the AI app restarts), and every write, change or delete (each one, showing the method, address, query and whole body).
 - **No answer** in 2 minutes counts as no. Three refusals stop further requests for that session.
-- **No window possible** (SSH, WSL or Linux without a desktop, a headless server): stuntkey asks on the terminal instead and you type a 4-digit code shown only there. If there is no terminal either, or a window helper is installed but cannot open, the answer is no. On WSL a window works only if WSLg (or another display) and `zenity`/`kdialog` are set up.
-- **Agent key capture** (`capture_key`, below) asks in its own window, which says it closes by itself after 5 minutes. With no window possible, it relies on a grant you made in the terminal with `stuntkey allow-agent <service>`.
+- **No window possible** (SSH, WSL or Linux without a desktop, a headless server): the answer is no, and the message says why. A question typed in a terminal is not accepted by default, because a program (an AI with a shell) can open a terminal of its own and type the answer. On WSL a window works only if WSLg (or another display) and `zenity`/`kdialog` are set up.
+- **If you really work without a desktop:** run `stuntkey headless on` yourself. It asks in a window if one can open; where there is no desktop at all it prints a warning and you type a whole sentence. After that, with no window possible, stuntkey asks on the terminal with a 4-digit code and says this is weaker than a window: on such a computer any program running as you could answer. `stuntkey headless off` turns it back off; `stuntkey headless status` shows which it is. The setting is signed, so editing a file does not turn it on.
+- **The same window decides** `stuntkey recipe approve`, `stuntkey allow-agent`, `stuntkey caps set`, `stuntkey policy approve` and `stuntkey resume` (`resume --yes` no longer skips it).
+- **Agent key capture** (`capture_key`, below) asks in its own window, which says it closes by itself after 5 minutes. With no window possible, it relies on a grant you made with `stuntkey allow-agent <service>` (itself confirmed in a window, or on the terminal only after `stuntkey headless on`).
 
 ## Why not just put the key in a `.env` file?
 

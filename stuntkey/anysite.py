@@ -130,8 +130,9 @@ def _save_approved(data: dict, directory: str | None = None) -> str:
 
 def _save_and_confirm(recipe: dict, ask=input, out=None) -> str:
     """Save the recipe `get <site>` made, then settle its approval with ONE clear
-    yes/no. Approval still needs a person at a console (recipetrust refuses a
-    script, a pipe and an AI tool): where one is not there, nothing is approved
+    yes/no, asked in a permission window (a terminal is not proof of a person, so
+    a typed "y" is no longer the answer; `ask` is unused and kept for callers).
+    recipetrust refuses a script, a pipe and an AI tool: there nothing is approved
     and the single exact command is printed instead. Returns "approved",
     "declined" or "needs-terminal"."""
     from . import recipetrust, remote
@@ -150,12 +151,10 @@ def _save_and_confirm(recipe: dict, ask=input, out=None) -> str:
         return "needs-terminal"
     out.write(f"\n  One yes/no: let stuntkey send the "
               f"{recipes_mod.printable(recipe.get('display', slug), words=True)} key to "
-              f"{hosts or 'that site'}, and nowhere else?\n")
-    try:
-        answer = (ask("  Allow it? [y/N] ") or "").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        answer = ""
-    if answer in ("y", "yes") and remote.recipe_approve_saved(slug):
+              f"{hosts or 'that site'}, and nowhere else?\n"
+              "  A permission window is opening: look for it and answer there.\n")
+    out.flush()
+    if remote.recipe_approve_saved(slug):
         out.write(f"  Approved. Use it with `stuntkey run {shown} -- <your command>`. "
                   f"`stuntkey recipe revoke {shown}` takes the approval back.\n")
         return "approved"
