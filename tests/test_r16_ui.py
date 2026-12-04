@@ -97,6 +97,7 @@ class Golden(unittest.TestCase):
         self.assertTrue(text.isascii())
         self.assertNotIn("\x1b", text)
 
+    @unittest.skipIf(os.name == "nt", "Windows shows box characters only on a real colour terminal; a captured stream gets ASCII (see test_windows_captured_stream_is_ascii)")
     def test_status_unicode(self):
         with env():
             text = views.render_items("stuntkey status", fixed_items(), stream=Utf8Stream())
@@ -258,7 +259,10 @@ class DesignSystem(unittest.TestCase):
     def test_cp1252_and_ascii_streams_stay_ascii(self):
         with env():
             self.assertFalse(ui.use_unicode(AsciiStream()))
-            self.assertTrue(ui.use_unicode(Utf8Stream()))
+            if os.name != "nt":
+                self.assertTrue(ui.use_unicode(Utf8Stream()))
+            else:        # Windows: only a real colour terminal gets glyphs
+                self.assertFalse(ui.use_unicode(Utf8Stream()))
             s = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
             self.assertFalse(ui.use_unicode(s))
 

@@ -13,6 +13,18 @@ from stuntkey import policy as route  # noqa: F401  (sets policyfile.KEY_FN)
 from stuntkey import policyfile as pf
 from stuntkey import proxy
 
+
+def _symlink(src, dst, **kw):
+    """os.symlink, or a skip where Windows will not let this user make one
+    (WinError 1314: needs Developer Mode or an administrator). The refusal itself
+    is tested wherever a link can be made."""
+    try:
+        os.symlink(src, dst, **kw)
+    except OSError as e:
+        if os.name == "nt" and getattr(e, "winerror", None) == 1314:
+            raise unittest.SkipTest("Windows: creating a symlink needs Developer Mode or an administrator")
+        raise
+
 NOREPO = "/nonexistent-repo-dir"
 
 
@@ -80,14 +92,14 @@ class AdapterHardening(unittest.TestCase):
 
     def test_broken_symlink_refused(self):
         os.makedirs(os.path.join(self.cwd, ".codex"))
-        os.symlink(os.path.join(self.cwd, "nowhere"), os.path.join(self.cwd, ".codex", "hooks.json"))
+        _symlink(os.path.join(self.cwd, "nowhere"), os.path.join(self.cwd, ".codex", "hooks.json"))
         rc, text = self._install()
         self.assertEqual(rc, 1, text)
         self.assertFalse(os.path.exists(os.path.join(self.cwd, "nowhere")))
 
     def test_symlinked_config_dir_refused(self):
         other = _isolation.mktemp()
-        os.symlink(other, os.path.join(self.cwd, ".codex"))
+        _symlink(other, os.path.join(self.cwd, ".codex"))
         rc, text = self._install()
         self.assertEqual(rc, 1, text)
         self.assertEqual(os.listdir(other), [])
@@ -123,6 +135,7 @@ class AdapterHardening(unittest.TestCase):
         with open(os.path.join(d, "hooks.json")) as f:
             self.assertIn("othertool agent-hook run", f.read())
 
+    @unittest.skipIf(os.name == "nt", "Windows has no 0644 style file modes")
     def test_mode_of_existing_file_kept(self):
         d = os.path.join(self.cwd, ".codex")
         os.makedirs(d)
@@ -221,14 +234,14 @@ class CanaryEvasion(unittest.TestCase):
         target = os.path.join(d, "real")
         open(target, "w").write("A=1\n")
         link = os.path.join(d, "link")
-        os.symlink(target, link)
+        _symlink(target, link)
         out = io.StringIO()
         self.assertEqual(canary.plant(link, ["openai"], home=self.home, out=out), 1)
         self.assertEqual(open(target).read(), "A=1\n")
 
     def test_plant_through_symlinked_dir_into_home_refused(self):
         d = _isolation.mktemp()
-        os.symlink(self.home, os.path.join(d, "h"))
+        _symlink(self.home, os.path.join(d, "h"))
         out = io.StringIO()
         self.assertEqual(canary.plant(os.path.join(d, "h", "x.env"), ["openai"], home=self.home, out=out), 1)
 
@@ -260,7 +273,7 @@ class CanaryEvasion(unittest.TestCase):
         victim = os.path.join(d, "victim")
         open(victim, "w").write("KEEP\n")
         os.remove(p)
-        os.symlink(victim, p)
+        _symlink(victim, p)
         canary.forget(home, out=io.StringIO())
         self.assertEqual(open(victim).read(), "KEEP\n")
         self.assertTrue(os.path.islink(p))
@@ -348,14 +361,14 @@ class PolicyLoosening(unittest.TestCase):
         with open(os.path.join(other, "d", "policy.json"), "w") as f:
             f.write('{"services": {"x": {}}}')
         os.rename(os.path.join(self.proj, ".stuntkey"), os.path.join(self.proj, "old"))
-        os.symlink(os.path.join(other, "d"), os.path.join(self.proj, ".stuntkey"))
+        _symlink(os.path.join(other, "d"), os.path.join(self.proj, ".stuntkey"))
         self.refused()
 
     def test_symlinked_policy_file_refused(self):
         self.write({"services": {"x": {"hosts": ["a.com"]}}})
         self.approve()
         os.rename(self.path, self.path + ".real")
-        os.symlink(self.path + ".real", self.path)
+        _symlink(self.path + ".real", self.path)
         self.refused()
 
     def test_approval_record_deleted_is_not_a_clean_slate(self):

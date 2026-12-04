@@ -17,6 +17,7 @@ it. (Said plainly in SECURITY.md.) Pure standard library, no import of hook.py.
 from __future__ import annotations
 
 import fnmatch
+import ntpath
 import os
 import posixpath
 import re
@@ -528,12 +529,23 @@ _BOUNDED_CD_RE = _rx(r"""(?:^|[;&|(\n])[ \t]*(?:cd|pushd|Set-Location|sl)[ \t]+[
                      r"""pwd)\)["']?""", re.I, hint=('--show-toplevel', 'pwd'))
 
 
-def _ancestors(path: str) -> list:
+def _is_windows(windows) -> bool:
+    return (os.name == "nt") if windows is None else bool(windows)
+
+
+def _ancestors(path: str, windows=None) -> list:
+    """The folder and every folder above it. On Windows the path rules are
+    Windows's own (a drive letter, backslashes); using the POSIX rules there
+    took `C:\\a\\b` for one folder name and found no parent at all."""
     out = []
     p = path
+    win = _is_windows(windows)
     while p and p not in out:
         out.append(p)
-        parent = posixpath.dirname(p.rstrip("/")) or ("/" if p.startswith("/") else "")
+        if win:
+            parent = ntpath.dirname(p.rstrip("\\/") if len(p) > 3 else p)
+        else:
+            parent = posixpath.dirname(p.rstrip("/")) or ("/" if p.startswith("/") else "")
         if parent == p:
             break
         p = parent
@@ -567,8 +579,17 @@ def candidate_dirs(res: str, cwd: str, extra_words=(), raw: str = "") -> tuple:
     return [d for d in dict.fromkeys(dirs) if d], unsure
 
 
-def _join(cwd: str, p: str) -> str:
+def _join(cwd: str, p: str, windows=None) -> str:
+    """Where `cd p` leads, from `cwd`. On Windows: `C:\\x`, `C:/x`, a Git Bash
+    `/c/x` and `..` are all worked out with Windows's rules. Before, such a
+    path was read as a relative POSIX one, the wrong folder was looked in, its
+    .env file was not seen, and the command was let through."""
     p = os.path.expanduser(p)
+    if _is_windows(windows):
+        m = re.match(r"^/([A-Za-z])(?:/|$)", p)             # Git Bash: /c/Users/x
+        if m:
+            p = m.group(1).upper() + ":" + (p[2:] or "\\")
+        return ntpath.normpath(p if ntpath.isabs(p) else ntpath.join(cwd or ".", p))
     return posixpath.normpath(p if posixpath.isabs(p) else posixpath.join(cwd or ".", p))
 
 
