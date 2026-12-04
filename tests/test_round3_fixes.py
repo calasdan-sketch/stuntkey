@@ -461,7 +461,7 @@ class TestKeychain(unittest.TestCase):
         used = keychain_mod.store("acme", "ACME_API_KEY", FAKE_KEY,
                                   keychain_mod.WINDOWS, ctypes_mod=ct)
         self.assertEqual(used, keychain_mod.WINDOWS)
-        ctype, persist, user, blob = ct.vault["stuntkey:acme"]
+        ctype, persist, user, blob = ct.vault["stuntkey:acme/ACME_API_KEY"]
         self.assertEqual((ctype, persist, user), (1, 2, "ACME_API_KEY"))
         self.assertEqual(blob.decode("utf-16-le"), FAKE_KEY)  # cmdkey/.NET layout
         self.assertEqual(keychain_mod.read("acme", "ACME_API_KEY",
