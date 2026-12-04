@@ -23,6 +23,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -218,11 +219,77 @@ def resolve_public(host: str, port: int = 443, resolver=None) -> str:
     return ips[0]
 
 
+_TLS = None
+_TLS_LOCK = threading.Lock()
+
+
+def _system_roots(ctx) -> int:
+    """Load this computer's own trusted roots into `ctx` WITHOUT asking the environment.
+    Returns how many places gave something."""
+    found = 0
+    if sys.platform == "win32":
+        # the Windows certificate stores (what ssl.load_default_certs reads there)
+        for store in ("CA", "ROOT"):
+            try:
+                blob = bytearray()
+                for cert, encoding, trust in ssl.enum_certificates(store):
+                    if encoding == "x509_asn" and (
+                            trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+                        blob.extend(cert)
+                if blob:
+                    ctx.load_verify_locations(cadata=bytes(blob))
+                    found += 1
+            except (OSError, ssl.SSLError, ValueError):
+                pass
+    # the places this Python's OpenSSL was BUILT to look (openssl_cafile / openssl_capath),
+    # not `.cafile` / `.capath`, which give SSL_CERT_FILE / SSL_CERT_DIR when those are set
+    paths = ssl.get_default_verify_paths()
+    cafile = paths.openssl_cafile if os.path.isfile(paths.openssl_cafile or "") else None
+    capath = paths.openssl_capath if os.path.isdir(paths.openssl_capath or "") else None
+    if cafile or capath:
+        try:
+            ctx.load_verify_locations(cafile=cafile, capath=capath)
+            found += 1
+        except (OSError, ssl.SSLError):
+            pass
+    return found
+
+
+def tls_context(fresh: bool = False):
+    """The TLS settings for every call that carries a key. Built by hand, not with
+    ssl.create_default_context(), so three environment variables a program around us
+    could set are NOT obeyed:
+      SSLKEYLOGFILE  create_default_context() writes each connection's secrets to that
+                     file; with them a recorded connection (and the key in it) can be read.
+      SSL_CERT_FILE, SSL_CERT_DIR  OpenSSL's default-locations lookup takes its trusted
+                     roots from there, so whoever sets them chooses who may pose as the API.
+    The roots come from the computer's own store instead (the Windows certificate
+    stores; elsewhere the locations this Python's OpenSSL was built with, which is where
+    python.org, Homebrew and Linux distributions put theirs). If that gives nothing at
+    all (an unusual build with no store of its own), the default lookup is used after
+    all, because refusing every call would be worse; the key log stays off either way.
+    A company that inspects TLS should add its root to the system store, not to
+    SSL_CERT_FILE. The name is checked and TLS 1.2 is the oldest version taken."""
+    global _TLS
+    with _TLS_LOCK:
+        if _TLS is not None and not fresh:
+            return _TLS
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)      # verifies the chain and the name
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if not _system_roots(ctx):
+            ctx.load_default_certs()
+        if not fresh:
+            _TLS = ctx
+        return ctx
+
+
 class _Pinned(http.client.HTTPSConnection):
     """Connect to the IP we already checked, but verify the certificate for
     the real name (so DNS cannot change its answer between check and use)."""
 
     def __init__(self, host, ip=None, **kw):
+        if kw.get("context") is None:
+            kw["context"] = tls_context()
         super().__init__(host, **kw)
         self._ip = ip
 
