@@ -1462,6 +1462,12 @@ def _shown(path: str, cwd: str) -> str:
     relative to the folder you ran it in, absolute when it is outside."""
     try:
         rel = os.path.relpath(path, cwd)
+        if rel == ".." or rel.startswith(".." + os.sep):
+            # the folder may be reached through a link (macOS: /var is /private/var), so a
+            # file inside it can look outside; judge it by the real folder names
+            real = os.path.relpath(os.path.realpath(path), os.path.realpath(cwd))
+            if real != ".." and not real.startswith(".." + os.sep):
+                rel = real
     except ValueError:
         return path.replace("\\", "/")
     if rel == ".." or rel.startswith(".." + os.sep):

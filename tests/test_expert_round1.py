@@ -177,7 +177,10 @@ class InstallPerFolder(unittest.TestCase):
                 row = [c for c in gitscan.doctor()["checks"] if c["check"] == "AI tools"][0]
         finally:
             os.chdir(old)
-        self.assertIn(f"claude-code (this folder only: {d}", row["detail"] if "detail" in row else str(row))
+        shown = row["detail"] if "detail" in row else str(row)
+        # macOS reaches its temp folder through a link (/var is /private/var): either name will do
+        self.assertTrue(f"claude-code (this folder only: {d}" in shown
+                        or f"claude-code (this folder only: {os.path.realpath(d)}" in shown, shown)
         self.assertNotIn("cursor (this", str(row))
 
 

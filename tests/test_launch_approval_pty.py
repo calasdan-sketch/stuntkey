@@ -39,6 +39,10 @@ PRELUDE = ("import sys, os; sys.path.insert(0, %r); sys.path.insert(0, %r); impo
            "atexit.unregister(_isolation._cleanup); "      # the home folder outlives one command
            "from stuntkey import approve; " % (TESTS, REPO))
 NO_WINDOW = "approve.dialog = lambda s: None; "       # this machine cannot open a window
+# ... and has no desktop at all. macOS and Windows always count as having one (a person may be
+# logged in there), so these tests say it themselves instead of relying on the machine they run on
+NO_DESKTOP = (NO_WINDOW + "import stuntkey.headless as _h; "
+              "_h.desktop_seen = lambda environ=None: False; ")
 
 
 def answer_like_a_program(code: str, home: str, cwd: str | None = None, limit: float = 60.0,
@@ -113,7 +117,7 @@ class Base(unittest.TestCase):
         with open(os.path.join(folder, "ptysvc.json"), "w", encoding="utf-8") as f:
             json.dump(RECIPE, f)
 
-    def run_cli(self, argv, setup: str = NO_WINDOW, **kw) -> str:
+    def run_cli(self, argv, setup: str = NO_DESKTOP, **kw) -> str:
         code = (PRELUDE + setup + "from stuntkey import cli; "
                 "code = cli.main(%r); print('EXIT', code)" % (argv,))
         return answer_like_a_program(code, self.home, cwd=self.project, **kw)
@@ -129,7 +133,7 @@ class Base(unittest.TestCase):
 class ByDefaultATerminalIsNotAPerson(Base):
     def test_a_program_cannot_type_the_code_for_its_own_write(self):
         out = answer_like_a_program(
-            PRELUDE + NO_WINDOW + "print('ANSWER', approve.ask_person('POST api.example.com/delete-everything'))",
+            PRELUDE + NO_DESKTOP + "print('ANSWER', approve.ask_person('POST api.example.com/delete-everything'))",
             self.home)
         self.assertIn("ANSWER False", out, out)
         self.assertNotRegex(out, r"type \d{4}")              # no code was even offered
@@ -194,7 +198,7 @@ class TheOptInIsThePersonsAndSaysWhatItCosts(Base):
     def test_with_the_opt_in_the_code_is_asked_and_called_weaker(self):
         self.headless_on()
         out = answer_like_a_program(
-            PRELUDE + NO_WINDOW + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
+            PRELUDE + NO_DESKTOP + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
         self.assertRegex(out, r"type \d{4}")
         self.assertIn("weaker than a window", out)
         # honest limit, pinned: once the person has opted in, a terminal answer counts
@@ -214,7 +218,7 @@ class TheOptInIsThePersonsAndSaysWhatItCosts(Base):
         self.headless_on()
         self.assertIn("EXIT 0", self.run_cli(["headless", "off"]))
         out = answer_like_a_program(
-            PRELUDE + NO_WINDOW + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
+            PRELUDE + NO_DESKTOP + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
         self.assertIn("ANSWER False", out, out)
 
     def test_an_edited_or_planted_opt_in_file_does_not_count(self):
@@ -227,7 +231,7 @@ class TheOptInIsThePersonsAndSaysWhatItCosts(Base):
         with open(path, "w", encoding="utf-8") as f:          # the old, signed "on" copy put back
             f.write(good)
         out = answer_like_a_program(
-            PRELUDE + NO_WINDOW + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
+            PRELUDE + NO_DESKTOP + "print('ANSWER', approve.ask_person('POST api.example.com/x'))", self.home)
         self.assertIn("ANSWER False", out, out)
         doc = json.loads(good)
         doc["mac"] = "0" * 64

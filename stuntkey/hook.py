@@ -2245,9 +2245,12 @@ def decide_outbound_key(payload) -> str | None:
 # and an MCP config also when a key in a known format is written in it.
 _CRED_PATH_RE = _rx(r"(?:^|[/\\])" + _CRED_FILE, re.I, hint=('.git-credentials', '.netrc', '.npmrc', '.pgpass', '.pypirc', '_netrc', 'application_default_credentials.json', 'config', 'config.json', 'credential', 'credentials.json', 'id_', 'jks', 'key', 'keystore', 'onfig', 'p12', 'pem', 'pfx', 'redentials', 'secret', 'service'))
 _MCP_CONFIG_RE = _rx(r"(?:^|[/\\])\.(?:mcp|claude)\.json\Z", re.I, hint=('.json',))
-# a temp folder: programs leave keys there (a downloaded .env, a response body)
+# a temp folder: programs leave keys there (a downloaded .env, a response body).
+# macOS keeps its per-user temp folder under /var/folders/<2 chars>/<hash>/T/ (seen as
+# /private/var/folders/... after links are resolved), not under /tmp: a Read of a file
+# there was not checked until now (found by the macOS test run).
 _TEMP_PATH_RE = _rx(r"(?:^|[/\\])(?:temp|tmp)[/\\]|[/\\]AppData[/\\]Local[/\\]Temp[/\\]|"
-                           r"%TE?MP%|\$env:TE?MP|^/var/tmp/", re.I)
+                           r"%TE?MP%|\$env:TE?MP|^/var/tmp/|(?:^|[/\\])var/folders/", re.I)
 
 
 READ_SCAN_CAP = 4_000_000    # characters of ONE file checked before a Read (was SCAN_BUDGET: 600k)

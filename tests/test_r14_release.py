@@ -181,7 +181,9 @@ class WindowsInstaller(unittest.TestCase):
             self.assertIn("pipx install --force stuntkey", r.stdout)
             self.assertIn("pipx ensurepath", r.stdout)
             # PowerShell itself may create an AppData folder; the plan must add nothing else
-            self.assertEqual([n for n in os.listdir(home) if n.lower() != "appdata"], [],
+            # PowerShell itself makes AppData (Windows) or .cache/.config/.local (Linux, macOS)
+            self.assertEqual([n for n in os.listdir(home)
+                              if n.lower() not in ("appdata", ".cache", ".config", ".local")], [],
                              "the dry run wrote into the home folder")
             for n in ("pipx", "Python", "stuntkey", ".stuntkey"):
                 self.assertFalse(os.path.exists(os.path.join(home, "l", n)))

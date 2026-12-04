@@ -106,11 +106,19 @@ class AddressSafety(unittest.TestCase):
     def test_odd_ip_spellings_resolve_to_private_and_are_refused(self):
         for host in ("2130706433", "0x7f000001", "0177.0.0.1", "127.1", "localhost"):
             try:
-                socket.getaddrinfo(host, 443)
+                infos = socket.getaddrinfo(host, 443)
             except OSError:
                 continue            # this platform does not read that spelling: nothing to test
-            with self.assertRaises(broker.BrokerError, msg=host):
-                broker.resolve_public(host, 443)
+            # Platforms read these spellings differently (glibc reads 0177.0.0.1 as octal, 127.0.0.1;
+            # macOS reads it as decimal, the public 177.0.0.1). The rule is the same on all of them:
+            # whatever address the platform will connect to, a private one is refused and a public
+            # one is let through.
+            private = [i[4][0] for i in infos if not broker.is_public_ip(i[4][0].split("%")[0])]
+            if private:
+                with self.assertRaises(broker.BrokerError, msg=host):
+                    broker.resolve_public(host, 443)
+            else:
+                self.assertEqual(broker.resolve_public(host, 443), infos[0][4][0].split("%")[0], host)
 
     def test_unresolvable_name_is_a_plain_refusal_not_a_crash(self):
         def boom(*a, **k):

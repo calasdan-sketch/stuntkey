@@ -251,9 +251,14 @@ for _n in PHRASE_SIZES:
                 self.assertEqual(len(hits), 1, text[:80])
                 self.assertEqual(hits[0].redacted, f"({n}-word phrase)")
                 self.assertFalse(hits[0].can_validate)
+                shown = scan_mod.render_text(scan_mod.ScanResult("x", 1, hits, []))
+                # the fixed heading ("... an AI agent can read ...") holds ordinary words, and a
+                # random phrase can start with one of them (agent is a BIP-39 word): look at the rest
+                shown = "\n".join(l for l in shown.splitlines()
+                                  if "an AI agent can read" not in l and "stop an agent reading" not in l
+                                  and not l.strip().startswith("stuntkey scan:"))
                 for w in k.split()[:3]:
-                    self.assertNotIn(w + " ", scan_mod.render_text(
-                        scan_mod.ScanResult("x", 1, hits, [])))
+                    self.assertNotIn(w + " ", shown)
             return test
         _add(f"phrase_pos_{_n}_{_cid}", _mk())
     for _i in range(2):
