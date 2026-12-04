@@ -66,6 +66,24 @@ def target_name(service: str, prefix: str = TARGET_PREFIX) -> str:
     return f"{prefix}:{service}"
 
 
+LINE_BREAK_WORDS = ("This key has a line break in it, so it cannot be saved "
+                    "safely. Copy the key again, on one line.")
+_UNSAFE = ("\r", "\n", "\0")
+
+
+def check_storable(service: str, account: str, key: str | None) -> None:
+    """Refuse a value (or a name) with a line break or a NUL in it, before any
+    OS tool sees it. macOS is handed ONE line of commands on stdin
+    (`security -i`): a line break inside the key would end that line and the
+    rest would be run as further `security` commands. No real API key has
+    one, so it is refused on every platform alike."""
+    if any(c in (key or "") for c in _UNSAFE):
+        raise KeychainError(LINE_BREAK_WORDS)
+    if any(c in f"{service}{account}" for c in _UNSAFE):
+        raise KeychainError("This key's name has a line break in it, so the "
+                            "key cannot be saved safely.")
+
+
 def detect_backend(platform: str | None = None, which=shutil.which,
                    ctypes_mod=None) -> str | None:
     """Pick the backend for `platform` (default: this machine), or None
@@ -586,6 +604,8 @@ def _dispatch(op: str, backend: str, service: str, account: str,
     forced = test_backend()
     if forced:
         backend = forced
+    if op == "store":
+        check_storable(service, account, key)     # every path to an OS tool
     if backend.startswith(TEST_PREFIX):
         return _test_store(op, backend, service, account, key, prefix)
     try:
@@ -611,7 +631,9 @@ def _dispatch(op: str, backend: str, service: str, account: str,
 def store(service: str, env_var: str, key: str, backend: str | None = None,
           run=subprocess.run, ctypes_mod=None) -> str:
     """Store the key. Returns the backend used. Raises KeychainError when
-    there is no backend or the OS tool refused."""
+    there is no backend or the OS tool refused, or the key has a line break
+    in it (check_storable)."""
+    check_storable(service, env_var, key)
     backend = backend or detect_backend()
     if backend is None:
         raise KeychainError("no OS keychain available on this system")
