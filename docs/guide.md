@@ -819,7 +819,7 @@ uses what it ships with, and the key never goes through `argv`:
 | OS      | backend                                                            | how |
 |---------|--------------------------------------------------------------------|-----|
 | macOS   | login Keychain, via the `security` command                         | commands fed over stdin (`security -i`), generic password `stuntkey:<service>` / account `<ENV_VAR>` |
-| Windows | Credential Manager (Windows Vault), via `ctypes` → `advapi32` `CredWriteW`/`CredReadW`/`CredDeleteW` | generic credential `stuntkey:<service>`, persisted for the local machine, UTF-16-LE blob like `cmdkey` |
+| Windows | Credential Manager (Windows Vault), via `ctypes` → `advapi32` `CredWriteW`/`CredReadW`/`CredDeleteW` | generic credential `stuntkey:<service>/<ENV_VAR>` (one per value; an entry saved by 0.9.8 or earlier as `stuntkey:<service>` is still read and moved), persisted for the local machine, UTF-16-LE blob like `cmdkey` |
 | Linux   | Secret Service (GNOME Keyring / KWallet) via `secret-tool`, when installed | key on stdin; attributes `service=stuntkey account=<ENV_VAR> slug=<service>` |
 | anything else, or the tool is missing | — | no keychain: asks `[y/N]` before using the `.env` file (nothing is saved without a yes, or with no terminal) |
 
