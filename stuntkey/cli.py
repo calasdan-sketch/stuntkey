@@ -187,7 +187,25 @@ class _DeferredParser(_Recorder):
         if real is None:
             action = self._action
             saved = list(action._choices_actions)       # the help line is in already
-            real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            # Newer Pythons (seen on 3.11.18, 3.12.3 and 3.13.18) refuse add_parser for
+            # a name that is already in the table ("conflicting subparser"), and this
+            # placeholder is in it under that very name. Take the placeholder out for
+            # the moment of building, then put the table back in its old order (the
+            # order is what `--help` and "choose from" messages show).
+            table = action._name_parser_map
+            order = list(table)
+            mine = {k: v for k, v in table.items() if v is self}
+            for k in mine:
+                del table[k]
+            try:
+                real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            except BaseException:
+                table.update(mine)
+                raise
+            built = {k: table[k] for k in order if k in table}
+            built.update({k: v for k, v in table.items() if k not in built})
+            table.clear()
+            table.update(built)
             action._choices_actions[:] = saved
             self.__dict__["_real"] = real
             _replay(self, real)
