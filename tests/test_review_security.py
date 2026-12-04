@@ -260,7 +260,7 @@ class ExportNeedsAPerson(unittest.TestCase):
                                   env_file=os.path.join(d, ".env"), overwrite=False, yes=yes)
         sent, out = [], io.StringIO()
         code = export_mod.cmd_export(
-            args, CATALOG, ask=ask, interactive=lambda: interactive, out=out,
+            args, CATALOG, ask=ask, interactive=lambda: interactive, terminal_ok=True, out=out,
             which=lambda n: "/f/" + n, window=window, read_fn=lambda *a: None, backend="fake",
             run=lambda argv, input=None, **k: sent.append(1) or subprocess.CompletedProcess(argv, 0, b"", b""))
         return code, sent, out.getvalue()

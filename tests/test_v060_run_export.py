@@ -416,7 +416,7 @@ class TestExportFlow(unittest.TestCase):
         args = A(env_file=os.path.join(d, ".env"), **kw)
         code = export_mod.cmd_export(args, CAT, out=out, which=lambda n: "/fake/" + n, run=run,
                                      read_fn=lambda *a: None, backend="fake",
-                                     interactive=lambda: True)
+                                     interactive=lambda: True, terminal_ok=True)
         return code, out.getvalue()
 
     def test_value_goes_on_stdin_and_never_in_argv_or_output(self):
@@ -464,7 +464,7 @@ class TestExportFlow(unittest.TestCase):
         d = proj(f"GROQ_API_KEY={KEY}\n")
         out = io.StringIO()
         code = export_mod.cmd_export(A(env_file=os.path.join(d, ".env"), yes=False), CAT, ask=lambda p: "",
-                                     window=lambda *a: None, interactive=lambda: True, out=out, which=lambda n: "/f/" + n,
+                                     window=lambda *a: None, interactive=lambda: True, terminal_ok=True, out=out, which=lambda n: "/f/" + n,
                                      run=lambda *a, **k: self.fail("must not run"),
                                      read_fn=lambda *a: None, backend="fake")
         self.assertEqual(code, 1)
@@ -484,7 +484,7 @@ class TestExportFlow(unittest.TestCase):
         d = proj(f"GROQ_API_KEY={KEY}\n")
         calls = []
         code = export_mod.cmd_export(A(env_file=os.path.join(d, ".env"), yes=False), CAT, ask=lambda p: "y",
-                                     window=lambda *a: None, interactive=lambda: True, out=io.StringIO(), which=lambda n: "/f/" + n,
+                                     window=lambda *a: None, interactive=lambda: True, terminal_ok=True, out=io.StringIO(), which=lambda n: "/f/" + n,
                                      run=lambda argv, input=None, **k: calls.append(1) or subprocess.CompletedProcess(argv, 0, b"", b""),
                                      read_fn=lambda *a: None, backend="fake")
         self.assertEqual((code, calls), (0, [1]))
@@ -498,7 +498,7 @@ class TestExportFlow(unittest.TestCase):
         d = proj("TWILIO_ACCOUNT_SID=ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nTWILIO_AUTH_TOKEN=tok1234567\n")
         code = export_mod.cmd_export(A(service="twilio", env_file=os.path.join(d, ".env")), CAT, out=io.StringIO(),
                                      which=lambda n: "/f/" + n, run=run, read_fn=lambda *a: None, backend="fake",
-                                     interactive=lambda: True)
+                                     interactive=lambda: True, terminal_ok=True)
         self.assertEqual((code, sorted(names)), (0, ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN"]))
 
     def test_timeout_is_a_message(self):

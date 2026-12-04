@@ -574,7 +574,7 @@ class ConfigValidate(unittest.TestCase):
             code = configcheck.cmd_config(argparse_ns(json=False), out=out, home=home,
                                           project=_isolation.mktemp())
         self.assertEqual(code, 1)
-        self.assertRegex(out.getvalue(), r"caps\.json,\s+line 3")  # \s: a long temp path may wrap the line
+        self.assertRegex(out.getvalue(), r"caps\.json,\s+line [23]")  # \s: a long temp path may wrap the line; Python 3.13 points at the comma (line 2), older ones at the brace (line 3)
 
     def test_project_policy_errors_come_with_lines(self):
         from stuntkey import configcheck

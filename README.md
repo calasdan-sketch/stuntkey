@@ -378,7 +378,7 @@ stuntkey uses only Python's own standard library, and a test in the repository (
 - `stuntkey age [--warn 90]` - lists keys older than 90 days (set `STUNTKEY_AGE_WARN` to change the number). The age comes from when stuntkey saved or rotated the key; a key it did not save is not counted. `status` shows "N keys older than 90 days". It always exits 0.
 - `stuntkey clean-env [--yes] [--dry-run]` - removes plaintext copies of keys from `.env` once they are safely in the keychain. Setup offers it once. The old file is kept in a private backup under `~/.stuntkey/undo`, not next to the project, and the command prints how to undo it.
 - `stuntkey scan --agent-configs` - looks for keys written into AI app settings (`.mcp.json`, `.claude`, `.cursor`, `.codex`, `.gemini` in the project and your home folder). It skips files over 1 MB and says which. With `--json` it prints only this result.
-- `status --fix` fixes what `status` lists, asking first (`--yes` skips the question). `resume --yes` skips the question only at a real terminal. When a call waits for your permission window, stuntkey says so in the terminal and says how long it waits.
+- `status --fix` fixes what `status` lists, asking first (`--yes` skips the question). `resume --yes` and `export --yes` no longer skip the question: a permission window decides, unless you turned typed answers on with `stuntkey headless on`. When a call waits for your permission window, stuntkey says so in the terminal and says how long it waits.
 - `selftest`, `doctor`, `scan`, `scan-git`, `hook` (stops Claude Code reading `.env` files and running stuntkey commands that use a key; it blocks the call if it breaks, unless you install it with `hook install --fail-open`) as above.
 
 **Advanced**

@@ -2,6 +2,41 @@
 
 ## 0.9.8 - 2026-11-30
 
+Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet published. Tested on Linux (Python 3.13); the Windows and macOS checks listed at the end are still to do on a real machine.
+
+**Security**
+- Windows: a service with two values (AWS, Twilio, PayPal, eBay, Spotify) now keeps both. Before, the second value was saved over the first and both names read back the same value. Each value now has its own entry (`stuntkey:<service>/<NAME>`). Keys saved by older versions still work and are moved over the first time they are read. If one was already lost, stuntkey says which one to save again.
+- If stuntkey cannot open a permission window, the answer is now no. A code typed in a terminal no longer counts as a person, because a program can open a terminal of its own and type the code back. This covers risky calls, approving a recipe, `allow-agent`, `caps`, `policy approve`, `resume`, `trust-server` and `export`. `resume --yes` and `export --yes` no longer skip the question.
+- New `stuntkey headless on|off|status` for computers with no desktop (a server, SSH). It is off by default, says plainly that typed answers are weaker than a window, is stored in the signed consent file, and the agent hook refuses an agent that tries to turn it on.
+- Linux: pressing Enter on a permission window now means No (zenity `--default-cancel`, kdialog `--warningyesno`).
+- A key with a line break in it is refused with a plain message before any system tool sees it.
+- Spending caps, the day's counts and the `stop` switch are signed. Editing or deleting those files no longer resets a count or lifts a stop. New `stuntkey caps repair` shows the records, asks you, and signs them again. Files from 0.9.7 are adopted the first time you run `caps show`, `caps set`, `caps repair`, `stop` or `resume`.
+- `stuntkey proxy` sends chat calls without a question only for services marked as AI-model services (`"llm": true` in the recipe: OpenAI, Anthropic, Groq, Together, Mistral, Google Gemini, OpenRouter, Cohere). A recipe you add cannot get that mark without the normal recipe approval.
+- The one-file version (`.pyz`) checks its unpacked copy against the file itself on every start and unpacks again if anything differs.
+- Connections are built with fixed TLS settings: `SSLKEYLOGFILE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` from the environment are not obeyed. If your company uses its own root certificate, add it to the system store.
+
+**New**
+- Streamed OpenAI-style replies are now counted toward a token cap, and a token cap lowers the size limit of each answer when the request already carries one.
+- Google Gemini works through `stuntkey proxy` with Google's own SDK (`GOOGLE_GEMINI_BASE_URL`).
+- Four more services: xAI, DeepSeek, GitLab, SerpApi (41 built in). Their check addresses come from the vendors' own pages; they have not been tried with a live key.
+- `stuntkey try` now tests the practice key against a pretend service on this computer and shows an AI agent being refused (`cat .env`, `env`).
+- `test --json` and `doctor --json`; `status --json` checks carry a name, a state and what to do.
+- `install` and `setup-agent` accept the same six apps: claude-code, claude-desktop, cursor, vscode, codex, gemini.
+
+**Fixed**
+- Every command crashed on start ("conflicting subparser: hook") on Python 3.11.18, 3.12.3 and 3.13.18. Fixed.
+- `status` no longer ends with code 0 when it says NOT PROTECTED. `status`, `test`, `doctor`, `selftest` and `verify` share one table: 0 fine (or only things to look at), 1 something to fix, 2 wrong usage.
+- The counts are named the same way everywhere: "built-in attack tests" (selftest, counted from the code) and "64 leak probes" (leakbench). SECURITY.md and the review brief now give the same hook scores, each with its machine and date.
+- README and SECURITY say which agents get the hook (Claude Code; Codex and Gemini through adapters; Cursor and Copilot experimental) and that the benchmark was measured in Claude Code's tool-call shape only.
+- One message, with the right program names for your system, when a window cannot take typing. Typo hints only when the word is close.
+
+**Known gaps, said plainly**
+- An older signed caps record from the same day, put back in place, is not caught.
+- OpenAI chat calls with no size limit of their own do not get one added.
+- Mistral and OpenRouter have no `proxy` route of their own (their SDKs read no address setting); use `--generic` or `--map`.
+- Not added, because no check address could be confirmed from the vendor's page: Slack, Exa, HubSpot, Shopify, Firebase, Supabase service-role key.
+- Still to check on a real machine: the Windows Credential Manager move with real saved keys; the `headless on` window on Windows and macOS; real zenity and kdialog default buttons; Windows certificate store loading; macOS `security -i` with quotes and backslashes.
+
 Round 21 (same 0.9.8), 2026-12-01.
 
 **Speed**

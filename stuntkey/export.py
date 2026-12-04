@@ -132,7 +132,7 @@ def send(argv: list[str], value: str, run=subprocess.run) -> tuple[bool, str]:
 
 def cmd_export(args, catalog: dict, ask=None, interactive=None, out=None,
                which=None, run=subprocess.run, read_fn=None, backend=None,
-               window=None) -> int:
+               window=None, terminal_ok=None) -> int:
     out = out or sys.stdout
     recipe = catalog.get(args.service)
     if recipe is None:
@@ -184,9 +184,16 @@ def cmd_export(args, catalog: dict, ask=None, interactive=None, out=None,
         def interactive():
             return bool(sys.stdin and sys.stdin.isatty())
     at_terminal = interactive()
-    if not (args.yes and at_terminal):
-        # --yes counts only at a real terminal. Anywhere else (a script, an AI's
-        # shell, a pipe) a person must answer in a window.
+    if terminal_ok is None:
+        # A terminal is not proof of a person: a program can open one of its own
+        # and type "y", or pass --yes. So the terminal only counts where the
+        # person turned that on themselves (`stuntkey headless on`).
+        from . import approve as approve_mod
+        terminal_ok = approve_mod.terminal_answers_on()
+    typed_ok = at_terminal and terminal_ok
+    if not (args.yes and typed_ok):
+        # --yes counts only at a terminal on a computer where `stuntkey headless on`
+        # was chosen. Anywhere else a person must answer in a window.
         answer = (window or dialog_mod.confirm)(
             "stuntkey - send a key?", f"Send {names} to {target}?\n\n"
             f"The value goes to `{program}` through a pipe, never on screen.")
@@ -196,9 +203,12 @@ def cmd_export(args, catalog: dict, ask=None, interactive=None, out=None,
             out.write("  cancelled - nothing was sent.\n")
             values.clear()
             return 1
-        elif not at_terminal:
-            out.write("  There is no window and no terminal to ask on, so nothing was "
-                      "sent. (--yes only counts at a real terminal.)\n")
+        elif not typed_ok:
+            out.write("  I could not open a permission window, so nothing was sent.\n"
+                      "  A typed answer or --yes does not count here, because a program "
+                      "can type too.\n"
+                      "  On a computer with no desktop, turn typed answers on once: "
+                      "stuntkey headless on\n")
             values.clear()
             return 1
         elif not safeprompt.ask(

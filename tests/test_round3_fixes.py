@@ -264,7 +264,7 @@ class TestInstallLayout(unittest.TestCase):
         self.assertTrue(proj["classifiers"])
         self.assertEqual(data["tool"]["setuptools"]["packages"], ["stuntkey"])
         self.assertEqual(data["tool"]["setuptools"]["package-data"],
-                         {"stuntkey": ["recipes/*.json", "skill/*.md", "web/*.html",
+                         {"stuntkey": ["recipes/*.json", "data/*.txt", "skill/*.md", "web/*.html",
                                        "web/*.css", "web/*.svg", "web/*.png"]})
         self.assertIn("setuptools>=77", data["build-system"]["requires"][0])
 
