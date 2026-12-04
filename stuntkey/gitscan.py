@@ -295,7 +295,7 @@ def _doctor_stuntkey_checks(add) -> None:
         passed, total, cached = selftest.checked(say=_say)
         took = next((t.split(" took ", 1)[1].rstrip(".") for t in said if " took " in t), "")
         add("self-attack test", passed == total,
-            f"{passed} of {total} attacks stopped"
+            selftest.summary_line(passed, total)
             + (" (checked a moment ago)" if cached else f" (took {took})" if took else ""),
             "Run `stuntkey selftest` to see which attack got through, and report it (see https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md).")
     except Exception as e:                                   # noqa: BLE001

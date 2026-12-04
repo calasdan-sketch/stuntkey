@@ -600,7 +600,10 @@ class TestShippedCatalog(unittest.TestCase):
                 "postmark", "notion", "airtable", "pinecone", "tavily",
                 "brave-search", "discord",
                 # 0.4.0: two-value credentials and the other check types
-                "ebay", "twilio", "paypal", "spotify", "aws", "openweather"}
+                "ebay", "twilio", "paypal", "spotify", "aws", "openweather",
+                # launch UX round: confirmed on the vendors' pages 2026-12-04
+                # (tests/test_launch_ux_recipes.py names each page)
+                "xai", "deepseek", "gitlab", "serpapi"}
 
     def test_every_recipe_parses_is_https_and_matches_its_file(self):
         err = io.StringIO()

@@ -55,6 +55,22 @@ def terminal_list(plat: str | None = None) -> str:
             MACOS: "Terminal"}.get(_p(plat), "your terminal")
 
 
+def terminal_place(plat: str | None = None) -> str:
+    """Where to run a command that needs typing, with this computer's own names
+    for it: Command Prompt or PowerShell on Windows, the Terminal app on a Mac, and
+    no program name on Linux (there are too many to guess one)."""
+    return {WINDOWS: "a normal terminal window (Command Prompt or PowerShell)",
+            MACOS: "a normal terminal window (the Terminal app)"}.get(
+                _p(plat), "a normal terminal window")
+
+
+def no_typing(plat: str | None = None) -> str:
+    """The ONE message for "this window cannot take typing" (a script, a pipe, an
+    AI tool's shell). Nothing follows it: no second "cancelled." line."""
+    return ("I cannot take typing in this window. Run this in "
+            f"{terminal_place(plat)} and try again. Nothing was saved.")
+
+
 def unlock_step(plat: str | None = None) -> str:
     """What to do when the keychain exists but did not answer."""
     p = _p(plat)

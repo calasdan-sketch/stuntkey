@@ -243,6 +243,9 @@ class LogFactsAndStatus(unittest.TestCase):
         self.assertIn("audit_last_write", data)
 
 
+from stuntkey import fixcmd as fixcmd_mod  # noqa: E402  (the machine checks: red in a bare test home)
+
+
 class DoctorAndAbout(unittest.TestCase):
     def test_doctor_asks_for_the_signing_key_once(self):
         calls = []
@@ -251,6 +254,7 @@ class DoctorAndAbout(unittest.TestCase):
                 mock.patch.object(broker.AuditLog, "ensure_key",
                                   lambda self: calls.append(1), create=True), \
                 mock.patch.object(gitscan, "doctor", lambda: {"ok": True}), \
+                mock.patch.object(fixcmd_mod, "collect", lambda c: []), \
                 mock.patch.object(gitscan, "format_doctor", lambda r: "fine"):
             code, out, err = run(["doctor"])
         self.assertEqual(calls, [1])
@@ -262,6 +266,7 @@ class DoctorAndAbout(unittest.TestCase):
                 mock.patch.object(broker.AuditLog, "ensure_key",
                                   mock.Mock(side_effect=RuntimeError("x")), create=True), \
                 mock.patch.object(gitscan, "doctor", lambda: {"ok": True}), \
+                mock.patch.object(fixcmd_mod, "collect", lambda c: []), \
                 mock.patch.object(gitscan, "format_doctor", lambda r: "fine"):
             code, out, err = run(["doctor"])
         self.assertEqual(code, 0)

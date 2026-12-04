@@ -18,19 +18,23 @@ import subprocess
 import sys
 import tempfile
 
+from . import aiapps
 from . import recipes as recipes_mod
 
-CLIENTS = ("claude-code", "claude-desktop", "cursor", "codex", "gemini")
+CLIENTS = aiapps.APPS       # one list for `install` and `setup-agent` (aiapps.py)
 BEGIN = "<!-- stuntkey:begin (managed by `stuntkey skill install`; edits inside are replaced) -->"
 END = "<!-- stuntkey:end -->"
 
 HONEST = """
   What is enforced where (be honest with yourself about this):
     - The MCP tools never return a key: true for every client.
-    - The hook that blocks an agent from reading .env files exists ONLY in Claude
-      Code. Cursor, Codex, Gemini and Claude Desktop have no such hook: their agent
-      can read a .env file if it tries. For those clients the OS keychain is the
-      safer place for keys, and this setup uses it when one is available.
+    - The hook that blocks an agent from reading .env files is built for Claude
+      Code (`stuntkey hook install`). Codex and Gemini have a hook adapter
+      (`stuntkey hook install --agent codex`, or gemini). The Cursor and Copilot
+      adapters are experimental: their documentation could not be checked.
+      Claude Desktop and VS Code have no hook, so there an agent can read a .env
+      file if it tries. The OS keychain is the safer place for keys, and this
+      setup uses it when one is available.
     - The permission window is shown by stuntkey itself, for every client. It is a
       real gate only against an agent that cannot run code as you; the terminal
       `allow-agent` fallback is advisory.
@@ -145,6 +149,18 @@ def cmd_setup_agent(args, out=None, home: str | None = None, cwd: str | None = N
         out.write(f"  Run this once:\n\n    {cmd}\n\n"
                   f"  then `stuntkey hook install` (blocks the agent reading .env files)\n"
                   f"  and `stuntkey skill install`.\n")
+        return 0
+    if client == "vscode":
+        # written by `install` (clients.py): the same file, the same entry
+        from . import clients
+        vs_path, vs_key = clients.targets(home=home, cwd=cwd)["vscode"]
+        if args.write:
+            return clients.run(["vscode"], True, out=lambda t="": out.write(str(t) + "\n"),
+                               home=home, cwd=cwd)
+        snippet = json.dumps({vs_key: {"stuntkey": clients.server_entry(keychain_ok)}},
+                             indent=2, ensure_ascii=False)
+        out.write(f"  Add to {recipes_mod.printable(vs_path)}:\n\n{snippet}\n")
+        out.write(HONEST)
         return 0
     shown = recipes_mod.printable(path)
     if client == "codex":

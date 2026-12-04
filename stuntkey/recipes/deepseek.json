@@ -1,0 +1,32 @@
+{
+  "display": "DeepSeek",
+  "docs": "https://api-docs.deepseek.com/",
+  "env_var": "DEEPSEEK_API_KEY",
+  "key_url": "https://platform.deepseek.com/api_keys",
+  "scopes": [],
+  "service": "deepseek",
+  "steps": [
+    "Sign in to the DeepSeek platform (platform.deepseek.com) and open 'API keys'",
+    "Create a new key and name it after your project",
+    "Copy the key now - trust the screen if it looks different from these steps"
+  ],
+  "validate": {
+    "auth": {
+      "type": "bearer"
+    },
+    "expect": [
+      200
+    ],
+    "method": "GET",
+    "reject": [
+      401
+    ],
+    "url": "https://api.deepseek.com/models"
+  },
+  "unverified": [
+    "steps (the click path on the platform was not on the docs pages read; the key page address was)"
+  ],
+  "least_privilege": {
+    "summary": "Make a separate key for this one project, so you can revoke it without breaking anything else."
+  }
+}

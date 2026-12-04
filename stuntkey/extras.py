@@ -21,6 +21,10 @@ NEEDS_NEWER = ("This needs a newer stuntkey than the one that is installed. "
                "Run `pipx upgrade stuntkey`, then try again.")
 
 
+# said in the help of status, test, doctor, selftest and verify (exitcodes.py)
+EXIT_NOTE = ("Exit code: 0 all good, 1 needs attention (something is red, or a check "
+             "failed), 2 wrong usage.")
+
 PER_FOLDER_NOTE = ("Run this in your project folder. claude-code and vscode are set up for "
                    "this folder only (.mcp.json, .vscode/mcp.json); claude-desktop and "
                    "cursor once for all projects.")
@@ -58,7 +62,10 @@ def add_parsers(sub) -> None:
     sg.add_argument("--json", action="store_true", help="Machine-readable output.")
 
     dc = sub.add_parser("doctor", help="Check this computer is ready (keychain, ssh, git, "
-                                       "and stuntkey's own self-attack test).")
+                                       "and stuntkey's own self-attack test).",
+                        description="Checks this computer: the keychain, the Claude Code "
+                                    "safety check, your AI apps, git, and stuntkey's own "
+                                    "built-in attack tests. " + EXIT_NOTE)
     dc.add_argument("--json", action="store_true", help="Machine-readable output.")
     dc.add_argument("--fix", action="store_true",
                     help="After the check, offer to repair what stuntkey can repair by "
@@ -93,15 +100,21 @@ def add_parsers(sub) -> None:
     dp.add_argument("--env-file", default=".env",
                     help="Read the key from this .env file if the keychain has none.")
 
+    from . import aiapps
     ins = sub.add_parser("install", help="Plug stuntkey into your AI tools (Claude "
                                          "Desktop, Cursor, VS Code, Claude Code). Shows "
                                          "the change and asks first. Run it in your "
                                          "project folder: Claude Code and VS Code are "
                                          "set up per folder; Claude Desktop and Cursor "
                                          "once for all projects.",
-                         description=PER_FOLDER_NOTE)
-    ins.add_argument("targets", nargs="*", help="claude-desktop, cursor, claude-code, vscode "
-                                                "(default: the ones found)")
+                         description=PER_FOLDER_NOTE + " codex and gemini are set up once "
+                                     "for all projects, and only when you name them. "
+                                     "`stuntkey setup-agent` takes the same app names: it "
+                                     "shows the setting for one app without changing "
+                                     "anything (or writes it with --write). Both commands "
+                                     "stay.")
+    ins.add_argument("targets", nargs="*", metavar="app",
+                     help=f"{aiapps.names()} (default: the ones found)")
     ins.add_argument("--yes", action="store_true", help="Do not ask (for scripts)")
     ins.add_argument("--dry-run", action="store_true",
                      help="Show which files it would change; change nothing.")
@@ -146,9 +159,13 @@ def add_parsers(sub) -> None:
                                         "checks your safe store, Claude Code's safety "
                                         "check and that your AI app is plugged in. "
                                         "Shows one row per check (SAFE, REVIEW, BLOCKED) "
-                                        "and the next step. Nothing real is used.")
+                                        "and the next step. Nothing real is used. "
+                                        + EXIT_NOTE)
         tp.add_argument("--verbose", action="store_true",
                         help="Also list every problem, not just the first.")
+        tp.add_argument("--json", action="store_true",
+                        help="Machine-readable output: the same checks, each with a "
+                             "name, a state (green, yellow, red) and what to do.")
         tp.add_argument("service", nargs="?", default=None,
                         help="A service (for example github): ask that service whether "
                              "the saved key still works. This one makes a real, read-only "
@@ -277,8 +294,7 @@ def add_parsers(sub) -> None:
                                     "refused; the answer and a program's environment hold "
                                     "no key; with the proxy off a call fails and there is "
                                     "no key to fall back on. Nothing real is used and "
-                                    "nothing leaves this computer. Exit status 0 all "
-                                    "passed, 1 one failed.")
+                                    "nothing leaves this computer. " + EXIT_NOTE)
     vf.add_argument("--json", action="store_true", help="Machine-readable output.")
     xp = sub.add_parser("explain", help="What happened lately, in a few plain sentences.",
                         description="Reads your activity log and says, in a few sentences: "
@@ -308,7 +324,11 @@ def add_parsers(sub) -> None:
     ce.add_argument("--yes", action="store_true", help="Do not ask first (for scripts).")
     ce.add_argument("--dry-run", action="store_true", help="Say what would change; change nothing.")
     stp = sub.add_parser("selftest", help="Attack stuntkey with a made-up key and a pretend "
-                                          "server; shows how many attacks it stopped.")
+                                          "server; shows how many of its built-in attack "
+                                          "tests passed.",
+                         description="Runs stuntkey's built-in attack tests against its own "
+                                     "rules, with a made-up key and a pretend server. No "
+                                     "network, no real key. " + EXIT_NOTE)
     stp.add_argument("--json", action="store_true")
     stp.add_argument("--verbose", action="store_true",
                      help="list every attack, not just the groups")
@@ -659,16 +679,21 @@ def dispatch(args, catalog: dict):
         except Exception:       # noqa: BLE001 - extra rows must never break doctor
             pass
         from . import views as _views
+        from . import exitcodes as _codes
+        named = _views.doctor_named_rows(res, doctor_items)
+        level = _views.doctor_level([r[1:] for r in named])
+        # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+        code = max(_codes.from_level(level), _codes.OK if res["ok"] else _codes.ATTENTION)
         if args.json:
-            res["schema_version"] = _views.SCHEMA_VERSION
-            rows = _views.doctor_rows(res, doctor_items)
-            res["level"] = _views.ui.worst([r for r in rows if r[0] != _views.ui.UNKNOWN] or rows)
-            res["headline"] = _views.HEADLINE[res["level"]]
-            res["rows"] = [{"level": r[0], "text": r[1], "fix": r[2]} for r in rows]
+            nxt = _views.doctor_next([r[1:] for r in named], level, doctor_items)
+            doc = _views.report_doc("doctor", level, named, nxt[0] if nxt else "", code=code)
+            # `checks` is doctor's older detail list (check, ok, detail, fix), kept as it
+            # was; the shared list (name, state, text, what_to_do) is `rows` here.
+            doc["rows"] = doc.pop("checks")
+            res.update(doc)
             print(_json.dumps(res, indent=2))
         else:
             sys.stdout.write(_views.render_doctor(res, doctor_items, stream=sys.stdout))
-        code = 0 if res["ok"] else 1
         if getattr(args, "fix", False) and not args.json:
             from . import fixcmd
             code = max(code, fixcmd.cmd_fix(args, catalog))

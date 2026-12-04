@@ -29,11 +29,14 @@ def _p(x) -> str:
 
 class Result:
     def __init__(self, ok: bool, line: str, steps: list | None = None,
-                 fault: bool = False, rows: list | None = None):
+                 fault: bool = False, rows: list | None = None,
+                 names: list | None = None):
         self.ok, self.line, self.details = ok, line, steps or []
         self.fault = fault          # True: the pretend call itself failed
         # one (level, sentence, fix) per check, for the shared screen (ui.py)
         self.rows = rows or []
+        # a short fixed name per row, in the same order (for `test --json`)
+        self.names = names or []
 
 
 def _fake_round_trip() -> tuple:
@@ -121,17 +124,20 @@ def _fake_round_trip() -> tuple:
 def run_check(catalog: dict | None = None) -> Result:
     from . import clients, claudecode, fixcmd, hook
     problems = []
+    pnames = []          # the check's short name, one per problem (for --json)
     passed = []          # (sentence) for the checks that are fine, in order
 
     kc = fixcmd._keychain_item()
     if kc.level == fixcmd.RED:
         problems.append((kc.text, kc.step))
+        pnames.append("keychain")
     else:
         passed.append(("keychain", kc.level, kc.text, kc.step))
     hook_items = fixcmd._hook_items(hook.user_settings_path(), "user", required=True)
     for it in hook_items:
         if it.level == fixcmd.RED:
             problems.append((it.text, it.step or "Run `stuntkey fix`."))
+            pnames.append("hook")
     if not any(it.level == fixcmd.RED for it in hook_items):
         passed.append(("hook", fixcmd.GREEN, "The safety check for Claude Code is on.", ""))
     plugged = bool(clients.plugged()) or claudecode.state() == "ok"
@@ -154,8 +160,10 @@ def run_check(catalog: dict | None = None) -> Result:
             step = ("Install Claude Desktop or Claude Code first, then run "
                     "`stuntkey setup`")
         problems.append(("stuntkey is not plugged into any AI app yet", step))
+        pnames.append("ai-app")
     for it in app_items:
         problems.append((it.text, it.step or "Run `stuntkey fix`."))
+        pnames.append(str(it.key))
     ok, why = False, ""
     for _try in range(2):       # a busy computer can fail the first try: once more
         try:
@@ -166,21 +174,27 @@ def run_check(catalog: dict | None = None) -> Result:
             break
     if not ok:
         problems.append((why, "Run `stuntkey doctor` and read the first red line."))
+        pnames.append("pretend-call")
     from . import ui
     rows = [(ui.BLOCKED, _p(t).rstrip(".") + ".", s) for t, s in problems]
+    names = list(pnames)
     if ok:
         rows.append((ui.SAFE, "A pretend AI call went through and the key stayed hidden.", ""))
+        names.append("pretend-call")
     if plugged and not any("plugged" in t for t, _s in problems) and not app_items:
         rows.append((ui.SAFE, "stuntkey is plugged into your AI app.", ""))
+        names.append("ai-app")
     for _k, lvl, text, step in passed:
         rows.append((ui.SAFE if lvl == fixcmd.GREEN else ui.REVIEW, _p(text),
                      step if lvl != fixcmd.GREEN else ""))
+        names.append(_k)
     if problems:
         text, step = problems[0]
         return Result(False, f"FAIL: {text.rstrip('.')}. Next: {step.rstrip('.')}.",
-                      [f"{t} Next: {s}" for t, s in problems], fault=not ok, rows=rows)
+                      [f"{t} Next: {s}" for t, s in problems], fault=not ok, rows=rows,
+                      names=names)
     return Result(True, "PASS: a pretend AI call went through, the key stayed hidden, "
-                        "and your AI app is plugged in.", rows=rows)
+                        "and your AI app is plugged in.", rows=rows, names=names)
 
 
 def _legacy_rows(res) -> list:
@@ -224,9 +238,20 @@ def cmd_test(args=None, catalog=None, out=None) -> int:
     else:
         nxt = ["stuntkey get github"]
     word = views.HEADLINE[level]
+    # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+    from . import exitcodes
+    code = max(exitcodes.from_level(level), exitcodes.OK if res.ok else exitcodes.ATTENTION)
+    if getattr(args, "json", False):
+        import json
+        names = list(res.names) + [f"check-{n + 1}" for n in range(len(res.names), len(rows))]
+        doc = views.report_doc("test", level, [(n,) + tuple(r) for n, r in zip(names, rows)],
+                               nxt[0] if nxt else "", code=code)
+        doc["notes"] = notes
+        out.write(json.dumps(doc, indent=2) + "\n")
+        return code
     out.write(ui.report("stuntkey test", level, word, rows, nxt, notes=notes,
                         stream=out))
-    return 0 if res.ok else 1
+    return code
 
 
 # ------------------------------------------------------------------ setup

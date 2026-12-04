@@ -481,8 +481,8 @@ class SelftestProgressAndCache(unittest.TestCase):
     def test_says_one_line_with_the_count_before_it_runs(self):
         said = []
         selftest.checked(say=said.append)
-        self.assertEqual(said[0], "Running 77 attack tests...")
-        self.assertRegex(said[1], r"^3 attack tests took \d+\.\d s\.$")   # the real time, not a guess
+        self.assertEqual(said[0], "Running 77 built-in attack tests...")
+        self.assertRegex(said[1], r"^3 built-in attack tests took \d+\.\d s\.$")   # the real time, not a guess
         self.assertNotIn("about 6 seconds", " ".join(said))
 
     def test_a_clean_result_is_reused_for_a_few_minutes(self):
