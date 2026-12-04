@@ -114,6 +114,9 @@ def proxy_parsers(sub) -> None:
     cs.add_argument("--calls-day", dest="calls_day", type=int)
     cs.add_argument("--tokens-day", dest="tokens_day", type=int)
     cs.add_argument("--clear", action="store_true", help="Remove this service's caps.")
+    cps.add_parser("repair", help="Sign the spending records again after they were changed "
+                                  "outside stuntkey (asks you first; rebuilds today's "
+                                  "counts from the activity log).")
     sub.add_parser("stop", help="Kill switch: no API call is made through stuntkey "
                                 "until `stuntkey resume`.")
     sub.add_parser("resume", help="Undo `stuntkey stop` (asks you first).")

@@ -272,13 +272,13 @@ STEAL_RULES = (
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+"
                 r"(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
                 r"proxy|mint|panic|setup-agent|skill\s+install|revoke|undo|recipe\s+(?:approve|revoke)|audit\s+reset|"
-                r"caps\s+(?:set|--clear)|policy\s+approve|(?:hook\s+)?uninstall|"
+                r"caps\s+(?:set|repair|--clear)|policy\s+approve|(?:hook\s+)?uninstall|"
                 r"hook\s+install\b[^\n;&|]{0,200}--fail-open|"
                 r"install\s+(?:[^\n;&|]*\s)?--uninstall)(?![\w-])", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey command that uses, sends or removes a stored key, or switches "
      "its protection off (remote, deploy, trust-server, export, run, serve, call, "
      "proxy (also --print-env, --tunnel, --generic), mint, panic, setup-agent, "
-     "forget, stop, resume, rotate, caps set/--clear, policy approve, audit reset, uninstall, hook uninstall: "
+     "forget, stop, resume, rotate, caps set/repair/--clear, policy approve, audit reset, uninstall, hook uninstall: "
      "only the person runs those)"),
     # round 16 (PowerShell): the same commands started through Start-Process, an argument array
     # (splatting) or a program path looked up with Get-Command and then called
