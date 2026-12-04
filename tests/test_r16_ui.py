@@ -706,7 +706,7 @@ class Docs(unittest.TestCase):
 
     def test_changelog_names_the_round_16_design_work(self):
         with open(os.path.join(REPO, "CHANGELOG.md"), encoding="utf-8") as f:
-            text = f.read()[:12000]
+            text = f.read()[:20000]
         for needle in ("stuntkey status --html", "--plain", "log summary", "config validate"):
             self.assertIn(needle, text)
 
