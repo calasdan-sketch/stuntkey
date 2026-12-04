@@ -108,18 +108,36 @@ def _show_banner(cmd: str) -> None:
         pass
 
 
+TYPO_CUTOFF = 0.75      # difflib ratio: "statsu" -> status yes, "frobnicate" -> rotate no
+
+
+def close_command(word: str, names) -> list:
+    """At most one command name that `word` is plainly a typo of, else []. A
+    suggestion is only made when the two are close (ratio 0.75 or more), and
+    never for a hidden name (one starting with "_")."""
+    names = [n for n in names if isinstance(n, str) and not n.startswith("_")]
+    return difflib.get_close_matches(str(word).lower(), names, n=1, cutoff=TYPO_CUTOFF)
+
+
+# said after "I don't know 'x'." when no command is close to the word typed
+SHORT_HELP = ("  The five commands: stuntkey setup, get, status, run, undo.\n"
+              "  `stuntkey help` explains them; `stuntkey help --all` lists more.\n")
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         m = re.search(r"invalid choice: '([^']*)'", message)
         if m and message.startswith("argument cmd:"):
             # plain words, one line, no dump of every command name
             word = recipes_mod.printable(m.group(1))
-            near = difflib.get_close_matches(m.group(1).lower(), list(self._subparsers_choices()),
-                                             n=1, cutoff=0.75)
+            near = close_command(m.group(1), list(self._subparsers_choices()))
             text = f"I don't know '{word}'."
             if near:
-                text += f" Did you mean: stuntkey {near[0]}?"
-            self.exit(2, text + " Type `stuntkey help` for the list.\n")
+                self.exit(2, text + f" Did you mean: stuntkey {near[0]}?"
+                                    " Type `stuntkey help` for the list.\n")
+            # nothing close: no guess (a far-off guess sends people to the wrong
+            # command); the short help instead
+            self.exit(2, text + "\n\n" + SHORT_HELP)
         example = getattr(self, "example", None)
         if example:
             # a missing piece: show a working example, not only the usage line
@@ -187,7 +205,20 @@ class _DeferredParser(_Recorder):
         if real is None:
             action = self._action
             saved = list(action._choices_actions)       # the help line is in already
-            real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            # Newer Pythons refuse a name that is already in the map ("conflicting
+            # subparser"), and the name is there: it is us. So the real parser is
+            # built against a copy of the map without our names, and then put in our
+            # place. The map itself keeps its keys and their order (it is also
+            # `choices`, which may be being read right now).
+            names = (self._name,) + tuple(self._kwargs.get("aliases", ()))
+            shared = action._name_parser_map
+            action._name_parser_map = {k: v for k, v in shared.items() if k not in names}
+            try:
+                real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            finally:
+                action._name_parser_map = shared
+            for n in names:
+                shared[n] = real
             action._choices_actions[:] = saved
             self.__dict__["_real"] = real
             _replay(self, real)
@@ -530,13 +561,17 @@ def _build_parser() -> argparse.ArgumentParser:
     stt = sub.add_parser("status", help="Where each key lives and how old it is.",
                          description="List the services in stuntkey.json, where "
                                      "each key is stored, when it was added and "
-                                     "its age. Never shows a key. Exit status 1 "
-                                     "when a key is missing or past its age limit.")
+                                     "its age. Never shows a key. Exit code: 0 all "
+                                     "good, 1 needs attention (something is red, or a "
+                                     "key is missing or past its age limit), 2 wrong "
+                                     "usage.")
     stt.add_argument("--env-file", default=None, help="Override the .env file.")
     stt.add_argument("--max-age", type=int, default=None, metavar="DAYS",
                      help="Suggest rotating keys older than this (default 90, or "
                           "the manifest's max_age_days).")
-    stt.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    stt.add_argument("--json", action="store_true",
+                     help="Print the result as JSON: the same checks the screen shows, "
+                          "each with a name, a state (green, yellow, red) and what to do.")
     stt.add_argument("--fix", action="store_true",
                      help="After the check, offer to repair what stuntkey can repair "
                           "by itself (the same as running `stuntkey fix`).")
@@ -583,9 +618,14 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Where agent-captured keys go unless stuntkey.json says "
                          "otherwise (default: the OS keychain when there is one, "
                          "else a .env file). The call_api tool only reads the keychain.")
+    from . import aiapps
     sa = sub.add_parser("setup-agent", help="Show, or write, the setting that plugs stuntkey into one AI app "
-                                            "(Claude Code, Claude Desktop, Cursor, Codex, Gemini).")
-    sa.add_argument("client", choices=["claude-code", "claude-desktop", "cursor", "codex", "gemini"])
+                                            f"({aiapps.labels()}).",
+                        description="Shows the setting for one AI app, or with --write adds "
+                                    "it to that app's file. `stuntkey install` takes the "
+                                    "same app names and does the same job: it shows the "
+                                    "change and asks first. Both commands stay.")
+    sa.add_argument("client", choices=list(aiapps.APPS))
     sa.add_argument("--write", action="store_true",
                     help="Add the entry to the client's config file (other entries are kept).")
 
@@ -1099,9 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
         # script, an AI tool's shell): a plain line, not a traceback.
         try:
             sys.stderr.write("\nI could not read your answer: this window cannot take "
-                             "typing. Run the command in a normal terminal window "
-                             f"({ostext.terminal_list()}). Nothing was "
-                             "saved.\n")
+                             f"typing. Run the command in {ostext.terminal_place()}. "
+                             "Nothing was saved.\n")
             sys.stderr.flush()
         except (OSError, ValueError):
             pass
@@ -1197,9 +1236,9 @@ def _status_without_project(args) -> int:
                "max_age_days": manifest_mod.DEFAULT_MAX_AGE_DAYS}
         doc.update(views.status_doc(items))
         print(json.dumps(doc))
-        return 0
+        return views.status_code(items)
     sys.stdout.write(fixcmd.render(items, notes=[note], stream=sys.stdout))
-    return _maybe_fix(args, catalog, 0)
+    return _maybe_fix(args, catalog, views.status_code(items))
 
 
 def _status_html(args, items, rows, note: str = "") -> int:
@@ -1416,7 +1455,8 @@ def _main(argv: list[str] | None = None) -> int:
             return _status_html(args, items, _project_rows(args, catalog))
         code = projectcmds.cmd_status(args, catalog, items=items,
                                       extra=views.status_doc(items) if args.json else None)
-        return _maybe_fix(args, catalog, code)
+        # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+        return _maybe_fix(args, catalog, max(code, views.status_code(items)))
     if args.cmd == "setup":
         from . import projectcmds
 
