@@ -13,6 +13,7 @@
   ],
   "key_url": "https://console.groq.com/keys",
   "scopes": [],
+  "llm": true,
   "service": "groq",
   "steps": [
     "Sign in to GroqCloud (console.groq.com)",

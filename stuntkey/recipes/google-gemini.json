@@ -4,6 +4,7 @@
   "env_var": "GEMINI_API_KEY",
   "key_url": "https://aistudio.google.com/apikey",
   "scopes": [],
+  "llm": true,
   "service": "google-gemini",
   "steps": [
     "Sign in with your Google account",

@@ -515,7 +515,7 @@ stuntkey find <query>                # find free public APIs for a task
 stuntkey find <query> --category <name>   # only that category (part of its name)
 stuntkey find <query> --refresh      # download the directory again now
 stuntkey mcp                         # stdio MCP server (for Claude Code)
-stuntkey proxy -- <command>          # run a program whose SDK talks to a local stuntkey address (OPENAI/ANTHROPIC/GROQ/TOGETHER_BASE_URL); its *_API_KEY is a throwaway password
+stuntkey proxy -- <command>          # run a program whose SDK talks to a local stuntkey address (OPENAI/ANTHROPIC/GROQ/TOGETHER/GOOGLE_GEMINI_BASE_URL); its *_API_KEY is a throwaway password
 stuntkey proxy --ttl 30m --max-calls 200 -- <command>   # end the session after 30 minutes or 200 calls (default 8 hours; --ttl 0 = no time limit)
 stuntkey sessions                    # list live proxy sessions
 stuntkey revoke --all                # end every live session now (or: stuntkey revoke <service>)
@@ -528,6 +528,7 @@ stuntkey proxy --allow-host api.example.com -- <command> # with the tunnel: one 
 stuntkey caps show                   # spending limits per key and today's usage
 stuntkey caps set <service> --calls-session N --calls-hour N --calls-day N --tokens-day N   # limit a key (counted across every program)
 stuntkey caps set <service> --clear  # remove that key's limits
+stuntkey caps repair                 # after the limits or counts were changed outside stuntkey: shows them, asks you, signs them again
 stuntkey stop | resume               # kill switch for every brokered and proxied call (resume asks you)
 stuntkey policy show | approve       # stuntkey.policy: allowed methods and paths per service; a new or changed file needs your approval
                                      #   only the keys "methods" and "paths" are allowed (a typo is refused with a hint); an empty list allows nothing;

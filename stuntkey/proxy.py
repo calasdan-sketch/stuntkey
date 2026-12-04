@@ -23,7 +23,13 @@ MCP "first use" window and the "3 refusals" stop):
   * AI-model calls stay prompt-free, as documented: the usual POST endpoints
     (SAFE_WRITES: chat, responses, messages, embeddings) and reading the model
     list (MODEL_READS). A consent window cannot show a long prompt, and these
-    are the whole point of the proxy.
+    are the whole point of the proxy. ONLY for a recipe marked `"llm": true`
+    (llm_ok): the built-in AI-model recipes, or a recipe of your own that says
+    so AND that you approved with `stuntkey recipe approve` (the approval is
+    tied to the file's bytes, so adding the mark later needs a new approval,
+    and the approval text names the mark). For any other recipe `POST
+    /v1/messages` is just a write: refused unless stuntkey.policy allows it,
+    and then asked every time.
   * Everything else is NOT prompt-free:
       - the first READ (GET/HEAD) to any other path of a service asks ONCE per
         service+host, like the MCP path ("First use of ..."). A yes is
@@ -101,20 +107,98 @@ from .scrub import Scrubber, loosely_contains
 # SDK base-URL variables checked against each official SDK's _client.py
 # (openai-python, anthropic-sdk-python, groq-python, together-py), with the
 # suffix that makes the SDK's own paths land on the recipe host's paths.
-# Other recipes (openrouter, mistral, ...) still work at /<service>/... with
-# --print-env, but no base-URL variable is set for them.
 ENV = {"openai": ("OPENAI_BASE_URL", "/openai/v1"),
        "anthropic": ("ANTHROPIC_BASE_URL", "/anthropic"),
        "groq": ("GROQ_BASE_URL", "/groq"),
-       "together": ("TOGETHER_BASE_URL", "/together")}
+       "together": ("TOGETHER_BASE_URL", "/together"),
+       # Google's own SDK (google-genai) reads GOOGLE_GEMINI_BASE_URL when no base URL is
+       # passed in code, and adds /v1beta/models/... itself. Read on 2026-12-04 in
+       # https://raw.githubusercontent.com/googleapis/python-genai/v3.1.0/google/genai/_base_url.py
+       "google-gemini": ("GOOGLE_GEMINI_BASE_URL", "/google-gemini")}
+# More names an SDK reads its KEY from, beside the recipe's own variable: they get the
+# placeholder too. google-genai: "Set the GEMINI_API_KEY or GOOGLE_API_KEY ... if both
+# are set, GOOGLE_API_KEY takes precedence" (README of python-genai v3.1.0, same date).
+EXTRA_KEY_VARS = {"google-gemini": ("GOOGLE_API_KEY",)}
+# No variable is set for Mistral or OpenRouter, because their official SDKs read none for
+# the address (checked 2026-12-04: Mistral's client-python README lists only the
+# `server_url` argument, https://github.com/mistralai/client-python/blob/main/README.md ;
+# OpenRouter's Python SDK page names only OPENROUTER_API_KEY,
+# https://openrouter.ai/docs/sdks/python). They are carried at /mistral/... and
+# /openrouter/...: `--generic` gives the placeholder key plus STUNTKEY_URL_MISTRAL /
+# STUNTKEY_URL_OPENROUTER to pass in code, e.g.
+#   Mistral(server_url=os.environ["STUNTKEY_URL_MISTRAL"])
+#   OpenAI(base_url=os.environ["STUNTKEY_URL_OPENROUTER"] + "/api/v1")
+# and `--map NAME=mistral` does it for a program that reads its address from NAME.
 EXTRA_DROP = ("ANTHROPIC_AUTH_TOKEN",)     # makes the Anthropic SDK send its own Bearer
 
 SAFE_WRITES = {"/v1/chat/completions", "/v1/completions", "/v1/responses",
                "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings",
                "/openai/v1/chat/completions", "/openai/v1/embeddings",
-               "/api/v1/chat/completions"}
+               "/api/v1/chat/completions",
+               # Gemini's OpenAI-compatible endpoint (base .../v1beta/openai/):
+               # https://ai.google.dev/gemini-api/docs/openai
+               "/v1beta/openai/chat/completions", "/v1beta/openai/embeddings"}
 # reading the list of AI models is also prompt-free (the SDKs do it on start)
-MODEL_READS = ("/v1/models", "/openai/v1/models", "/api/v1/models")
+MODEL_READS = ("/v1/models", "/openai/v1/models", "/api/v1/models",
+               "/v1beta/openai/models", "/v1beta/models")
+# Writes whose path holds the model's name, per service. Gemini's own API: "post
+# https://generativelanguage.googleapis.com/v1beta/{model=models/*}:generateContent" and
+# :streamGenerateContent (https://ai.google.dev/api/generate-content), :countTokens
+# (https://ai.google.dev/api/tokens), :embedContent and :batchEmbedContents
+# (https://ai.google.dev/api/embeddings).
+SERVICE_WRITES = {"google-gemini": re.compile(
+    r"/v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]{0,99}:"
+    r"(?:generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents)\Z")}
+# A route that wants the key in another place than the recipe's check call. Gemini's
+# OpenAI-compatible endpoint is documented with `Authorization: Bearer $GEMINI_API_KEY`
+# (https://ai.google.dev/gemini-api/docs/openai); the recipe's own call uses x-goog-api-key.
+ROUTE_AUTH = {"google-gemini": ("/v1beta/openai/", {"type": "bearer"})}
+
+# ---- token caps: what each vendor documents (checked 2026-12-04) -------------------
+# A streamed OpenAI-style answer reports its token count only when asked to; the proxy
+# asks when the program did not, for the routes whose vendor documents the field:
+#   OpenAI chat: `stream_options` has `include_usage`; "an extra chunk will be streamed
+#     as the final chunk" with the usage (https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/
+#     and https://developers.openai.com/cookbook/examples/how_to_stream_completions)
+#   OpenAI completions: "stream_options ... an additional chunk will be streamed before
+#     the data: [DONE] message" (https://developers.openai.com/api/reference/resources/completions/methods/create/)
+#   Gemini OpenAI-compatible: the page's own example sets stream_options include_usage
+#     (https://ai.google.dev/gemini-api/docs/openai)
+# NOT injected: OpenAI /v1/responses (its stream ends with the usage anyway; no such
+# field), Anthropic (always reports usage), OpenRouter ("Deprecated: This field has no
+# effect. Full usage details are always included."), Groq, Together and Mistral (their
+# reference pages do not list include_usage).
+USAGE_STREAM = {("openai", "/v1/chat/completions"), ("openai", "/v1/completions"),
+                ("google-gemini", "/v1beta/openai/chat/completions")}
+# The output ceiling, used ONLY when a token cap is set for the key: (fields a program
+# may have set: each is lowered to what is left of the cap; the field to add when it set
+# none, or None when the vendor's page did not settle which one is safe to add).
+#   OpenAI chat: both names appear on its pages; which to add for every model was not
+#     confirmed, so a field is lowered but never added.
+#   OpenAI completions: max_tokens (same page as above). OpenAI responses:
+#     max_output_tokens (https://developers.openai.com/api/reference/resources/responses/methods/create/)
+#   Anthropic: max_tokens, "The maximum number of tokens to generate before stopping."
+#     (https://platform.claude.com/docs/en/api/messages/create.md)
+#   Groq: max_completion_tokens; max_tokens is "Deprecated in favor of
+#     max_completion_tokens" (https://console.groq.com/docs/api-reference.md)
+#   Together: max_tokens (https://docs.together.ai/reference/chat-completions)
+#   Mistral: max_tokens (https://docs.mistral.ai/api/endpoint/chat)
+#   OpenRouter: max_completion_tokens; max_tokens "deprecated, use max_completion_tokens"
+#     (https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
+#   Gemini (OpenAI-compatible): its page names neither field, so none is set.
+CEILING = {
+    ("openai", "/v1/chat/completions"): (("max_completion_tokens", "max_tokens"), None),
+    ("openai", "/v1/completions"): (("max_tokens",), "max_tokens"),
+    ("openai", "/v1/responses"): (("max_output_tokens",), "max_output_tokens"),
+    ("anthropic", "/v1/messages"): (("max_tokens",), "max_tokens"),
+    ("groq", "/openai/v1/chat/completions"): (("max_completion_tokens", "max_tokens"),
+                                              "max_completion_tokens"),
+    ("together", "/v1/chat/completions"): (("max_tokens",), "max_tokens"),
+    ("together", "/v1/completions"): (("max_tokens",), "max_tokens"),
+    ("mistral", "/v1/chat/completions"): (("max_tokens",), "max_tokens"),
+    ("openrouter", "/api/v1/chat/completions"): (("max_completion_tokens", "max_tokens"),
+                                                 "max_completion_tokens"),
+}
 REQ_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta",
                "openai-beta", "idempotency-key"}
 RESP_HEADERS = {"content-type", "retry-after", "request-id", "x-request-id"}
@@ -323,7 +407,8 @@ def child_env(catalog: dict, base: str, token: str, environ=None, keep=(),
     for service, (var, suffix) in ENV.items():
         if service in catalog and tok(service):
             env[var] = base + suffix
-            for key_var in recipes_mod.env_vars(catalog[service]):
+            for key_var in (*recipes_mod.env_vars(catalog[service]),
+                            *EXTRA_KEY_VARS.get(service, ())):
                 env[key_var] = tok(service)
     for var, (service, suffix) in (maps or {}).items():
         env[var] = f"{base}/{service}{suffix}"
@@ -431,6 +516,76 @@ def prompt_free(method: str, path: str) -> bool:
         plain == p or plain.startswith(p + "/") for p in MODEL_READS)
 
 
+def llm_ok(recipe: dict) -> bool:
+    """Is this an AI-model service whose usual calls go through without a question?
+    The recipe must say `"llm": true`, and a recipe from your own recipes folder
+    counts only once you approved it (remote.recipe_use_problem): a file a program
+    dropped there cannot give itself the mark."""
+    if not isinstance(recipe, dict) or recipe.get("llm") is not True:
+        return False
+    if recipe.get("_builtin") is True and not recipe.get("_needs_approval"):
+        return True
+    try:
+        from . import remote
+        return remote.recipe_use_problem(recipe) is None
+    except Exception:
+        return False
+
+
+def llm_free(recipe: dict, method: str, path: str) -> bool:
+    """prompt_free, for this recipe: False for every recipe that is not an approved
+    AI-model one, whatever the path looks like."""
+    if not llm_ok(recipe):
+        return False
+    if prompt_free(method, path):
+        return True
+    rule = SERVICE_WRITES.get(recipe.get("service"))
+    return bool(rule and method == "POST" and rule.fullmatch(path))
+
+
+def shape_body(service: str, path: str, body, headers, tokens_left):
+    """The request body with (a) `stream_options.include_usage` switched on for a
+    streamed OpenAI-style call that did not set it, so the answer's tokens can be
+    counted, and (b) the output ceiling lowered to `tokens_left` when a token cap is
+    set (`tokens_left` is None when it is not: then no ceiling is touched or added).
+    Only the routes in USAGE_STREAM / CEILING; anything that is not plain JSON is
+    returned as it came."""
+    key = (service, path)
+    ceiling = CEILING.get(key) if tokens_left is not None else None
+    if not body or (key not in USAGE_STREAM and not ceiling):
+        return body
+    if (headers.get("Content-Encoding") or "").strip().lower() not in ("", "identity"):
+        return body
+    try:
+        doc = json.loads(body)
+    except (ValueError, RecursionError):
+        return body
+    if not isinstance(doc, dict):
+        return body
+    changed = False
+    if key in USAGE_STREAM and doc.get("stream") is True:
+        opts = doc.get("stream_options")
+        if opts is None:
+            doc["stream_options"], changed = {"include_usage": True}, True
+        elif isinstance(opts, dict) and (
+                "include_usage" not in opts
+                or (tokens_left is not None and opts.get("include_usage") is not True)):
+            # with a token cap, a program may not switch the count off
+            opts["include_usage"], changed = True, True
+    if ceiling:
+        fields, add = ceiling
+        seen = False
+        for name in fields:
+            value = doc.get(name)
+            if isinstance(value, int) and not isinstance(value, bool):
+                seen = True
+                if value > tokens_left:
+                    doc[name], changed = tokens_left, True
+        if not seen and add:
+            doc[add], changed = tokens_left, True
+    return json.dumps(doc).encode("utf-8") if changed else body
+
+
 INJECT_MAX_BODY = 4 * 1024 * 1024    # bigger bodies are not searched for a placeholder
 
 
@@ -514,7 +669,9 @@ def _given_token(headers) -> str:
     auth = headers.get("Authorization") or ""
     if auth[:7].lower() == "bearer ":
         return auth[7:].strip()
-    return (headers.get("x-api-key") or headers.get("api-key") or "").strip()
+    # x-goog-api-key: where Google's SDK puts its key
+    return (headers.get("x-api-key") or headers.get("api-key")
+            or headers.get("x-goog-api-key") or "").strip()
 
 
 def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
@@ -778,6 +935,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 raise broker.BrokerError(f"no key is stored for '{service}'. Run "
                                          f"`stuntkey get {service}` first.", 5) from None
             spec = dict(recipe["validate"], url=url)
+            other = ROUTE_AUTH.get(service)
+            if other and path.startswith(other[0]):
+                spec["auth"] = dict(other[1])
             req = _v._build_request(spec, broker.credentials(recipe, values))
             headers = {k: v for k, v in self.headers.items() if k.lower() in REQ_HEADERS}
             for k, v in req.header_items():          # static + credential headers win
@@ -825,9 +985,14 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             policy.count()
             host, url = broker.build_url(
                 recipe, path, dict(urllib.parse.parse_qsl(query, keep_blank_values=True)))
-            if method in broker.WRITE_METHODS and path not in SAFE_WRITES:
+            if method in broker.WRITE_METHODS and not llm_free(recipe, method, path):
                 rules = route.load(policy.limits_home(), policy.project_dir or os.getcwd())
                 if service not in rules:
+                    if path in SAFE_WRITES and not llm_ok(recipe):
+                        raise broker.BrokerError(
+                            f"'{service}' is not marked as an AI-model service, so {method} "
+                            f"{path[:80]} was not sent without asking. A person can allow it "
+                            "in stuntkey.policy and run `stuntkey policy approve`.", 5)
                     raise broker.BrokerError(
                         f"The proxy only sends {method} to the usual AI endpoints (chat, "
                         f"responses, messages, embeddings), so {path[:80]} was not sent. A "
@@ -855,6 +1020,11 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             if n and method in broker.READ_METHODS:
                 raise broker.BrokerError("GET/HEAD may not have a body", 5)
             body = read_body(self.rfile, n) if n else None
+            if body and method == "POST" and ((service, path) in USAGE_STREAM
+                                              or (service, path) in CEILING):
+                left = (caps.tokens_left(policy.limits_home(), service)
+                        if (service, path) in CEILING else None)
+                body = shape_body(service, path, body, self.headers, left)
             from . import canary
             canary.guard([path, query, body], "a request through the proxy",
                          home=policy.limits_home(), audit=audit, service=service,
@@ -869,7 +1039,7 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             BrokerError when the answer is no. Runs BEFORE policy.gate so a
             refusal spends no cap."""
             service = recipe["service"]
-            if prompt_free(method, path):
+            if llm_free(recipe, method, path):
                 return
             # a route policy that forbids it is a plain refusal: no window
             route.check(route.load(policy.limits_home(),

@@ -4,6 +4,7 @@
   "env_var": "MISTRAL_API_KEY",
   "key_url": "https://console.mistral.ai/api-keys",
   "scopes": [],
+  "llm": true,
   "service": "mistral",
   "steps": [
     "Sign in to Mistral Studio (console.mistral.ai)",

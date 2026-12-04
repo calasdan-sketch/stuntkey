@@ -4,6 +4,7 @@
   "env_var": "COHERE_API_KEY",
   "key_url": "https://dashboard.cohere.com/api-keys",
   "scopes": [],
+  "llm": true,
   "service": "cohere",
   "steps": [
     "Sign in to the Cohere dashboard",

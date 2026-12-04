@@ -83,6 +83,12 @@ service name; a .env file only for variables listed in
 
 Other optional top-level fields:
 
+  "llm": true                  # an AI-model API (chat, messages, embeddings). Through
+                               # `stuntkey proxy` its usual model calls are sent without
+                               # asking each time (proxy.llm_ok); every other recipe's
+                               # writes ask. A recipe of your own gets this only once you
+                               # approve it: the approval text says so.
+
   "least_privilege": {"summary": "...", "url": "https://..."}  # what to pick
   "unverified": ["validate.url"]   # parts the vendor docs do not confirm
 
@@ -707,6 +713,10 @@ def _check_extras(data: dict) -> None:
     # only make stuntkey send the key LESS, never somewhere new.
     if not isinstance(data.get("untested", False), bool):
         raise RecipeError("untested must be true or false")
+    # "llm": true - see the schema at the top. Anything but a real true/false is
+    # refused, so "llm": "yes" or 1 can never be read as the mark.
+    if not isinstance(data.get("llm", False), bool):
+        raise RecipeError("llm must be true or false")
 
 
 def _check_allow_env(data: dict) -> None:

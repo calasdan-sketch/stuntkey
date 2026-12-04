@@ -4,6 +4,7 @@
   "env_var": "TOGETHER_API_KEY",
   "key_url": "https://api.together.ai/settings/projects/~current/api-keys",
   "scopes": [],
+  "llm": true,
   "service": "together",
   "steps": [
     "Sign in to Together AI and open your project's API keys page (keys belong to a project)",

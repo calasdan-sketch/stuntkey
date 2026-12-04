@@ -274,6 +274,10 @@ def explain(recipe: dict, now: float | None = None) -> list[str]:
     else:
         lines.append(f"  Where from:   only the keychain entry stored for '{_name(recipe)}'. "
                      "A .env file is never read for this recipe.")
+    if recipe.get("llm") is True:
+        lines.append("  No question:  it is marked as an AI-model service, so a program run "
+                     "through `stuntkey proxy` can send chat, message and embedding calls to "
+                     "the server above with this key WITHOUT asking you each time.")
     lines.append("  If you did not make this recipe yourself, or do not know the server, say no.")
     return lines
 

@@ -491,7 +491,8 @@ def _proxy_attacks():
             def close(self):
                 pass
         tok = "ok-" + secrets.token_urlsafe(16)
-        recipe = _recipe()
+        # the pretend service is an AI-model one: only those get the no-question paths
+        recipe = dict(_recipe(), llm=True)
         srv = proxy.make_proxy({"selftest": recipe}, lambda r: {"SELFTEST_KEY": key},
                                tok, _pol(max_calls=50), resolver=_resolver(PUBLIC_IP),
                                connect=Conn)
