@@ -74,7 +74,9 @@ class PlainErrors(unittest.TestCase):
     def test_status_outside_a_project(self):
         with in_empty_dir():
             code, out, _e = run(["status"])
-            self.assertEqual(code, 0)
+            # one table of exit codes: NOT PROTECTED is 1, anything else 0 (it used to be
+            # 0 even under a red headline)
+            self.assertEqual(code, 1 if "NOT PROTECTED" in out else 0)
             # round 16: a headline (verdict + note), not a note followed by a red report
             self.assertIn("No stuntkey.json in this folder. Run `stuntkey setup`", out)
             self.assertNotIn("This folder has no stuntkey setup", out)

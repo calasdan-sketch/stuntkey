@@ -22,7 +22,7 @@ class DocsMatch(unittest.TestCase):
         guide = _read("docs", "guide.md")
         self.assertIn(f"{n} built in", guide)
         self.assertIn(f"Ships with {n} recipes", guide)
-        self.assertEqual(re.findall(r"\b3[0-9] (?:services|recipes|built in)", guide).count(f"{n} built in"), 1)
+        self.assertEqual(re.findall(r"\b[0-9]{2} (?:services|recipes|built in)", guide).count(f"{n} built in"), 1)
 
     def test_skill_explains_call_api(self):
         skill = _read("stuntkey", "skill", "SKILL.md")

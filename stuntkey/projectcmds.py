@@ -288,9 +288,15 @@ def cmd_status(args, catalog: dict, out=None, check_keychain=True,
     max_age = args.max_age or manifest.get("max_age_days", manifest_mod.DEFAULT_MAX_AGE_DAYS)
     rows = status_rows(manifest, root, catalog, env_file, max_age, check_keychain,
                        read, index_path, now)
+    bad = [r for r in rows if r["state"] != "stored"]
+    old = [r for r in rows if r["state"] == "stored" and r["hint"]]
     if args.json:
         doc = {"max_age_days": max_age, "services": rows}
         doc.update(extra or {})
+        if "exit_code" in doc:
+            # the exit code also counts this project's keys (missing or too old)
+            doc["exit_code"] = max(int(doc["exit_code"]), 1 if bad or old else 0)
+            doc["ok"] = doc["exit_code"] == 0
         out.write(json.dumps(doc, indent=2) + "\n")
     elif items is not None:
         from . import fixcmd, logreport, remote
@@ -315,6 +321,4 @@ def cmd_status(args, catalog: dict, out=None, check_keychain=True,
         tail = _log_notes(out)
         if tail:
             out.write(tail + "\n\n")
-    bad = [r for r in rows if r["state"] != "stored"]
-    old = [r for r in rows if r["state"] == "stored" and r["hint"]]
     return 1 if bad or old else 0

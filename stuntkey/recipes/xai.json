@@ -1,0 +1,40 @@
+{
+  "display": "xAI (Grok API)",
+  "docs": "https://docs.grok.com/developers/rest-api-reference/inference/models",
+  "env_var": "XAI_API_KEY",
+  "key_url": "https://console.x.ai/team/default/api-keys",
+  "scopes": [],
+  "service": "xai",
+  "steps": [
+    "Sign in to the xAI console (console.x.ai) and open 'API Keys'",
+    "Create a new key and name it after your project",
+    "If the page lets you limit the key to certain models or endpoints, pick only what you need",
+    "Copy the key now - trust the screen if it looks different from these steps"
+  ],
+  "validate": {
+    "auth": {
+      "type": "bearer"
+    },
+    "expect": [
+      200
+    ],
+    "method": "GET",
+    "reject": [
+      400,
+      401
+    ],
+    "url": "https://api.x.ai/v1/models",
+    "limited": [
+      {
+        "status": 403,
+        "meaning": "the key is real, but the key or its team is not allowed to do this (or is blocked); ask your team admin"
+      }
+    ]
+  },
+  "unverified": [
+    "steps (the click path in the console was not on the docs pages read; the key page address was)"
+  ],
+  "least_privilege": {
+    "summary": "Make a separate key for this one project, so you can revoke it without breaking anything else."
+  }
+}

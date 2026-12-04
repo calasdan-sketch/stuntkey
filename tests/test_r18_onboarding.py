@@ -77,7 +77,7 @@ class OsWording(unittest.TestCase):
         self.assertTrue(r.wasSuccessful(), r.failures + r.errors)
 
     def test_get_eof_message_names_this_computers_terminal(self):
-        for plat, expect in ((ostext.LINUX, "your terminal"), (ostext.MACOS, "Terminal")):
+        for plat, expect in ((ostext.LINUX, "a normal terminal window and"), (ostext.MACOS, "the Terminal app")):
             out = io.StringIO()
             recipe = recipes.load_recipes()["github"]
 
@@ -90,6 +90,7 @@ class OsWording(unittest.TestCase):
             self.assertEqual(code, 1)
             text = out.getvalue()
             self.assertIn(expect, text)
+            self.assertNotIn("cancelled", text)       # one message, not two
             self.assertEqual(ostext.mentions_windows(text), [], text)
 
     def test_keychain_did_not_answer_wording_in_mcp_and_web_door(self):
@@ -565,8 +566,8 @@ class Docs(unittest.TestCase):
                 mock.patch.object(selftest, "run_all",
                                   lambda: [{"pass": True}] * 3):
             selftest.checked(say=said.append, use_cache=False)
-        self.assertEqual(said[0], "Running 3 attack tests...")
-        self.assertRegex(said[1], r"^3 attack tests took \d+\.\d s\.$")
+        self.assertEqual(said[0], "Running 3 built-in attack tests...")
+        self.assertRegex(said[1], r"^3 built-in attack tests took \d+\.\d s\.$")
         with open(os.path.join(ROOT, "stuntkey", "selftest.py"), encoding="utf-8") as f:
             self.assertNotIn("about 6 seconds", f.read())
 

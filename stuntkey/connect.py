@@ -393,7 +393,7 @@ def store_in_env_file(env_file: str):
 
 def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
              confirm=None, generic: bool = False, where: str = "",
-             rejected: str = "") -> str | None:
+             rejected: str = "", said: list | None = None) -> str | None:
     """One value: from the clipboard when copy-and-go is on, else the hidden
     prompt. Returns None when the person cancelled. Never shows the value.
     Ctrl-C while waiting for a Copy cancels; it does not fall through to the
@@ -501,9 +501,9 @@ def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
                       "Nothing was saved. Get a fresh key from the service and run the "
                       "command again.\n")
         else:
-            out.write("\n  I cannot take typing in this window. Run this in a normal "
-                      f"terminal window ({ostext.terminal_list()}) and "
-                      "try again. Nothing was saved.\n")
+            out.write(f"\n  {ostext.no_typing()}\n")
+        if said is not None:
+            said.append(True)       # the one message is out: no "cancelled." after it
         return None
     except KeyboardInterrupt:
         return None
@@ -649,6 +649,7 @@ def connect(
         return 1
 
     values: dict[str, str] | None = None
+    said: list = []                   # set when the reason for stopping was already said
     rejected_by = ""                  # the service's name once it has refused a key
     for attempt in range(1, MAX_ATTEMPTS + 1):
         values = {}
@@ -661,7 +662,7 @@ def connect(
                     return 1
             else:
                 value = _ask_one(field, single, prompt, out, clipboard, taken, key_confirm,
-                                 rejected=rejected_by,
+                                 rejected=rejected_by, said=said,
                                  generic=bool(recipe.get("untested")),
                                  where=(f"into {env_file}" if store_fn is None
                                         else "in your keychain"))
@@ -691,7 +692,8 @@ def connect(
             taken.add(value)
         if cancelled:
             values = None
-            out.write("\ncancelled.\n")
+            if not said:            # (a message was already given: one is enough)
+                out.write("\ncancelled.\n")
             return 1
         if again:
             values = None

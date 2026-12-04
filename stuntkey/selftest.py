@@ -650,14 +650,14 @@ def checked(say=None, use_cache: bool = True, now=None) -> tuple:
             pass
     if say is not None:
         n = attack_count()
-        say(f"Running {n} attack tests..." if n else "Running the attack tests...")
+        say(f"Running {n} {UNIT}..." if n else f"Running the {UNIT}...")
     started = time.monotonic()
     results = run_all()
     elapsed = time.monotonic() - started
     passed = sum(1 for r in results if r["pass"])
     if say is not None:
         # the real time, not a guess (the old text promised a fixed wait that was never true)
-        say(f"{len(results)} attack tests took {elapsed:.1f} s.")
+        say(f"{len(results)} {UNIT} took {elapsed:.1f} s.")
     if path and passed == len(results):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -673,11 +673,24 @@ BETA_NOTICE = ("Beta: not independently security-reviewed yet. "
                "Use at your own risk; MIT, no warranty.")
 
 
+# What a selftest number counts, in the same words everywhere it is printed
+# (selftest, doctor, the docs). leakbench's number is a different thing: "leak probes".
+UNIT = "built-in attack tests"
+
+
+def summary_line(passed: int, total: int) -> str:
+    """"N of N built-in attack tests passed": the number is counted, never typed."""
+    return f"{passed} of {total} {UNIT} passed"
+
+
 def cmd_selftest(as_json: bool = False, verbose: bool = False) -> int:
     results = run_all()
     failed = [r for r in results if not r["pass"]]
+    code = 1 if failed else 0
     if as_json:
-        print(json.dumps({"passed": len(results) - len(failed), "total": len(results),
+        print(json.dumps({"command": "selftest", "ok": not failed, "exit_code": code,
+                          "counts": UNIT,
+                          "passed": len(results) - len(failed), "total": len(results),
                           "results": results}))
     else:
         print("\nstuntkey selftest - attacking itself with a made-up key and a "
@@ -695,7 +708,7 @@ def cmd_selftest(as_json: bool = False, verbose: bool = False) -> int:
                     print(f"      {'PASS' if r['pass'] else 'FAIL'}  {r['attack']}")
                     if not r["pass"]:
                         print(f"            -> {r['detail']}")
-        print(f"\n{len(results) - len(failed)} of {len(results)} attacks stopped.")
+        print(f"\nselftest: {summary_line(len(results) - len(failed), len(results))}.")
         if failed:
             print("Some attacks got through. Please report this (see https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md).\n")
         else:
@@ -703,4 +716,4 @@ def cmd_selftest(as_json: bool = False, verbose: bool = False) -> int:
                   "server. They do not\ntest the live network layer, and cannot show "
                   "that nothing else can go wrong. See https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md\n"
                   "(Add --verbose to see every attack.)\n")
-    return 1 if failed else 0
+    return code

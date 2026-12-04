@@ -871,9 +871,11 @@ LIMITS = [
      "It looks for known tricks, and a determined or sneaky command can still get "
      "past it. It cannot hide keys from what Claude reads with Read, Grep or web "
      "tools; those are only checked before they run."),
-    ("Other AI apps have no safety check.",
-     "Cursor, Codex, Gemini and Claude Desktop have no place for one, so their file "
-     "tools can read a .env file."),
+    ("The safety check is built for Claude Code.",
+     "Codex and Gemini get the same check through an adapter (`stuntkey hook install "
+     "--agent codex`, or gemini). The ones for Cursor and Copilot are experimental. "
+     "Claude Desktop and VS Code have no safety check, so their file tools can read "
+     "a .env file."),
     ("It does not hide your data.",
      "Answers from a service go to your AI, and so to the AI company. Only the key "
      "is hidden, not the rest."),
@@ -1039,6 +1041,8 @@ def render_help(parser, everything: bool = False) -> str:
         lines.append(f"  That is {len(shown)} commands. `stuntkey help --everything` lists every")
         lines.append("  one, including older spellings (connect, add, import, mint, ...).")
     lines.append("  `stuntkey <command> --help` says more about one command.")
+    from . import exitcodes
+    lines += [""] + exitcodes.render().rstrip("\n").split("\n") + [""]
     lines.append("  Something wrong? `stuntkey status`, then `stuntkey fix`.")
     lines.append("  What stuntkey does NOT protect against: `stuntkey limits`.")
     return "\n".join(lines) + "\n"

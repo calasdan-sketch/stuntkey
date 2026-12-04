@@ -90,9 +90,10 @@ security@calasautomations.com. Details, scope and the 90-day disclosure window a
 Read [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and `stuntkey limits`. In short:
 
 - The hook protects a key stuntkey was told about. A key it never saw, in a format it
-  does not know, still reached the agent in 7 of the 64 benchmark attacks.
-- The hook is Claude Code only; the adapters for other agents are listed above with
-  their verification status.
+  does not know, still reached the agent in 7 of the 64 leak probes of the benchmark.
+- The hook is built for Claude Code; the adapters for other agents (Codex, Gemini;
+  Cursor and Copilot experimental) are listed above with their verification status.
+  Claude Desktop and VS Code get only the broker (MCP).
 - A program started with `stuntkey run` holds the key and can print it.
 - The hook is fail-open after the call: if it crashes or times out, output is shown as
   it is.

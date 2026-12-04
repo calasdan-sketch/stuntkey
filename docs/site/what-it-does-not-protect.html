@@ -27,7 +27,7 @@
     <li><b>It cannot stop an AI misusing a key it is allowed to use.</b><p>If you let your AI read your GitHub, it can read everything that key can read. Give each key only the permissions it needs, on the service's own website.</p></li>
     <li><b>It does not protect you from a virus or a person already using your account.</b><p>Anything running as you on this computer can open your keychain, edit the activity log and click the permission windows. For risky AI tools, use a separate Windows account.</p></li>
     <li><b>The Claude Code safety check is a guard, not a wall.</b><p>It looks for known tricks, and a determined or sneaky command can still get past it. It cannot hide keys from what Claude reads with Read, Grep or web tools; those are only checked before they run.</p></li>
-    <li><b>Other AI apps have no safety check.</b><p>Cursor, Codex, Gemini and Claude Desktop have no place for one, so their file tools can read a .env file.</p></li>
+    <li><b>The safety check is built for Claude Code.</b><p>Codex and Gemini get the same check through an adapter (<code>stuntkey hook install --agent codex</code>, or gemini). The ones for Cursor and Copilot are experimental. Claude Desktop and VS Code have no safety check, so their file tools can read a .env file.</p></li>
     <li><b>It does not hide your data.</b><p>Answers from a service go to your AI, and so to the AI company. Only the key is hidden, not the rest.</p></li>
     <li><b>A program started with <code>stuntkey run</code> holds the key.</b><p>That program can print it. Only start programs you trust this way.</p></li>
     <li><b>It cannot catch every disguise.</b><p>Hiding a key inside an answer (odd letter shapes, compressed or scrambled text) is checked on a best-effort basis.</p></li>

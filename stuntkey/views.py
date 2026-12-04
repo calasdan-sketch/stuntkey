@@ -152,17 +152,43 @@ def _tried(items, tried):
     return recent_failed(items)
 
 
+def check_doc(name: str, level: str, text: str, fix: str) -> dict:
+    """One check, in the shape `status --json`, `test --json` and `doctor --json` share:
+    name, state (green / yellow / red / unknown), the sentence, and what to do. `id`,
+    `level` and `fix` say the same in the older spelling and are kept for scripts
+    written for it. Only the sentences the screen shows: never a key."""
+    from . import exitcodes
+    return {"name": name, "state": exitcodes.state_of(level), "text": text,
+            "what_to_do": fix, "id": name, "level": level, "fix": fix}
+
+
+def report_doc(command: str, level: str, named_rows, nxt: str = "", code=None) -> dict:
+    """The shared top of the JSON for `status`, `test` and `doctor`.
+    `named_rows`: (name, level, text, fix)."""
+    from . import exitcodes
+    code = exitcodes.from_level(level) if code is None else code
+    return {"schema_version": SCHEMA_VERSION, "command": command,
+            "ok": code == exitcodes.OK, "exit_code": code,
+            "level": level, "headline": HEADLINE[level],
+            "summary": ui.counts_sentence([r[1:] for r in named_rows]),
+            "checks": [check_doc(*r) for r in named_rows],
+            "next": nxt}
+
+
 def status_doc(items, tried=None) -> dict:
     """The stable JSON for `status --json` (same checks in every state)."""
     tried = _tried(items, tried)
-    lvl, word = overall(items)
+    lvl, _word = overall(items)
     nxt = next_commands(items, tried)
     rows = rows_of(items, tried)
-    return {"schema_version": SCHEMA_VERSION, "level": lvl, "headline": word,
-            "summary": ui.counts_sentence(rows),
-            "checks": [{"id": i.key, "level": r[0], "text": r[1], "fix": r[2]}
-                       for i, r in zip(items, rows)],
-            "next": nxt[0] if nxt else ""}
+    return report_doc("status", lvl, [(i.key,) + tuple(r) for i, r in zip(items, rows)],
+                      nxt[0] if nxt else "")
+
+
+def status_code(items) -> int:
+    """`status` ends 1 when the headline is NOT PROTECTED, else 0 (see exitcodes.py)."""
+    from . import exitcodes
+    return exitcodes.from_level(overall(items)[0])
 
 
 def render_items(name: str, items, tried=None, notes=(), extra_tail: str = "",
@@ -200,7 +226,12 @@ def doctor_rows(result: dict, items) -> list:
     """(level, text, fix) rows for `doctor`: the status rows, then the checks only doctor
     makes (python, ssh, git, clipboard, the self-attack test ...). An optional check that
     is missing is UNKNOWN (`?`), never a pass and never a failure."""
-    rows = rows_of(items)
+    return [r[1:] for r in doctor_named_rows(result, items)]
+
+
+def doctor_named_rows(result: dict, items) -> list:
+    """doctor_rows with each row's name in front: (name, level, text, fix)."""
+    rows = [(i.key,) + tuple(r) for i, r in zip(items, rows_of(items))]
     for c in result.get("checks", []):
         if c["check"] in _COVERED_BY_STATUS and c.get("ok") and not c.get("info"):
             continue
@@ -210,14 +241,20 @@ def doctor_rows(result: dict, items) -> list:
             continue
         text = f"{c['check']}: {_p(c['detail'])}"
         if c.get("info"):
-            rows.append((ui.UNKNOWN, text, _p(c.get("fix") or "")))
+            rows.append((c["check"], ui.UNKNOWN, text, _p(c.get("fix") or "")))
         elif c.get("ok"):
-            rows.append((ui.SAFE, text, ""))
+            rows.append((c["check"], ui.SAFE, text, ""))
         else:
-            rows.append((ui.BLOCKED, text, _p(c.get("fix") or "")))
-    rows.extend(coverage_rows(result.get("coverage")))
-    rows.extend(canary_rows(result.get("canary")))
+            rows.append((c["check"], ui.BLOCKED, text, _p(c.get("fix") or "")))
+    for r in list(coverage_rows(result.get("coverage"))) + list(canary_rows(result.get("canary"))):
+        rows.append((r[1].split(":", 1)[0],) + tuple(r))
     return rows
+
+
+def doctor_level(rows) -> str:
+    """The doctor verdict from (level, text, fix) rows: UNKNOWN rows (optional things)
+    never make it better or worse."""
+    return ui.worst([r for r in rows if r[0] != ui.UNKNOWN] or rows)
 
 
 def _fail_word(fail_mode: str) -> str:
@@ -272,18 +309,24 @@ def machine_facts() -> str:
             f"Python {platform.python_version()}, stuntkey {__version__}.")
 
 
-def render_doctor(result: dict, items, stream=None) -> str:
-    """The `doctor` screen: same rows as status plus the machine facts. The headline is
-    PROTECTED only when no row is REVIEW or worse."""
-    from .selftest import BETA_NOTICE
-    rows = doctor_rows(result, items)
-    lvl = ui.worst([r for r in rows if r[0] != ui.UNKNOWN] or rows)
-    word = HEADLINE[lvl]
+def doctor_next(rows, lvl, items) -> list:
+    """The `Next:` commands under the doctor screen (also `next` in its JSON)."""
     nxt = next_commands(items)
     if not nxt and any(r[0] == ui.REVIEW and r[1].startswith("canary keys:") for r in rows):
         nxt = ["stuntkey canary status"]
     if not nxt and lvl != ui.SAFE:
         nxt = ["stuntkey status"]
+    return nxt
+
+
+def render_doctor(result: dict, items, stream=None) -> str:
+    """The `doctor` screen: same rows as status plus the machine facts. The headline is
+    PROTECTED only when no row is REVIEW or worse."""
+    from .selftest import BETA_NOTICE
+    rows = doctor_rows(result, items)
+    lvl = doctor_level(rows)
+    word = HEADLINE[lvl]
+    nxt = doctor_next(rows, lvl, items)
     facts = machine_facts()
     tail = [facts, BETA_NOTICE]
     text = ui.report("stuntkey doctor", lvl, word, rows, nxt, stream=stream,

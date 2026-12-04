@@ -194,7 +194,8 @@ def cmd_verify(args=None, out=None) -> int:
     results = run_checks()
     ok = all(r["ok"] for r in results)
     if getattr(args, "json", False):
-        out.write(json.dumps({"ok": ok, "checks": results}, indent=2) + "\n")
+        out.write(json.dumps({"command": "verify", "ok": ok, "exit_code": 0 if ok else 1,
+                              "checks": results}, indent=2) + "\n")
     else:
         out.write("\n  stuntkey verify: a pretend service, a made-up key, nothing leaves "
                   "this computer.\n")

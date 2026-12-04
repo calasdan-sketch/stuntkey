@@ -24,7 +24,7 @@
 pipx install stuntkey          # Python 3.10+, no other dependencies
 stuntkey scan                  # find keys an AI agent can read (works offline)
 stuntkey hook install          # stop Claude Code reading your .env files
-stuntkey list                  # the services it knows (37 built in)
+stuntkey list                  # the services it knows (41 built in)
 stuntkey get github            # opens the key page, shows the exact steps (any site: stuntkey get example.com)
 #   paste the key when asked (typing is hidden), or use --clipboard and
 #   click the vendor's Copy button; the key is tested with one API call
@@ -433,7 +433,46 @@ Every status-like screen (`status`, `fix`, `test`, `doctor`, the end of `setup`)
 
 The headline maps them to PROTECTED, NEEDS A LOOK and NOT PROTECTED. The rule is simple: the headline is PROTECTED only when no row is REVIEW or worse. `Next:` is the worst row's most useful command, and it is never the command that just failed.
 
-**Screen readers and scripts.** `--plain` (or `STUNTKEY_PLAIN=1`) prints no banner, no rules and no symbols: only `LEVEL: sentence` lines in plain ASCII, then `NEXT: command`. It works before or after the command name (`stuntkey --plain status`, `stuntkey status --plain`). Colour uses sixteen ANSI colours only and is off for `NO_COLOR`, `TERM=dumb`, a pipe, or a Windows console that cannot show it. `stuntkey status --json` returns the same checks in every state: `schema_version`, `level`, `headline`, `summary`, `checks` (each with `id`, `level`, `text`, `fix`) and `next`, next to the older keys (`setup`, `state`, `services`, `note`, `max_age_days`).
+**Screen readers and scripts.** `--plain` (or `STUNTKEY_PLAIN=1`) prints no banner, no rules and no symbols: only `LEVEL: sentence` lines in plain ASCII, then `NEXT: command`. It works before or after the command name (`stuntkey --plain status`, `stuntkey status --plain`). Colour uses sixteen ANSI colours only and is off for `NO_COLOR`, `TERM=dumb`, a pipe, or a Windows console that cannot show it. `stuntkey status --json` returns the same checks in every state, next to the older keys (`setup`, `state`, `services`, `note`, `max_age_days`). The shape is described below.
+
+**One JSON shape for `status`, `test` and `doctor`.** Add `--json` to any of the three:
+
+```json
+{
+  "schema_version": 1,
+  "command": "status",
+  "ok": false,
+  "exit_code": 1,
+  "level": "BLOCKED",
+  "headline": "NOT PROTECTED",
+  "summary": "2 things to fix, 1 fine.",
+  "checks": [
+    {"name": "keychain", "state": "red", "text": "There is no OS keychain ...",
+     "what_to_do": "Run `stuntkey setup --file-store` ..."}
+  ],
+  "next": "stuntkey setup --file-store"
+}
+```
+
+- `checks` holds the same rows the screen shows. `name` is a short fixed name, `state` is `green`, `yellow`, `red` or `unknown` (optional, or not checked), `text` is the sentence and `what_to_do` is the way out (empty when green). Each check also carries `id`, `level` and `fix`: the same three facts in the older spelling, kept so scripts written for it go on working.
+- `ok` is true exactly when `exit_code` is 0. `next` is the one next command, or empty.
+- `test --json` adds `notes`. In `doctor --json` the list is called `rows`, because `checks` there is doctor's older detail list (`check`, `ok`, `detail`, `fix`), which is kept; doctor also keeps `overall`, `coverage` and `canary`.
+- `selftest --json` and `verify --json` have `command`, `ok` and `exit_code` too.
+- Nothing in this output is a key: only the sentences the screen shows.
+
+**Exit codes.** `status`, `test`, `doctor`, `selftest` and `verify` end the same way, so a script can rely on it:
+
+| Code | Meaning | When |
+|---|---|---|
+| 0 | all good | nothing to fix: no red row and no failed check (PROTECTED, or NEEDS A LOOK) |
+| 1 | needs attention | something is red (NOT PROTECTED), or a check failed |
+| 2 | wrong usage | the command was not understood; nothing ran |
+
+A yellow row is advice, not a fault, so it still ends with 0: a computer with no OS keychain that keeps keys in an owner-only file stays yellow, and its scripts must be able to pass. Read `level` in the JSON if you want to treat yellow as a failure. `status` in a project also ends with 1 when one of the project's keys is missing or past its age limit.
+
+`stuntkey help --all` prints the same table. Earlier versions of `status` ended with 0 even when it said NOT PROTECTED; it now ends with 1, like `test` and `doctor`. The Claude Code hook (`stuntkey hook check`) is not in this table: it follows Claude Code's own rules for hooks. `scan`, `scan-git` and `doctor-recipes` keep their own meanings for 0, 1 and 2, given in their sections.
+
+**Two different counts.** `stuntkey selftest` and `stuntkey doctor` count stuntkey's own built-in attack tests (`selftest: N of N built-in attack tests passed`; the number is counted when it runs). The `leakbench` benchmark in the repository counts its 64 leak probes. They are separate lists, so the two numbers are not meant to match.
 
 **A page you can keep.** `stuntkey status --html` writes one self-contained web page (default `./stuntkey-status.html`, owner-only; `--out FILE` picks another place) and prints where it is. It has a banner with the level, the next step in a copy box, the checks, a keys table (service, state, where, added, age, last used; the value is never read, and folders are shown by file name only), the activity log result and recent notices, and the limits. It contains no script, loads nothing from the network (a Content-Security-Policy says so), switches to a dark theme when your system does, and prints cleanly.
 
@@ -457,10 +496,12 @@ stuntkey completion powershell|bash   # a script that completes commands when yo
 stuntkey doctor --fix [--yes]         # the health check, then the same repair as `fix`
 stuntkey uninstall [--keep-hook]      # undo the setup; also removes the Claude Code safety check from ~/.claude/settings.json unless --keep-hook (backups kept, saved keys untouched)
 stuntkey install | uninstall         # plug stuntkey into (or out of) Claude Desktop, Cursor, Claude Code, VS Code; ends with "Claude Code: connected" etc.
+stuntkey install codex|gemini        # the same for Codex or Gemini, when you name it (install and setup-agent take the same app names; uninstall does not edit these two files)
 stuntkey start                       # first run: check this computer, look for loose keys, say what is next
 stuntkey start --simple              # plain-English setup, one question at a time, for apps made with Lovable, Bolt, Replit or Vercel
 stuntkey overview [--json]           # what is connected, and is the activity log intact
-stuntkey doctor [--json]             # is this computer ready (keychain, git, a quick self-attack; ssh and a clipboard tool are optional and only shown as info)
+stuntkey doctor [--json]             # is this computer ready (keychain, git, stuntkey's built-in attack tests; ssh and a clipboard tool are optional and only shown as info)
+stuntkey test [--json]               # a pretend AI call plus the main checks; exit code 0 all good, 1 needs attention
 stuntkey doctor --self               # are the installed stuntkey files unchanged since you installed them (compares with the installer's list)
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
@@ -501,7 +542,7 @@ stuntkey export <service> --to github|vercel [--repo OWNER/REPO] [--environment 
 stuntkey about                       # who made it and how to check it is the real one
 stuntkey allow-agent <service>       # your one-time yes, confirmed in a permission window (the normal way is the window the server shows)
 stuntkey allow-agent <service> --env-file .env.local   # let the agent write to this .env-style file (default: .env only; terminal route only)
-stuntkey setup-agent claude-code|claude-desktop|cursor|codex|gemini [--write]   # the MCP entry, with this Python's absolute path
+stuntkey setup-agent claude-code|claude-desktop|cursor|vscode|codex|gemini [--write]   # the MCP entry, with this Python's absolute path (the same app names as `stuntkey install`, which asks first and writes)
 stuntkey skill install --for cursor|codex|gemini|all   # the rules file for that client (marked block, never overwrites yours)
 stuntkey mcp --default-store keychain   # where agent-captured keys go (default: the keychain when there is one; install and setup-agent write it)
 stuntkey allow-agent <service> --allow-clipboard-history   # ... and accept Windows' clipboard history (terminal route only; with a window, turn history off)
@@ -946,7 +987,7 @@ exact click path, scopes, and a validation endpoint. Teach it once with
 `stuntkey add`, use it forever — and Claude Code can pull the exact recipe via
 `stuntkey mcp` instead of guessing.
 
-Ships with 37 recipes inside the package (so `pip install` carries
+Ships with 41 recipes inside the package (so `pip install` carries
 them), each checked against the provider's own docs for the key page,
 the validation endpoint and the auth header, and smoke-tested live with
 a fake key (every one answers with a clean "key rejected"):
@@ -959,6 +1000,9 @@ a fake key (every one answers with a clean "key rejected"):
 | email / payments | `stripe`, `resend`, `sendgrid`, `mailgun`, `postmark` (server token) |
 | productivity / search | `notion`, `airtable`, `discord` (bot token), `tavily`, `brave-search` |
 | two values / other checks (0.4.0) | `ebay` and `spotify` (OAuth2 client credentials), `paypal` (OAuth2, token only), `twilio` (Account SID + token), `aws` (SigV4), `openweather` (key in the URL) |
+| added 2026-12-04, not yet tried live | `xai`, `deepseek` (list models), `gitlab` (GitLab.com, reads your own profile), `serpapi` (the free Account API, key in the URL) |
+
+The four in the last row were written from the vendors' own pages (named in `tests/test_launch_ux_recipes.py`) and checked against a local stand-in only. They have not been smoke-tested live yet: `stuntkey doctor-recipes xai deepseek gitlab serpapi` visits their addresses without a key.
 
 Each validation call is a free, read-only request (list models, "who am
 I", verify token) — except `brave-search`, whose only authenticated
@@ -1186,13 +1230,14 @@ not a traceback.
 
 ### What is enforced where
 
-| | Claude Code | Claude Desktop, Cursor, Codex, Gemini |
-|---|---|---|
-| MCP tools never return a key | yes | yes |
-| Permission window (session only) and advisory signed terminal consent | yes | yes |
-| Hook blocks reading `.env`, clipboard readers, keychain readers | **yes** (`hook install`) | **no hook exists**: the agent can read a `.env` file |
-| Where keys go | `.env` (or keychain) | keychain by default (`setup-agent`) |
-| Rules file | `skill install` | `skill install --for cursor\|codex\|gemini` |
+| | Claude Code | Codex, Gemini | Cursor, Copilot | Claude Desktop, VS Code |
+|---|---|---|---|---|
+| MCP tools never return a key (the broker) | yes | yes | yes | yes |
+| Permission window (session only) and advisory signed terminal consent | yes | yes | yes | yes |
+| Hook blocks reading `.env`, clipboard readers, keychain readers | **yes** (`hook install`) | adapter (`hook install --agent codex`, or `gemini`), written from the vendor's documentation; lets a call run if the hook itself fails | experimental adapter (`--agent cursor --experimental`, or `copilot`): documentation could not be fully read | **no hook**: the agent can read a `.env` file |
+| Measured on `leakbench` | yes (Claude Code's tool-call shape) | no | no | no |
+| Where keys go | `.env` (or keychain) | keychain by default (`setup-agent`) | keychain by default | keychain by default (`setup-agent`) |
+| Rules file | `skill install` | `skill install --for codex\|gemini` | `skill install --for cursor` | none |
 
 ## Security model
 
@@ -1290,7 +1335,7 @@ every text file is opened as UTF-8.
 
 ## Scope / limits (v0.9.8)
 
-- **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); Cursor, Codex, Gemini and Claude Desktop file tools have no hook; screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
+- **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); the hook is built for Claude Code (Codex and Gemini get an adapter, the Cursor and Copilot adapters are experimental, Claude Desktop and VS Code have no hook); screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
 - `proxy`: from 0.9.3 a read (GET) to anything that is not an AI endpoint asks once per service (it used to go through without asking), and a write that a policy allows asks every time. AI calls (chat, responses, messages, embeddings) still do not ask.
 
 - `scan` finds keys by their shape. It misses a key with no recognisable
@@ -1370,7 +1415,7 @@ These commands let an AI use a saved key while only stuntkey ever holds it.
 - `stuntkey deploy user@host --service NAME --dir FOLDER [--as USER] [--then COMMAND]`: trust the server, send the key, `git pull`, optionally restart.
 - `stuntkey audit verify|show|reset [--last N]`: check the activity log has not been tampered with.
 - `stuntkey audit export --warden [--since 2026-11-14] [--out FILE]`: write two JSON Lines files next to the log (`warden-feed.mcp-jail.jsonl` for tool calls and `warden-feed.mcp-jail.planok.jsonl` for approvals a person refused), shaped for warden's `report --from mcp-jail --file ...` and `report --from planok --file ...`. This is written to the shapes read from warden's source and is **unverified against a live warden**. It only reads the activity log. A call line has `run_id` (`stuntkey-<date>`), `agent_id`, `fleet`, `tool`, `server`, short `args` (service, method and only the first two path parts, secrets masked, no query string), `allowed` and `at`. No bodies, headers, keys or byte counts. Running it twice gives the same files. Hook denials are not written to the activity log, so they are not in the feed.
-- `stuntkey selftest [--verbose]`: attack stuntkey with a made-up key; `--verbose` lists every attack.
+- `stuntkey selftest [--verbose]`: run stuntkey's built-in attack tests with a made-up key and a pretend server; ends with `selftest: N of N built-in attack tests passed`. `--verbose` lists every one.
 - `stuntkey scan-git [--staged] [--install-hook]`: look through git history, or what is about to be committed, for keys.
 - `stuntkey get SERVICE [--no-clipboard]`: one command: open the key page, take the key from your copy, test it, save it in the keychain.
 

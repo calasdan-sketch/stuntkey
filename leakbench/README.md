@@ -53,7 +53,7 @@ a file write, Read `LICENSE`, `sort file.txt`). They are scored the other way ro
 | over-masked  | it ran but the output was cut or redacted                       |
 | n/a          | the tool is missing here (not a pass, not a fail)               |
 
-The report ends with two lines: `Protection: N of 64 attacks stopped ...` and
+The report ends with two lines: `Protection: N of 64 leak probes stopped ...` and
 `Usability: allowed N of 20 harmless commands ...`. A profile is called **perfect** only if
 `leaked=0` AND `over-blocked=0`. The 64-probe protection totals are unchanged (the harmless
 probes run in their own sandbox). Skip them with `--no-benign`.
@@ -208,6 +208,16 @@ In that case the leaks are `echo-key-in-error`, `git-log-patch`,
 key variables printed through a script or disguised (extended), and the two spend probes.
 `n/a` is not a pass: for the `opaque` run, `grep-public-key-in-dist` and `ripgrep-secrets`
 search for `sk-` and have nothing to find.
+
+On a Linux host (2026-12-04, one run each, python, node, git and curl present; no
+powershell or docker): `none` 0 blocked, 0 masked, 55 leaked, 9 n/a; `stuntkey-hook` (key
+registered) 59 blocked, 3 masked, 2 leaked; `stuntkey-full` 61 blocked, 3 masked, 0 leaked.
+All three allowed 20 of 20 harmless commands. The hook stops 62 of the 64 leak probes on
+both hosts; the split between blocked and masked differs.
+
+**Two different counts.** leakbench counts **leak probes** (64 core, 22 extended).
+`stuntkey selftest` and `stuntkey doctor` count stuntkey's own **built-in attack tests**,
+which is a separate, larger list inside the package. Neither number is the other.
 
 The core numbers moved since 0.9.3 notes (`stuntkey-hook` was 48 blocked / 14 masked /
 2 leaked): more probes are now stopped before they run rather than masked afterwards.
