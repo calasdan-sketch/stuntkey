@@ -2,9 +2,14 @@
 
 Preferred: a real pop-up window from the operating system. It works even
 when the AI app has no terminal (Claude Desktop, Cursor), and a program
-cannot answer it by typing into a console. If no pop-up is possible we ask
-on the console device itself and require a random 4-digit code that is only
-shown on screen. If neither is possible the answer is NO.
+cannot answer it by typing into a console. If no pop-up is possible the
+answer is NO.
+
+A terminal is NOT proof of a person: a program with a shell can run stuntkey in
+a pseudo-terminal of its own, read what is shown there and type it back. So the
+old terminal question (a random 4-digit code shown on the console device) is
+asked only where the person turned it on themselves with `stuntkey headless on`
+(headless.py), for computers with no desktop, and it says it is the weaker way.
 
 Honest limit: a program running as you that can drive your screen
 (UI automation) could still click a pop-up. SECURITY.md says so.
@@ -206,18 +211,35 @@ def dialog(summary: str) -> bool | None:
                  'default button "No" with icon caution'],
                 env=env, timeout=timeout_seconds(), capture_output=True, text=True)
             return r.returncode == 0 and "button returned:Yes" in r.stdout
-        for names, argv in ((("zenity",), ["--question", "--no-markup",
-                                           "--title=stuntkey", "--text=" + msg]),
-                            (("kdialog",), ["--yesno", "<qt>" + _no_markup(msg) + "</qt>", "--title", "stuntkey"])):
-            exe = _tool(*[d + "/" + n for n in names for d in ("/usr/bin", "/bin")])
+        if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+            return None              # no desktop named: no window can open here
+        for name, argv in linux_window_commands(msg):
+            exe = _tool(*[d + "/" + name for d in ("/usr/bin", "/bin")])
             if exe:
-                return subprocess.run([exe] + argv, env=env, timeout=timeout_seconds(),
-                                      capture_output=True).returncode == 0
+                done = subprocess.run([exe] + argv, env=env, timeout=timeout_seconds(),
+                                      capture_output=True)
+                if done.returncode not in (0, 1, 5) and name == "zenity" \
+                        and b"default-cancel" in (done.stderr or b""):
+                    # a very old zenity without --default-cancel: ask without it
+                    done = subprocess.run([exe] + [a for a in argv if a != "--default-cancel"],
+                                          env=env, timeout=timeout_seconds(), capture_output=True)
+                return done.returncode == 0
     except subprocess.TimeoutExpired:
         return False                 # no answer in time means no
     except (OSError, subprocess.SubprocessError):
         return None
     return None
+
+
+def linux_window_commands(msg: str) -> list:
+    """(program, arguments) for the Linux pop-up, in the order tried. In both,
+    Enter or the space bar on a window that has just appeared means NO: zenity
+    gets --default-cancel, and kdialog's --warningyesno has No as its default
+    button (its plain --yesno has Yes)."""
+    return [("zenity", ["--question", "--no-markup", "--default-cancel",
+                        "--title=stuntkey", "--text=" + msg]),
+            ("kdialog", ["--warningyesno", "<qt>" + _no_markup(msg) + "</qt>",
+                         "--title", "stuntkey"])]
 
 
 def _no_markup(msg: str) -> str:
@@ -240,26 +262,75 @@ def _flush(inp) -> None:
         pass
 
 
-def console(summary: str) -> bool:
-    """Ask on the console device, with a code shown only on screen."""
-    dev_in, dev_out = (("CONIN$", "CONOUT$") if os.name == "nt"
-                       else ("/dev/tty", "/dev/tty"))
-    if _too_long(summary):
+NO_WINDOW_NO = (
+    "no window could be opened on this computer to ask you, so the answer is no. "
+    "Nothing was done. A question in a terminal is not accepted, because a program "
+    "can read a terminal and type the answer as easily as you can. If you use this "
+    "computer without a desktop (over SSH, on a server), you can accept that weaker "
+    "way yourself: run `stuntkey headless on` in your own terminal.")
+WEAKER_NOTE = ("(No window can be opened here, so you are asked in this terminal because you "
+               "turned that on with `stuntkey headless on`. This is weaker than a window: "
+               "any program running as you could type the code.)")
+
+
+def terminal_answers_on() -> bool:
+    """Did the person turn terminal answers on (`stuntkey headless on`)? False on
+    any doubt."""
+    try:
+        from . import headless
+        return headless.enabled()
+    except Exception:
         return False
-    code = "%04d" % random.SystemRandom().randrange(10000)
+
+
+def _console_devices() -> tuple:
+    return ("CONIN$", "CONOUT$") if os.name == "nt" else ("/dev/tty", "/dev/tty")
+
+
+def console_line(prompt: str) -> str | None:
+    """Show `prompt` on the console device itself and read one line typed
+    there (never standard input, which a pipe can feed). None when there is no
+    console."""
+    dev_in, dev_out = _console_devices()
     try:
         with open(dev_out, "w", encoding="utf-8") as out, \
                 open(dev_in, encoding="utf-8") as inp:
             _flush(inp)
-            out.write(f"\nstuntkey needs your permission:\n  {_safe(summary, SHOW_LIMIT)}\n"
-                      f"To allow, type {code} and press Enter (anything else = no): ")
+            out.write(prompt)
             out.flush()
-            return hmac.compare_digest(inp.readline().strip().encode("utf-8", "replace"), code.encode("ascii"))
+            return inp.readline()
     except OSError:
+        return None
+
+
+def _no_window_words() -> str:
+    if sys.platform.startswith("linux"):
+        return NO_WINDOW_NO + (" (On a Linux desktop the window needs `zenity` or `kdialog`: "
+                               "install one, for example `sudo apt install zenity`.)")
+    return NO_WINDOW_NO
+
+
+def console(summary: str, allowed=None) -> bool:
+    """Ask on the console device, with a code shown only on screen - ONLY where
+    the person turned terminal answers on (`stuntkey headless on`); otherwise
+    the answer is no, and the message says why and names that command."""
+    if _too_long(summary):
         return False
+    if not (terminal_answers_on if allowed is None else allowed)():
+        _say(_no_window_words())
+        return False
+    code = "%04d" % random.SystemRandom().randrange(10000)
+    typed = console_line(f"\nstuntkey needs your permission:\n  {_safe(summary, SHOW_LIMIT)}\n"
+                         f"{WEAKER_NOTE}\n"
+                         f"To allow, type {code} and press Enter (anything else = no): ")
+    if typed is None:
+        return False
+    return hmac.compare_digest(typed.strip().encode("utf-8", "replace"), code.encode("ascii"))
 
 
 def ask_person(summary: str) -> bool:
+    """Yes or no from the person: the window first. Where no window can be
+    opened: no - unless the person turned terminal answers on, then the code."""
     shown = dialog(summary)
     if shown is not None:
         return shown

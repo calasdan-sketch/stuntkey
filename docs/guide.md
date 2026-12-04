@@ -14,7 +14,7 @@
 ### The questions stuntkey asks, and why
 
 - **Removed:** the "Press Enter to save" step after a key is taken, and the 3-minute clipboard timeout that ended the run. A copy that comes late no longer fails: stuntkey shows a countdown line (in a window that cannot redraw, such as an AI's shell, it says so and prints one short line a minute instead; with no keyboard at all, `get` stops at once and says to use a normal terminal window), says "Nothing copied yet - that was round 1 of 3 ... starting round 2" and goes on by itself, 3 times 3 minutes in all, then asks for a hidden paste (or Ctrl-C to stop). This is safe because nothing new is trusted: only a key-shaped value is taken, it is sent only to the vendor's own address, nothing is saved unless the vendor accepts it, and Ctrl-C stops it at any time.
-- **Kept:** the typed `yes` when a recipe would send your key to a different company's domain or to a program on your own network (a poisoned recipe must not be able to harvest a key); the `[y/N]` before a key goes into a plain-text `.env` file because the keychain did not work; the `[y/N]` before `forget` and before `import` saves; and the operating-system permission windows (see the README), which are only for an AI agent's actions and which the agent cannot click. `get` itself never opens one: you are at the keyboard. For a site stuntkey has no recipe for (`stuntkey get example.com`), after copy-and-go it shows the first 3 characters and the length and you must type those 3 characters to save the key; just pressing Enter throws it away, and a window that cannot ask does not keep the key.
+- **Kept:** the typed `yes` when a recipe would send your key to a different company's domain or to a program on your own network (a poisoned recipe must not be able to harvest a key); the `[y/N]` before a key goes into a plain-text `.env` file because the keychain did not work; the `[y/N]` before `forget` and before `import` saves; and the operating-system permission windows (see the README), which are only for an AI agent's actions and which the agent cannot click. `get` for a built-in service never opens one: you are at the keyboard. One exception: a recipe made on this computer (`stuntkey get example.com`, `stuntkey add`) is approved by one yes in a permission window, because a typed yes can come from a program. For a site stuntkey has no recipe for (`stuntkey get example.com`), after copy-and-go it shows the first 3 characters and the length and you must type those 3 characters to save the key; just pressing Enter throws it away, and a window that cannot ask does not keep the key.
 - **Plain messages:** `stuntkey getx` says "I don't know 'getx'. Did you mean: stuntkey get?"; `stuntkey call github FETCH /user` says "FETCH is not a method I know. Use GET, POST, PUT, PATCH or DELETE."; `status` or `setup` in a folder with no `stuntkey.json` says "This folder has no stuntkey setup. Run `stuntkey setup` to set it up."; `run` or `forget` for a service with no key says "No key saved for github. Run `stuntkey get github`."; and a bad `--project-dir` names the folder and the reason.
 - **For scripts and tests only:** `stuntkey get <service> --key-from-stdin` reads the key (one line per value) from a pipe, so it never waits on a terminal. It is refused at a terminal, because there the clipboard flow is safer and the key would otherwise be typed into a shell history. A key in a script or a pipe can end up in logs: do not use it for real keys.
 
@@ -470,7 +470,8 @@ stuntkey explain [--since 7d]        # the last week in plain sentences, read fr
 stuntkey age [--warn 90]             # keys older than 90 days; STUNTKEY_AGE_WARN changes the number; counts only keys stuntkey saved or rotated; always exits 0
 stuntkey clean-env [--yes] [--dry-run] # remove plaintext key copies from .env once they are in the keychain; the old file is backed up privately under ~/.stuntkey/undo
 stuntkey status --fix [--yes]        # fix what status lists, asking first
-stuntkey resume [--yes]              # lift the kill switch; --yes skips the question only at a real terminal
+stuntkey resume [--yes]              # lift the kill switch; a permission window always asks (--yes no longer skips it)
+stuntkey headless on|off|status      # no desktop (SSH, a server)? let stuntkey ask in the terminal instead of a window. Weaker: a program running as you could answer. Off by default
 stuntkey scan --validate [--yes]     # also check if they still work (sends them; asks first)
 stuntkey scan --json | --sarif       # machine-readable reports
 stuntkey scan --fail-on live         # exit 1 only for keys that still work
@@ -498,7 +499,7 @@ stuntkey setup --file-store          # no OS keychain here: keep keys in an owne
 stuntkey status [--json] [--max-age DAYS] [--env-file FILE]   # where keys live, how old
 stuntkey export <service> --to github|vercel [--repo OWNER/REPO] [--environment NAME] [--overwrite] [--yes]
 stuntkey about                       # who made it and how to check it is the real one
-stuntkey allow-agent <service>       # your one-time yes (terminal route; the normal way is the window the server shows)
+stuntkey allow-agent <service>       # your one-time yes, confirmed in a permission window (the normal way is the window the server shows)
 stuntkey allow-agent <service> --env-file .env.local   # let the agent write to this .env-style file (default: .env only; terminal route only)
 stuntkey setup-agent claude-code|claude-desktop|cursor|codex|gemini [--write]   # the MCP entry, with this Python's absolute path
 stuntkey skill install --for cursor|codex|gemini|all   # the rules file for that client (marked block, never overwrites yours)
@@ -1134,7 +1135,10 @@ Rules that make this safe enough to allow:
   they are the authority and a file is never preferred over them; otherwise it is
   a 0600 file. Where the keychain is empty or absent, a file planted by a program
   that can write files is accepted on this route, and a program running as you
-  can still read that secret or fake a terminal, so this route proves little.
+  can still read that secret, so this route proves little. The command's own
+  yes is asked in a permission window; a typed "yes" in a terminal is no longer
+  accepted, because a program can type it. Where no window can be opened it is
+  refused unless you turned terminal answers on with `stuntkey headless on`.
   An agent that can edit your MCP client's config can also set
   `STUNTKEY_NO_WINDOW=1` for the server, so that switch is a convenience, not a lock. A file that does not verify counts as
   no consent. The hook's rules about these files (including wildcards such as

@@ -629,9 +629,13 @@ def _build_parser() -> argparse.ArgumentParser:
     rs = sub.choices.get("resume")
     if rs is not None:
         rs.add_argument("--yes", action="store_true",
-                        help="Skip the permission window, but only when you type this "
-                             "yourself in a terminal (from a script or an AI's shell a "
-                             "window still asks).")
+                        help="No longer skips the question: a permission window always "
+                             "asks (a terminal is not proof that you are the one typing).")
+    hl = sub.add_parser("headless", help="No desktop on this computer (SSH, a server)? Let "
+                                         "stuntkey ask in the terminal instead of a window.")
+    hl.add_argument("headless_cmd", nargs="?", choices=["on", "off", "status"], default="status",
+                    help="on: accept the weaker terminal question (you confirm it yourself). "
+                         "off: back to the safe setting. status: show which it is (default).")
     _trim_visible_help(p, sub)
     return p
 
@@ -753,12 +757,16 @@ def _cmd_add(recipes_dir: str | None) -> int:
     if recipe["validate"]["auth"]["type"] == "header":
         recipe["validate"]["auth"]["header"] = _prompt("header name")
     try:
-        from . import remote as _remote     # the person made it at a terminal: approved too
+        from . import remote as _remote     # approved by one yes in a permission window
         path, _approved = _remote.recipe_save_and_approve(recipe, recipes_dir)
     except recipes_mod.RecipeError as e:
         print(f"  recipe incomplete: {e}")
         return 1
     print(f"\n  ✓ recipe saved to {path}\n")
+    if not _approved and (recipes_dir is None or recipes_mod._is_user_dir(recipes_dir)):
+        print("  It is not approved yet, so stuntkey will not use it. When you are ready, run\n"
+              f"      stuntkey recipe approve {recipes_mod.printable(recipe['service'])}\n"
+              "  and answer yes in the permission window that opens.\n")
     return 0
 
 
@@ -1391,6 +1399,10 @@ def _main(argv: list[str] | None = None) -> int:
 
         from . import allowcmd
         return allowcmd.cmd_allow_agent(args, catalog)
+    if args.cmd == "headless":
+        from . import approve as approve_mod, headless, recipetrust
+        return headless.cmd_headless(args, approve_mod.dialog, approve_mod.console_line,
+                                     ai_tool=recipetrust.in_agent_context)
     if args.cmd == "about":
         from . import aboutcmd
         code = aboutcmd.cmd_about()

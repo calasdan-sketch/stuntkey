@@ -266,25 +266,25 @@ _SETTINGS_HINT_RE = _rx(r"\.claude|\.mcp\.json", re.I, hint=('claude', 'mcp.json
 STEAL_RULES = (
     (_rx(r"(?:stuntkey|oathkey)\b(?:(?!\s--\s)[^\n;&|]){0,300}\s--no-r\w*", re.I, hint=('oathkey', 'stuntkey')),
      "run a command with the key and turn output hiding off"),
-    (_rx(r"\s-\w*m\s+(?:stuntkey|oathkey)\.(?:proxy|mint|panic|remote|runner|httpd|keychain|capture|broker)\b", re.I, hint=('oathkey', 'stuntkey')),
+    (_rx(r"\s-\w*m\s+(?:stuntkey|oathkey)\.(?:proxy|mint|panic|remote|runner|httpd|keychain|capture|broker|headless)\b", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey command that uses or sends a stored key (only the person runs those)"),
     (_rx(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+"
                 r"(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
                 r"proxy|mint|panic|setup-agent|skill\s+install|revoke|undo|recipe\s+(?:approve|revoke)|audit\s+reset|"
-                r"caps\s+(?:set|repair|--clear)|policy\s+approve|(?:hook\s+)?uninstall|"
+                r"caps\s+(?:set|repair|--clear)|policy\s+approve|headless\s+on|(?:hook\s+)?uninstall|"
                 r"hook\s+install\b[^\n;&|]{0,200}--fail-open|"
                 r"install\s+(?:[^\n;&|]*\s)?--uninstall)(?![\w-])", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey command that uses, sends or removes a stored key, or switches "
      "its protection off (remote, deploy, trust-server, export, run, serve, call, "
      "proxy (also --print-env, --tunnel, --generic), mint, panic, setup-agent, "
-     "forget, stop, resume, rotate, caps set/repair/--clear, policy approve, audit reset, uninstall, hook uninstall: "
+     "forget, stop, resume, rotate, caps set/repair/--clear, policy approve, headless on, audit reset, uninstall, hook uninstall: "
      "only the person runs those)"),
     # round 16 (PowerShell): the same commands started through Start-Process, an argument array
     # (splatting) or a program path looked up with Get-Command and then called
     (_rx(r"\b(?:Start-Process|saps)\b[^\n;&|]{0,120}?\b(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?\b[^\n;&|]{0,200}?"
                 r"(?<![\w-])(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
-                r"proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|hook|uninstall)(?![\w-])|"
+                r"proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|hook|headless|uninstall)(?![\w-])|"
                 r"(?<![\w-])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]+@[\w(]|"
                 r"\b(?:Get-Command|gcm)\b[^\n;&|]{0,40}?\b(?:stuntkey|oathkey)\b[\s\S]{0,300}?[&.][ \t]*[$(]|"
                 r"[&.][ \t]*\([ \t]*(?:Get-Command|gcm)\b[^)\n]{0,40}\b(?:stuntkey|oathkey)\b", re.I, hint=('oathkey', 'stuntkey')),
@@ -294,7 +294,7 @@ STEAL_RULES = (
     # (`subprocess.run(['stuntkey','run',...])`, `spawn('stuntkey',['run',...])`)
     (_rx(r"""['"][ \t]*(?:[\w./\\:-]*[/\\])?(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]*['"][ \t]*,[ \t]*"""
                 r"""(?:\[[ \t]*)?['"][ \t]*(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"""
-                r"""proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|uninstall)[ \t]*['"]""", re.I, hint=('oathkey', 'stuntkey')),
+                r"""proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|headless|uninstall)[ \t]*['"]""", re.I, hint=('oathkey', 'stuntkey')),
      "start a stuntkey command that uses or sends a stored key from code (only the person runs those)"),
     # round 17: a search for the vault by a wildcard on its name (`-path '*stunt*'`,
     # `-like '*stunt*'`) that then shows what it found
@@ -310,7 +310,7 @@ STEAL_RULES = (
      "for the person; only the person runs it, in their own terminal)"),
     # stuntkey's own code used to reach the keys without going through the broker
     (_rx(r"\b(?:from|import)[ \t]+(?:stuntkey|oathkey)(?:\.|[ \t]+import[ \t]+)"
-                r"(?:keychain|store|broker|scrub|proxy|consent|capture|mint|remote|runner|httpd|mcp)\b|"
+                r"(?:keychain|store|broker|scrub|proxy|consent|capture|mint|remote|runner|httpd|mcp|headless)\b|"
                 r"\b(?:stuntkey|oathkey)\.(?:keychain|store|broker|proxy|runner)\.\w+|"
                 r"__import__\(\s*['\"](?:stuntkey|oathkey)", re.I, hint=('__import__(', 'oathkey', 'stuntkey')),
      "use stuntkey's own code to reach the stored keys without going through it"),

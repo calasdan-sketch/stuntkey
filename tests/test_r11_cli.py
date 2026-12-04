@@ -135,6 +135,7 @@ class GetForSitesWithoutARecipe(unittest.TestCase):
         # this test plays that person (no real terminal here) and answers y
         with memory_keychain(), in_empty_dir(), \
                 mock.patch("stuntkey.recipetrust._refusal", return_value=None), \
+                mock.patch("stuntkey.approve.ask_person", lambda q: True), \
                 mock.patch("builtins.input", return_value="y"):
             code, out, err = run(["get", "example.com", "--key-from-stdin"], stdin=FAKE + "\n")
             self.assertEqual(code, 0, out + err)
