@@ -403,6 +403,7 @@ class Routes(_Proxy):
                                      "OPENROUTER_API_KEY"], generic=True)
         out = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True,
                              text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, (out.stderr or "")[-600:])      # say why when the child did not start
         seen = json.loads(out.stdout)
         self.assertNotIn(KEY, out.stdout)
         self.assertEqual(seen["GOOGLE_API_KEY"], tokens["google-gemini"])
