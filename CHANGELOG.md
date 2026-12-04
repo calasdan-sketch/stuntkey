@@ -2,7 +2,7 @@
 
 ## 0.9.8 - 2026-11-30
 
-Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet published. Tested on Linux (Python 3.13); the Windows and macOS checks listed at the end are still to do on a real machine.
+Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet published. Tested: the full suite on Linux with Python 3.10, 3.11, 3.12, 3.13 and 3.14 (no failures), and on Windows 11 with Python 3.10, 3.11, 3.12 and 3.14 (no failures; 154 POSIX-only tests are skipped there, and 8 symlink tests skip unless Windows Developer Mode is on). Also a clean install of the built wheel, the one-file `.pyz` (including a tampered unpacked copy), the Windows Credential Manager with real entries, the Windows permission window (opens in front, No is the default, times out to No) and a real zenity window on Linux (Enter answers No). Not tested on macOS.
 
 **Security**
 - Windows: a service with two values (AWS, Twilio, PayPal, eBay, Spotify) now keeps both. Before, the second value was saved over the first and both names read back the same value. Each value now has its own entry (`stuntkey:<service>/<NAME>`). Keys saved by older versions still work and are moved over the first time they are read. If one was already lost, stuntkey says which one to save again.
@@ -24,6 +24,7 @@ Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet publ
 - `install` and `setup-agent` accept the same six apps: claude-code, claude-desktop, cursor, vscode, codex, gemini.
 
 **Fixed**
+- Windows: the hook looked in the wrong folder after `cd C:\project`, `cd C:/project`, `cd /c/project` (Git Bash) or `cd ..`, so it missed the project's `.env` and let `cd C:\project && cat .e$(foo)nv` through. It now works folder names out with Windows rules (`tests/test_launch_windows_paths.py`, and checked through the real hook on a Windows PC).
 - Every command crashed on start ("conflicting subparser: hook") on Python 3.11.18, 3.12.3 and 3.13.18. Fixed.
 - `status` no longer ends with code 0 when it says NOT PROTECTED. `status`, `test`, `doctor`, `selftest` and `verify` share one table: 0 fine (or only things to look at), 1 something to fix, 2 wrong usage.
 - The counts are named the same way everywhere: "built-in attack tests" (selftest, counted from the code) and "64 leak probes" (leakbench). SECURITY.md and the review brief now give the same hook scores, each with its machine and date.
@@ -35,7 +36,7 @@ Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet publ
 - OpenAI chat calls with no size limit of their own do not get one added.
 - Mistral and OpenRouter have no `proxy` route of their own (their SDKs read no address setting); use `--generic` or `--map`.
 - Not added, because no check address could be confirmed from the vendor's page: Slack, Exa, HubSpot, Shopify, Firebase, Supabase service-role key.
-- Still to check on a real machine: the Windows Credential Manager move with real saved keys; the `headless on` window on Windows and macOS; real zenity and kdialog default buttons; Windows certificate store loading; macOS `security -i` with quotes and backslashes.
+- Still to check on a real machine: macOS (the keychain with quotes and backslashes, the permission window, `headless on`); a real kdialog window; Windows certificate store loading with a company root certificate; the whole `headless on` flow with a person clicking Yes. Checked and no longer open: the Windows Credential Manager with real entries, the Windows window (default No, closes itself to No), and real zenity (Enter answers No).
 
 Round 21 (same 0.9.8), 2026-12-01.
 
