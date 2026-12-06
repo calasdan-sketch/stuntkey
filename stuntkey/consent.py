@@ -165,8 +165,13 @@ def harden_acl(path: str, run=subprocess.run) -> bool:
         if not os.path.isfile(icacls):
             return False
         flags = "(OI)(CI)F" if os.path.isdir(path) else "F"
+        # An elevated (administrator) session makes new folders with Administrators already on the
+        # list; /inheritance:r keeps what was written on the folder itself, so take the broad
+        # groups off by name after granting the two that stay.
         done = run([icacls, path, "/inheritance:r", "/grant:r", f"*{sid}:{flags}",
-                    "/grant:r", f"*{SYSTEM_SID}:{flags}"],
+                    "/grant:r", f"*{SYSTEM_SID}:{flags}",
+                    "/remove:g", "*S-1-5-32-544", "/remove:g", "*S-1-5-32-545",
+                    "/remove:g", "*S-1-1-0", "/remove:g", "*S-1-5-11"],
                    capture_output=True, timeout=20, env={"SystemRoot": root, "PATH": os.path.join(root, "System32")},
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if done.returncode == 0:

@@ -160,6 +160,26 @@ def restore_env(snap: dict) -> None:
     os.environ.update(snap)
 
 
+def _drop_orphaned_state() -> None:
+    """Signed records with no signing key are leftovers: an earlier test signed them with a test
+    keychain (STUNTKEY_KEYCHAIN=memory) and the variable went back afterwards, so the shared test
+    home holds files that nothing can check any more. Whether that happens depends on the order
+    tests ran in (set order changes from run to run), and it showed on the first GitHub runs as
+    "cannot reach the secret that signs its spending records". Every test starts from a home
+    that has either a key or no records."""
+    import shutil
+    home = os.environ.get("STUNTKEY_TEST_HOME")
+    if not home:
+        return
+    folder = os.path.join(home, ".stuntkey")
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    if not any(n.startswith("integrity-") and n.endswith(".key") for n in names):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def _restore_after_each_test() -> None:
     """tests/conftest.py does this per test under pytest. Under `python -m unittest discover`
     (the CI way) there is no conftest, so one test's `STUNTKEY_KEYCHAIN=memory` would reach
@@ -170,6 +190,7 @@ def _restore_after_each_test() -> None:
     original = unittest.TestCase.run
 
     def run(self, result=None):
+        _drop_orphaned_state()
         snap = snapshot_env()
         try:
             return original(self, result)

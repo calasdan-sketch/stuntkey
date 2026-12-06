@@ -1344,7 +1344,11 @@ def decide_mcp_paths(payload) -> str | None:
             continue
         s = raw
         if s[:5].lower() == "file:":
-            s = re.sub(r"^//[^/]*", "", urlparse.unquote(s[5:]))
+            s = urlparse.unquote(s[5:])
+            if re.match(r"^//[A-Za-z]:[/\\]", s):          # file://C:\x or file://C:/x: a drive, not a host
+                s = s[2:]
+            else:
+                s = re.sub(r"^//[^/\\]*", "", s)
             if re.match(r"^/[A-Za-z]:[/\\]", s):
                 s = s[1:]
         for v in {s, expand_short_names(s), *_real_paths(s, _payload_cwd(payload))}:

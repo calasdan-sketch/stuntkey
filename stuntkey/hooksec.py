@@ -655,9 +655,20 @@ def _real(p: str, cwd: str) -> str | None:
     return out
 
 
+def _on_cwd_drive(p: str, cwd, windows=None) -> str:
+    """On Windows `/` or `\\x` (no drive letter) means the drive of the folder the command
+    runs in. Python 3.10 to 3.12 call such a path absolute and resolve it against the hook's
+    own folder, which can be on another drive, so `grep -r key /` looked at the wrong drive."""
+    if not _is_windows(windows) or not p or p[0] not in "/\\" or p[:2] in ("//", "\\\\"):
+        return p
+    drive = ntpath.splitdrive(cwd or "")[0]
+    return drive + p if drive else p
+
+
 def _real_uncached(p: str, cwd: str) -> str | None:
     try:
         p = os.path.expandvars(os.path.expanduser(p))
+        p = _on_cwd_drive(p, cwd)
         if not os.path.isabs(p):
             p = os.path.join(cwd or os.getcwd(), p)
         return os.path.normcase(os.path.realpath(p))
