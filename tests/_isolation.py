@@ -196,6 +196,7 @@ def _restore_after_each_test() -> None:
             return original(self, result)
         finally:
             restore_env(snap)
+            _name_the_test_that_broke_the_shared_home(self)
     run._stuntkey_env_guard = True
     unittest.TestCase.run = run
 
