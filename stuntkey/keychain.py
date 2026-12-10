@@ -578,8 +578,11 @@ def _integrity_in_file(directory: str, create: bool, store_mod,
         got = _read()               # another process may have made it meanwhile
         if got:
             return got
-        store_mod.write_private(path, secrets.token_hex(32) + "\n")
-    return _read()
+        fresh = secrets.token_hex(32)
+        store_mod.write_private(path, fresh + "\n")
+    # not read back: on Windows a scanner may hold the new file for a moment, and a
+    # failure here would leave a saved key that the caller believes was not saved
+    return bytes.fromhex(fresh)
 
 
 def sign(key: bytes, data: bytes) -> str:

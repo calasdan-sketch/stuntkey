@@ -192,7 +192,8 @@ def _put(path: str, doc: dict, key=None, kind: str = "") -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f)
-    os.replace(tmp, path)
+    from . import store
+    store._replace(tmp, path)       # retried briefly on Windows (a reader or scanner)
 
 
 def _load(path: str):
@@ -289,6 +290,13 @@ def _trust(home: str, person: bool = False):
             raise BrokerError(BUSY, 5)
         _forget_miss(home)
         key, where = _key_info(home, create=True)
+        if key is None:
+            # Saving can report a failure after the secret was in fact kept (Windows:
+            # a scanner holds the new file for a moment). Look once more, still under
+            # the lock: a secret left with no signed state beside it reads as
+            # tampering on every later call.
+            _forget_miss(home)
+            key, where = _key_info(home)
         if key is None:
             return None
         if not os.path.lexists(state_path(home)):

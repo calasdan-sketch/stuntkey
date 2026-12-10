@@ -7,6 +7,7 @@ import threading
 import unittest
 from urllib.parse import quote
 
+import _isolation  # noqa: F401  (a throwaway home, also when this file runs alone)
 from stuntkey import approve, broker, clients, gitscan as scan, recipes
 
 KEY = "wJalr" + "XUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"      # has / and +

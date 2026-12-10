@@ -9,6 +9,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
+import _isolation  # noqa: E402,F401  (a throwaway home, also when this file runs alone)
 from leakbench import sandbox  # noqa: E402
 
 

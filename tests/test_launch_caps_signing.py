@@ -92,6 +92,36 @@ class NewInstallIsSigned(_Home):
                     self.assertNotIn(key, f.read(), name)
 
 
+class AHiccupWhileTheSecretIsMadeDoesNotStopStuntkey(_Home):
+    """The secret is saved first and the signed state second. If saving the secret
+    "failed" after the secret was in fact kept (Windows: a scanner holds the new file
+    for a moment), the next call found a secret with no signed state beside it, which
+    reads as tampering: no calls until a person allows them again. Seen as 29 failed
+    tests on a GitHub Windows runner, 2026-12-10."""
+
+    def test_the_folder_still_works_on_the_next_call(self):
+        real = caps._key_info
+        hiccups = []
+
+        def flaky(home, create=False):
+            got = real(home, create=create)
+            if create and not hiccups:
+                hiccups.append(1)
+                return None, "unavailable"      # kept, but reported as not saved
+            return got
+        with mock.patch.object(caps, "_key_info", flaky):
+            caps.begin(self.home, "openai", 0)
+        self.assertEqual(hiccups, [1])
+        caps.begin(self.home, "openai", 1)       # used to raise: "treating itself as stopped"
+        key = caps._key_info(self.home)[0]
+        self.assertEqual(caps._read_state(self.home, key)["stopped"], False)
+
+    def test_a_missing_state_beside_an_old_secret_is_still_refused(self):
+        caps.begin(self.home, "openai", 0)
+        os.remove(caps.state_path(self.home))    # what tampering looks like: not forgiven
+        self.assertIn("signed note", self.refused())
+
+
 class UsageTamper(_Home):
     def setUp(self):
         super().setUp()
