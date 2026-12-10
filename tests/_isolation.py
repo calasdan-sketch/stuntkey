@@ -180,6 +180,38 @@ def _drop_orphaned_state() -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
+_BROKEN_BY: list = []
+
+
+def _name_the_test_that_broke_the_shared_home(test) -> None:
+    """Say once, on stderr, which test left the shared test home with a signing secret but
+    no signed state that checks. Every later test that makes a call from that home is then
+    refused ("treating itself as stopped"), which showed on GitHub's Windows runners on
+    2026-12-10 without saying where it began. Looks only; never raises."""
+    if _BROKEN_BY or "stuntkey.caps" not in sys.modules or "stuntkey.remote" not in sys.modules:
+        return
+    try:
+        caps = sys.modules["stuntkey.caps"]
+        folder = sys.modules["stuntkey.remote"].home_dir()
+        if not os.path.realpath(folder).startswith(os.path.realpath(FAKE_HOME)):
+            return
+        signer, where = caps._key_info(folder)
+        if signer is None:
+            return
+        state = caps._read_state(folder, signer)
+        if isinstance(state, dict):
+            return
+        _BROKEN_BY.append(test.id())
+        sys.stderr.write(
+            "\n[isolation] shared test home broken after %s: signer from %s, length %d, state %s, "
+            "state file %s\n" % (test.id(), where, len(signer),
+                                 "missing" if state is None else "does not check",
+                                 "there" if os.path.exists(caps.state_path(folder)) else "not there"))
+    except Exception as e:
+        sys.stderr.write("\n[isolation] could not check the shared test home: %r\n" % (e,))
+        _BROKEN_BY.append("unknown")
+
+
 def _restore_after_each_test() -> None:
     """tests/conftest.py does this per test under pytest. Under `python -m unittest discover`
     (the CI way) there is no conftest, so one test's `STUNTKEY_KEYCHAIN=memory` would reach
