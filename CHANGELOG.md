@@ -2,6 +2,15 @@
 
 ## 0.9.8 - 2026-11-30
 
+Phase A, install without Python and start-up speed (same 0.9.8), 2026-12-10. Local only, not yet published. Tested: the full suite on Windows 11 with Python 3.12; the stand-alone program built and tried on Windows 11 and in a Linux x64 container. macOS and Linux arm64 builds are not tried yet.
+
+- New stand-alone program that needs no Python: `packaging/binary/build.py` builds it for the computer it runs on, starts it, runs its `selftest`, and packs one folder into `stuntkey-<version>-<os>-<cpu>.zip` or `.tar.gz`. The release workflow builds five (macOS arm64 and x64, Linux x64 and arm64, Windows x64) and adds them to the GitHub release, `SHA256SUMS` and the attestation. They are not code-signed. `pip`, `pipx` and `stuntkey.pyz` are unchanged.
+- New Homebrew formula and Scoop manifest (templates in `packaging/homebrew` and `packaging/scoop`). `packaging/make_release.py --from-sums SHA256SUMS` fills copies of both, and of the winget manifest, from a release. Neither has been run by Homebrew or Scoop yet, and their repositories do not exist yet.
+- winget: the manifest now installs the stand-alone Windows zip. The old one pointed at a `.cmd` launcher, which `winget validate` refuses; the new one passes `winget validate`. A real `winget install` is not tried (there is no release to download).
+- The stand-alone program writes itself (not `python -m stuntkey`) into app settings, the Claude Code hook and the git hook. Under Homebrew it writes the link in `bin`, so the hook keeps working after an upgrade.
+- Faster start. `status` asked the other `stuntkey` on PATH for its version on every run; it now asks once a day and again when that program changes. `status` reads the keychain once per run. The network libraries load only when a call is sent. Measured on one Windows 11 PC, 30 runs, p50: `status` 394 ms to 246 ms from a pip install and 180 ms stand-alone; hook check 132 ms from pip, 110 ms stand-alone. The goals of 150 ms and 50 ms are not met on Windows; Python alone takes about 50 ms to start there. Table and method: `docs/packaging.md`.
+- `scripts/bench_startup.py` prints p50, p95 and a first-run figure, takes `--exe` and `--json`, and gives the hook a real command to check.
+
 Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet published. Tested: the full suite on Linux with Python 3.10, 3.11, 3.12, 3.13 and 3.14 (no failures), and on Windows 11 with Python 3.10, 3.11, 3.12 and 3.14 (no failures; 154 POSIX-only tests are skipped there, and 8 symlink tests skip unless Windows Developer Mode is on). Also a clean install of the built wheel, the one-file `.pyz` (including a tampered unpacked copy), the Windows Credential Manager with real entries, the Windows permission window (opens in front, No is the default, times out to No) and a real zenity window on Linux (Enter answers No). Not tested on macOS.
 
 **Security**

@@ -4,19 +4,19 @@ PackageIdentifier: Calas.StuntKey
 PackageVersion: 0.9.8
 InstallerType: zip
 NestedInstallerType: portable
+# The stand-alone program (packaging/binary/build.py): needs no Python.
+# winget does not accept a .cmd here (`winget validate`: "The file type of the
+# referenced file is not allowed"), which the older Python-based zip used.
 NestedInstallerFiles:
-- RelativeFilePath: stuntkey.cmd
-# The folder goes on PATH, so `stuntkey` finds stuntkey.cmd. A symlinked alias
-# is not used: winget names a .cmd link "stuntkey.exe" (winget-cli #3807).
+- RelativeFilePath: stuntkey\stuntkey.exe
+# The folder goes on PATH instead of a link to the .exe: the program needs the
+# _internal folder that sits beside it.
 ArchiveBinariesDependOnPath: true
-Dependencies:
-  PackageDependencies:
-  - PackageIdentifier: Python.Python.3.12
 Installers:
-- Architecture: neutral
-  InstallerUrl: https://github.com/calasdan-sketch/stuntkey/releases/download/v0.9.8/stuntkey-0.9.8-windows.zip
-  # PLACEHOLDER ON PURPOSE: the real hash exists only once the release zip is built and uploaded.
-  # `python packaging/make_release.py` writes a filled COPY; never submit this committed file as it is.
+- Architecture: x64
+  InstallerUrl: https://github.com/calasdan-sketch/stuntkey/releases/download/v0.9.8/stuntkey-0.9.8-windows-x64.zip
+  # PLACEHOLDER ON PURPOSE: the real hash exists only once the release workflow has built the zip.
+  # `python packaging/make_release.py --from-sums SHA256SUMS` writes a filled COPY; never submit this committed file as it is.
   InstallerSha256: REPLACE_WITH_THE_SHA256_OF_THE_ZIP_FROM_SHA256SUMS
 ManifestType: installer
 ManifestVersion: 1.10.0

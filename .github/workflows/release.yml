@@ -6,7 +6,9 @@ name: release
 # After PyPI, the same files get a build-provenance attestation (check one with
 # `gh attestation verify <file> --repo calasdan-sketch/stuntkey`) and go on a
 # GitHub release with a SHA256SUMS file, with stuntkey.pyz (runs on any
-# Python 3.10+) and the Windows portable zip that winget installs.
+# Python 3.10+), the Windows portable zip that winget installs, and the
+# stand-alone program for macOS, Linux and Windows (needs no Python) that
+# Homebrew and Scoop install.
 #
 # A release only goes out when ALL of these hold: the tag matches the version
 # in pyproject.toml; the tagged commit is on main (a tag pushed from a side
@@ -94,8 +96,14 @@ jobs:
           name: standalone
           path: standalone/
 
-  publish:
+  # The stand-alone program for each operating system: see binaries.yml. One
+  # failed build stops the release before anything is published.
+  binaries:
     needs: [test, build]
+    uses: ./.github/workflows/binaries.yml
+
+  publish:
+    needs: [test, build, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -124,6 +132,11 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: standalone
+          path: dist/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
           path: dist/
       - name: Write SHA256SUMS
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS

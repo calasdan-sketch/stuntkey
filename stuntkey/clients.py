@@ -53,15 +53,37 @@ def server_entry(keychain_ok: bool | None = None) -> dict:
 def self_args() -> list[str]:
     """What follows `python` to start this stuntkey again: `-m stuntkey`, or the
     path of the stuntkey.pyz it runs from (set by the .pyz's own __main__)."""
+    if frozen():
+        return []                   # the stand-alone program: sys.executable IS stuntkey
     pyz = getattr(sys.modules.get("stuntkey"), "PYZ", None)
     return [pyz] if pyz else ["-m", "stuntkey"]
+
+
+def frozen() -> bool:
+    """True in the stand-alone program (built with PyInstaller): there is no
+    separate Python to start, sys.executable is stuntkey itself."""
+    return bool(getattr(sys, "frozen", False))
 
 
 def python_flags() -> list[str]:
     """Do not put the current folder on Python's path: otherwise a file named
     like a standard module, dropped into a project, would run in our place.
-    -P does exactly that on 3.11+; -I is the older, stricter equivalent."""
+    -P does exactly that on 3.11+; -I is the older, stricter equivalent.
+    None in the stand-alone program, which takes no Python flags."""
+    if frozen():
+        return []
     return ["-P"] if sys.version_info >= (3, 11) else ["-I"]
+
+
+def python_exe() -> str:
+    """A Python to start a small practice program with (the demos in
+    `connect --try` and `verify`). Normally the one running us. The stand-alone
+    program has none of its own, so it uses a Python found on this computer;
+    with none, the caller's "could not start" path says so."""
+    if not frozen():
+        return sys.executable
+    import shutil
+    return shutil.which("python3") or shutil.which("python") or sys.executable
 
 
 def targets(env=None, home=None, cwd=None) -> dict:

@@ -3078,12 +3078,32 @@ def console_script() -> str | None:
     return None
 
 
+def _frozen_program(which=None) -> str:
+    """Full path to write into settings for the stand-alone program. A package
+    manager keeps each version in its own folder and a link to the current one
+    on PATH (Homebrew: bin/stuntkey -> Cellar/stuntkey/<version>/...). Writing
+    the versioned path would leave the hook pointing at nothing after an
+    upgrade, so when the `stuntkey` on PATH is a link to this very program,
+    that link's full path is written instead. Never one in the current folder."""
+    me = os.path.abspath(sys.executable)
+    found = (which or shutil.which)("stuntkey")
+    try:
+        if (found and not _in_current_folder(found)
+                and os.path.realpath(found) == os.path.realpath(me)):
+            return os.path.abspath(found)
+    except OSError:
+        pass
+    return me
+
+
 def hook_argv() -> list[str]:
     """The program and arguments Claude Code will start: the installed program
     by its full path, so nothing is looked up on a search path an agent could
     change; or, where there is no such program, this Python in isolated mode
     (-I: ignores the current folder and PYTHON* variables)."""
     from . import clients
+    if clients.frozen():            # the stand-alone program starts itself, by full path
+        return [_frozen_program(), "hook", "check"]
     me = clients.self_args()        # ["-m", "stuntkey"], or [path of stuntkey.pyz]
     script = console_script() if me[0] == "-m" else None
     if script:

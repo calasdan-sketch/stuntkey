@@ -428,7 +428,9 @@ def install_hook(repo: str = ".", kind: str = "pre-commit") -> str:
     if any(c in a for a in (py, *me) for c in '"$`'):
         raise OSError("the Python path has a character that is unsafe in a hook")
     me = f'"{me[0]}"' if len(me) == 1 else " ".join(me)     # the .pyz path, quoted
-    _flag = "-P" if _sys.version_info >= (3, 11) else "-I"
+    _flag = " ".join(clients.python_flags()) or ("-P" if _sys.version_info >= (3, 11) else "-I")
+    if clients.frozen():            # the stand-alone program: no Python flag, no -m stuntkey
+        _flag = me = ""
     if kind == "pre-commit":
         body = (f"#!/bin/sh\n{HOOK_MARK}\n"
                 f"# blocks the commit if a key is staged, and if the scanner itself fails\n"

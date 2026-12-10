@@ -16,24 +16,28 @@ import contextlib
 import functools
 import hashlib
 import hmac
-import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
-import ssl
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
-from . import validate as _v
+from ._lazy import LazyModule as _LazyModule
 from .brokererror import BrokerError  # noqa: F401  (defined in brokererror.py: re-exported)
 from .scrub import Scrubber, loosely_contains, scrub_text
+
+# Loaded the first time a call goes out. `status` and the Claude Code hook use
+# only the activity log from this module, and these cost them about 45 ms.
+_v = _LazyModule("stuntkey.validate")
+ssl = _LazyModule("ssl")
+_httpclient = _LazyModule("http.client")
+_urlrequest = _LazyModule("urllib.request")
+_urlerror = _LazyModule("urllib.error")
 
 MAX_BODY_OUT = 1_000_000      # most we read back
 RETURN_CAP = 24_000           # default most the MCP call_api hands to the AI
@@ -283,19 +287,33 @@ def tls_context(fresh: bool = False):
         return ctx
 
 
-class _Pinned(http.client.HTTPSConnection):
-    """Connect to the IP we already checked, but verify the certificate for
-    the real name (so DNS cannot change its answer between check and use)."""
+@functools.lru_cache(maxsize=1)
+def _pinned():
+    """The _Pinned connection class, made on first use so that importing this
+    module does not load http.client. `broker._Pinned` still works (see
+    __getattr__ below)."""
 
-    def __init__(self, host, ip=None, **kw):
-        if kw.get("context") is None:
-            kw["context"] = tls_context()
-        super().__init__(host, **kw)
-        self._ip = ip
+    class _Pinned(_httpclient.HTTPSConnection):
+        """Connect to the IP we already checked, but verify the certificate for
+        the real name (so DNS cannot change its answer between check and use)."""
 
-    def connect(self):
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        def __init__(self, host, ip=None, **kw):
+            if kw.get("context") is None:
+                kw["context"] = tls_context()
+            super().__init__(host, **kw)
+            self._ip = ip
+
+        def connect(self):
+            sock = socket.create_connection((self._ip, self.port), self.timeout)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+    return _Pinned
+
+
+def __getattr__(name: str):
+    if name == "_Pinned":
+        return _pinned()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _dropped_connection(exc) -> bool:
@@ -303,7 +321,7 @@ def _dropped_connection(exc) -> bool:
     without a reply)? Only then is a second try of a READ worth making: a
     timeout may mean a slow server, and a certificate problem will not mend."""
     reason = getattr(exc, "reason", exc)
-    return isinstance(reason, (ConnectionError, http.client.RemoteDisconnected)) and not isinstance(
+    return isinstance(reason, (ConnectionError, _httpclient.RemoteDisconnected)) and not isinstance(
         reason, ssl.SSLError)
 
 
@@ -329,27 +347,27 @@ def _net_words(exc) -> str:
     return "network error talking to the API"
 
 
-def _real_send(req: urllib.request.Request, ip: str, timeout: float):
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
+def _real_send(req: _urlrequest.Request, ip: str, timeout: float):
+    class NoRedirect(_urlrequest.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
             return None
 
-    class Pin(urllib.request.HTTPSHandler):
+    class Pin(_urlrequest.HTTPSHandler):
         def https_open(self, r):
-            return self.do_open(functools.partial(_Pinned, ip=ip), r)
+            return self.do_open(functools.partial(_pinned(), ip=ip), r)
 
     # ProxyHandler({}) ignores HTTP(S)_PROXY: a proxy would defeat the pin
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+    opener = _urlrequest.build_opener(_urlrequest.ProxyHandler({}),
                                          Pin(), NoRedirect())
     attempts = 2 if req.get_method() in READ_METHODS else 1     # never retry a write
     for attempt in range(attempts):
         try:
             resp = opener.open(req, timeout=timeout)
             break
-        except urllib.error.HTTPError as e:
+        except _urlerror.HTTPError as e:
             resp = e
             break
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        except (_urlerror.URLError, OSError, _httpclient.HTTPException) as e:
             if attempt + 1 < attempts and _dropped_connection(e):
                 time.sleep(0.5)
                 continue
@@ -370,11 +388,11 @@ def open_stream(host: str, ip: str, method: str, target: str, headers: dict,
     is for tests only."""
     attempts = 2 if method in READ_METHODS else 1          # never retry a write
     for attempt in range(attempts):
-        conn = (connect or functools.partial(_Pinned, ip=ip))(host, timeout=timeout)
+        conn = (connect or functools.partial(_pinned(), ip=ip))(host, timeout=timeout)
         try:
             conn.request(method, target, body=body, headers=headers)
             return conn, conn.getresponse()
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, _httpclient.HTTPException) as e:
             conn.close()
             if attempt + 1 < attempts and _dropped_connection(e):
                 time.sleep(0.5)
