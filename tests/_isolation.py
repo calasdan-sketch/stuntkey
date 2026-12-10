@@ -106,7 +106,10 @@ def clean_source_copy(src: str | None = None, use_git: bool = True) -> str:
 
 
 def _cleanup() -> None:
-    for d in _TEMP_DIRS + [FAKE_HOME]:
+    # Only the process that MADE the shared home removes it. A helper process (a
+    # multiprocessing worker, a child `python`) imports this module too and was handed the
+    # home in STUNTKEY_TEST_HOME: it must leave it for the parent, which is still using it.
+    for d in _TEMP_DIRS + ([FAKE_HOME] if _MADE_THE_HOME else []):
         try:
             rmtree(d)
         except OSError:
@@ -237,6 +240,7 @@ _restore_after_each_test()
 scrub_env()
 
 _TEMP_DIRS: list = []
+_MADE_THE_HOME = not os.environ.get("STUNTKEY_TEST_HOME")
 FAKE_HOME = os.environ.get("STUNTKEY_TEST_HOME") or tempfile.mkdtemp(prefix="seh")
 for _var in ENV_VARS:
     os.environ[_var] = FAKE_HOME
