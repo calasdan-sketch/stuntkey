@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 
@@ -37,6 +38,14 @@ def _run(tmp_path, command=("git", "pull"), **kw):
     kw.setdefault("isatty", True)
     kw.setdefault("ask", lambda _q: "y")
     kw.setdefault("window", lambda *_a: None)          # no pop-up in tests: ask on the terminal
+    # launch review: the terminal is asked only where the person turned that on
+    # (`stuntkey headless on`); these tests play such a computer
+    from unittest import mock
+    with mock.patch("stuntkey.approve.terminal_answers_on", lambda: True):
+        return _run_remote(tmp_path, command, seen, runner, kw)
+
+
+def _run_remote(tmp_path, command, seen, runner, kw):
     kw.setdefault("scan", lambda *_a: (None, None))     # no ssh-keyscan either
     code = remote.run_remote(GITHUB, "root@203.0.113.7", list(command),
                              env_file=_env(tmp_path), runner=runner,
@@ -149,8 +158,11 @@ def test_script_really_exports_token_and_scoped_git_header():
     script = remote.build_script(
         GITHUB, ["sh", "-c",
                  'echo "$GITHUB_TOKEN|$GIT_CONFIG_COUNT|$GIT_CONFIG_KEY_0|$GIT_CONFIG_VALUE_0"'])
+    # the script appends to any GIT_CONFIG_* the caller already has (by design), so the
+    # expected "count == 1" only holds when the test's own environment has none
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
     out = subprocess.run(["sh", "-c", script], input=(TOKEN + "\n").encode(),
-                         capture_output=True).stdout.decode().strip()
+                         capture_output=True, env=clean).stdout.decode().strip()
     tok, count, key, header = out.split("|")
     assert tok == TOKEN and count == "1"
     assert key == "http.https://github.com/.extraHeader"

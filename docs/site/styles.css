@@ -1,7 +1,10 @@
 /* StuntKey by Calas Automations - shared brand styles.
    Same family as calasautomations.com (calas-ui.css / calas-brandbar.js):
    blue #155F87 accent, gold #F0C171 as a HAIRLINE ONLY (2px line + card top borders),
-   Libre Baskerville headings, IBM Plex Sans body, IBM Plex Mono labels.
+   Libre Baskerville headings, IBM Plex Sans body, IBM Plex Mono labels, each used only
+   if it is installed on the reader's computer: nothing is fetched from Google Fonts or any
+   other server (decided 2026-12-01: no third-party request, no visitor IP shared, works
+   offline). The fallbacks below are the system fonts.
    The crest is the real Calas logo PNG used as a mask (never a drawn shape). */
 :root{
   --paper:#fff;--sunk:#F1F6F9;--ink:#12212C;--ink-2:#4E5B66;--rule:#D9E3EA;
@@ -137,3 +140,14 @@ ul.tick{padding-left:20px}ul.tick li{margin:0 0 8px}
 .foot .fine{font-size:14px;line-height:1.5;margin:0}
 .foot .fine a{color:var(--accent)}
 @media(max-width:560px){.cmd{flex-direction:column}.cmd .copy{min-height:48px}.keys li{flex-wrap:wrap}.keys .st{margin-left:0}}
+
+/* print: black on white, no sticky header, no buttons, no decorative gradient */
+@media print{
+  body{background:#fff;color:#000;font-size:12pt}
+  .bar{position:static}.skip,.ctas,.cmd .copy,.crest{display:none}
+  .hero{background:#fff;background-image:none;color:#000;border-bottom:1px solid #000}
+  .hero h1,.hero .lede,.hero .eyebrow{color:#000}h1 em{color:#000}
+  .cmd,pre.block{background:#fff;border:1px solid #000}.cmd code,pre.block{color:#000;white-space:pre-wrap}
+  a{color:#000;text-decoration:underline}
+  section{padding:12px 0}.card,.note,.steps>li{break-inside:avoid}
+}

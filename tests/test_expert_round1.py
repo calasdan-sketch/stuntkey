@@ -177,7 +177,10 @@ class InstallPerFolder(unittest.TestCase):
                 row = [c for c in gitscan.doctor()["checks"] if c["check"] == "AI tools"][0]
         finally:
             os.chdir(old)
-        self.assertIn(f"claude-code (this folder only: {d}", row["detail"] if "detail" in row else str(row))
+        shown = row["detail"] if "detail" in row else str(row)
+        # macOS reaches its temp folder through a link (/var is /private/var): either name will do
+        self.assertTrue(f"claude-code (this folder only: {d}" in shown
+                        or f"claude-code (this folder only: {os.path.realpath(d)}" in shown, shown)
         self.assertNotIn("cursor (this", str(row))
 
 
@@ -227,4 +230,6 @@ class GluedKeys(unittest.TestCase):
         t = time.time()
         out, n = self.mask(text)
         self.assertEqual(n, 0)
-        self.assertLess(time.time() - t, 1.0)
+        # a budget that still catches slow-down that grows with size; Python 3.10 on a
+        # slow machine takes about 1.1 s (the same at 4d12552), 3.13 about 0.5 s
+        self.assertLess(time.time() - t, 2.0)

@@ -15,14 +15,20 @@ import sys
 import tempfile
 import time
 
+from . import aiapps
+
 NAME = "stuntkey"
 LEGACY_NAME = "oathkey"     # the entry 0.8 wrote: `install` replaces it
 PER_FOLDER = ("claude-code", "vscode")     # config lives in the project folder
-NO_TERMINAL = ("I cannot ask you a question in this window, so nothing was changed. "
-               "Run this in a normal terminal window (Command Prompt, PowerShell or "
-               "Terminal) and answer there, or re-run with --yes to say yes to everything.")
-LABELS = {"claude-desktop": "Claude Desktop", "cursor": "Cursor",
-          "claude-code": "Claude Code", "vscode": "VS Code"}
+def _no_terminal() -> str:
+    from . import ostext
+    return ("I cannot ask you a question in this window, so nothing was changed. "
+            f"Run this in {ostext.terminal_place()} and answer there, or re-run with "
+            "--yes to say yes to everything.")
+
+
+NO_TERMINAL = _no_terminal()
+LABELS = dict(aiapps.LABELS)        # one list for `install` and `setup-agent`
 
 
 def _keychain_available() -> bool:
@@ -47,15 +53,37 @@ def server_entry(keychain_ok: bool | None = None) -> dict:
 def self_args() -> list[str]:
     """What follows `python` to start this stuntkey again: `-m stuntkey`, or the
     path of the stuntkey.pyz it runs from (set by the .pyz's own __main__)."""
+    if frozen():
+        return []                   # the stand-alone program: sys.executable IS stuntkey
     pyz = getattr(sys.modules.get("stuntkey"), "PYZ", None)
     return [pyz] if pyz else ["-m", "stuntkey"]
+
+
+def frozen() -> bool:
+    """True in the stand-alone program (built with PyInstaller): there is no
+    separate Python to start, sys.executable is stuntkey itself."""
+    return bool(getattr(sys, "frozen", False))
 
 
 def python_flags() -> list[str]:
     """Do not put the current folder on Python's path: otherwise a file named
     like a standard module, dropped into a project, would run in our place.
-    -P does exactly that on 3.11+; -I is the older, stricter equivalent."""
+    -P does exactly that on 3.11+; -I is the older, stricter equivalent.
+    None in the stand-alone program, which takes no Python flags."""
+    if frozen():
+        return []
     return ["-P"] if sys.version_info >= (3, 11) else ["-I"]
+
+
+def python_exe() -> str:
+    """A Python to start a small practice program with (the demos in
+    `connect --try` and `verify`). Normally the one running us. The stand-alone
+    program has none of its own, so it uses a Python found on this computer;
+    with none, the caller's "could not start" path says so."""
+    if not frozen():
+        return sys.executable
+    import shutil
+    return shutil.which("python3") or shutil.which("python") or sys.executable
 
 
 def targets(env=None, home=None, cwd=None) -> dict:
@@ -193,9 +221,17 @@ def _run(names, yes, ask, out, dry_run: bool = False, **kw) -> int:
     done = 0
     unreadable = False
     for n in chosen:
+        if n in aiapps.BY_SETUP_AGENT:
+            # codex, gemini: the same change `stuntkey setup-agent <app> --write` makes
+            code, wrote, path = _via_setup_agent(n, yes, ask, out, dry_run, **kw)
+            if code:
+                unreadable = True
+            if dry_run and path:
+                would.append(path)
+            done += wrote
+            continue
         if n not in tg:
-            out(f"unknown target '{n}'. Choose from: {', '.join(tg)}\n"
-                "codex and gemini: run `stuntkey setup-agent codex` (or gemini)")
+            out(f"unknown AI app '{n}'. Choose from: {aiapps.names()}")
             return 2
         path, key = tg[n]
         try:
@@ -244,8 +280,39 @@ def _run(names, yes, ask, out, dry_run: bool = False, **kw) -> int:
         on = plugged(tg)
         out("")
         for n in chosen:
-            out(f"  {LABELS.get(n, n)}: {'connected' if n in on else 'not connected'}")
+            if n in tg:                      # codex and gemini said their own result
+                out(f"  {LABELS.get(n, n)}: {'connected' if n in on else 'not connected'}")
     return 1 if unreadable else 0
+
+
+def _via_setup_agent(name, yes, ask, out, dry_run, home=None, cwd=None, **_kw):
+    """`install codex` / `install gemini`: (exit code, 1 if written, the file). The
+    writing is agentsetup's (the same as `setup-agent <app> --write`); the showing
+    and asking is ours, so `install` behaves the same for every app."""
+    import argparse
+    from . import agentsetup
+    home = home or os.path.expanduser("~")
+    cwd = cwd or os.getcwd()
+    path = agentsetup.config_path(name, home, cwd)
+    out(f"  {name}: will add '{NAME}' to {path} (your other entries are kept)")
+    if dry_run:
+        out("    (--dry-run: this file was not changed.)")
+        return 0, 0, path
+    if not yes and not _go_ahead(ask, "    go ahead? [y/N] "):
+        out("    skipped.")
+        return 0, 0, path
+
+    class _Lines:
+        def write(self, text):
+            text = text.rstrip("\n")
+            if text:
+                out(text)
+
+        def flush(self):
+            pass
+    code = agentsetup.cmd_setup_agent(argparse.Namespace(client=name, write=True),
+                                      out=_Lines(), home=home, cwd=cwd)
+    return code, 0 if code else 1, path
 
 
 def remove(names, yes: bool, ask=input, out=print, **kw) -> int:
@@ -262,7 +329,11 @@ def _remove(names, yes, ask, out, **kw) -> int:
     chosen = names or list(tg)
     for n in chosen:
         if n not in tg:
-            out(f"unknown target '{n}'. Choose from: {', '.join(tg)}")
+            if n in aiapps.BY_SETUP_AGENT:
+                out(f"  {n}: `uninstall` does not edit this app's file. Take the stuntkey "
+                    f"entry out by hand (`stuntkey setup-agent {n}` shows the file).")
+                continue
+            out(f"unknown AI app '{n}'. Choose from: {aiapps.names()}")
             return 2
         path, key = tg[n]
         if not os.path.exists(path):

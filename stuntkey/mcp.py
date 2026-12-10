@@ -244,9 +244,10 @@ def _call_api(catalog: dict, args: dict) -> dict:
     except remote.RemoteError as e:
         if "did not answer" in str(e):
             # the keychain is locked or unavailable: say so, not "no key saved"
-            return fail("The computer's password vault did not answer, so no call "
-                        "was made. Tell the person to unlock it (sign in to "
-                        "Windows again) and retry. Do not retry on your own.")
+            from . import ostext
+            return fail(f"{ostext.keychain_name_cap()} did not answer, so no call "
+                        "was made. Tell the person to unlock it "
+                        f"({ostext.sign_in_again()}) and retry. Do not retry on your own.")
         return fail("No key is saved for '%s'. Tell the person to run "
                     "`stuntkey get %s` in a terminal. "
                     "Never ask them to paste a key into the chat."

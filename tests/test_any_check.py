@@ -315,7 +315,7 @@ class ConnectFlow(unittest.TestCase):
         rec = recipe({"type": "basic", "username_field": "app_id", "password_field": "secret"})
         code, text, stored = self.run_connect(rec, [APP, "wrong", APP, SECRET])
         self.assertEqual(code, 0)
-        self.assertIn("credentials rejected", text)
+        self.assertIn("credentials were rejected", text)
 
     def test_preview_shows_token_endpoint_before_asking(self):
         rec = recipe({"type": "oauth2_client_credentials", "token_url": "https://api.example.com/oauth/token",

@@ -50,8 +50,19 @@ report it, see [SECURITY.md](../SECURITY.md)).
   `resolve_public`, `_Pinned`). A user recipe cannot point a built-in service
   (or its key name) at another server ([recipes.py](../stuntkey/recipes.py)).
 - **Writes need your click.** Anything other than GET/HEAD asks you in a pop-up
-  window, or on the terminal with a code shown only on screen; if neither can
-  be shown the answer is no ([approve.py](../stuntkey/approve.py)). Reads ask
+  window; if no window can be opened the answer is no
+  ([approve.py](../stuntkey/approve.py)). A terminal is not treated as proof of a
+  person: an agent with a shell can run stuntkey inside a pseudo-terminal, read a
+  code and type it back. The terminal question (a 4-digit code) exists only where
+  the person turned it on with `stuntkey headless on`
+  ([headless.py](../stuntkey/headless.py)): confirmed in a window, or, where the
+  computer has no desktop at all, by a warning and a typed sentence. The setting is
+  an entry in the signed permission list (HMAC, with a counter), and the hook
+  refuses an agent running that command. **Limit:** on a computer with no desktop,
+  with that setting on, a program running as you can answer every question; the
+  setting is the person's informed choice there, not a barrier. `recipe approve`,
+  `allow-agent`, `caps set`, `policy approve`, `resume` and `trust-server` follow
+  the same rule. Reads ask
   once per service per AI session ([broker.py](../stuntkey/broker.py),
   `Policy`). Three refusals stop further requests in that session. `stuntkey proxy`
   asks the same way for a read to anything that is not an AI endpoint (from 0.9.3;
@@ -123,15 +134,18 @@ network layer.
   taking the key, but clipboard-history tools and other programs may keep a copy.
   Use `--no-clipboard` if that matters. Nothing covers screenshots or screen
   sharing.
-- **Other AI apps.** The hook is for Claude Code. Cursor, Codex, Gemini and Claude
-  Desktop file tools have no hook, so a key in a file they can read is not
-  protected.
+- **Other AI apps.** The hook is built for Claude Code. Codex and Gemini get the same
+  checks through a hook adapter (`stuntkey hook install --agent codex`, or `gemini`);
+  the Cursor and Copilot adapters are experimental. Claude Desktop and VS Code have no
+  hook, so a key in a file they can read is not protected: there stuntkey is only the
+  broker (MCP). The benchmark numbers were measured in Claude Code's tool-call shape
+  only.
 - **Code that leaks by running.** The hook reads code text before it is saved or
   run and blocks obvious leaks; patterns cannot fully stop code that hides what it
   does.
 - **The `leakbench` score.** Its fake key is registered with stuntkey first, which
   flatters the result; a key stuntkey has never seen is found by shape only. With a
-  key of no known format, 7 of the 64 core probes leak instead of 2, and the extended
+  key of no known format, 7 of the 64 leak probes leak instead of 2, and the extended
   set also leaks a key printed spaced out or cut into short lines (see
   `leakbench/README.md`).
 - **Memory.** Python cannot reliably wipe a secret from memory.

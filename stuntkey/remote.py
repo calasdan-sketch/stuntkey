@@ -249,11 +249,13 @@ def pin_host_key(keytext: str | None, runner=subprocess.run, known_hosts_path=No
 
 def confirm_host(host: str, service: str, ask=input, isatty=None, window=None,
                  scan=None, pin=None, ssh_args: list[str] | None = None) -> None:
-    """A person must say yes before a key goes to a server for the first time:
-    in a pop-up window when one can be shown (it names the server and its key
-    fingerprint), otherwise on a real terminal. An agent or script cannot
-    answer either. The keys the person saw are then pinned, and the key-bearing
-    ssh connection accepts only those."""
+    """A person must say yes before a key goes to a server for the first time,
+    in a pop-up window (it names the server and its key fingerprint). Where no
+    window can be opened the answer is no: a terminal is not proof of a person
+    (a program can run this in a terminal of its own). Only where the person
+    turned terminal answers on (`stuntkey headless on`) is the question asked on the terminal, and it says that is weaker. The keys
+    the person saw are then pinned, and the key-bearing ssh connection accepts
+    only those."""
     if service in known_hosts().get(host, []):
         return
     fingerprint, keytext = (scan or scan_host_key)(host, ssh_port(ssh_args))
@@ -274,8 +276,18 @@ def confirm_host(host: str, service: str, ask=input, isatty=None, window=None,
                 f"'{host}' has not been confirmed for '{service}' yet. Run "
                 f"`stuntkey trust-server {host}` yourself in a terminal first "
                 "(a key is never sent to a server nobody confirmed).", 1)
+        from . import approve as approve_mod
+        if not approve_mod.terminal_answers_on():
+            raise RemoteError(
+                f"'{host}' has not been confirmed for '{service}', and no window could be "
+                "opened on this computer to ask you, so nothing was sent. A question in a "
+                "terminal is not accepted, because a program can answer it as easily as you "
+                "can. If you use this computer without a desktop (SSH, a server), you can "
+                "accept that weaker way yourself: run `stuntkey headless on`.", 1)
         shown = recipes_mod.printable(seen)
-        reply = ask(f"  {shown}\n  Send your '{service}' key to {host}? [y/N] ").strip().lower()
+        reply = ask(f"  {shown}\n  (No window can be opened here. This terminal question is weaker "
+                    "than a window: any program running as you could answer it.)\n"
+                    f"  Send your '{service}' key to {host}? [y/N] ").strip().lower()
         if reply not in ("y", "yes"):
             raise RemoteError("cancelled - nothing was sent.", 1)
     (pin or pin_host_key)(keytext)

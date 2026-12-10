@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 import sys
 
+from . import ostext
+
 FAKE_KEY = "sk-FAKE-stuntkey-check-0000-not-a-real-key"
 
 
@@ -27,9 +29,14 @@ def _p(x) -> str:
 
 class Result:
     def __init__(self, ok: bool, line: str, steps: list | None = None,
-                 fault: bool = False):
+                 fault: bool = False, rows: list | None = None,
+                 names: list | None = None):
         self.ok, self.line, self.details = ok, line, steps or []
         self.fault = fault          # True: the pretend call itself failed
+        # one (level, sentence, fix) per check, for the shared screen (ui.py)
+        self.rows = rows or []
+        # a short fixed name per row, in the same order (for `test --json`)
+        self.names = names or []
 
 
 def _fake_round_trip() -> tuple:
@@ -68,7 +75,10 @@ def _fake_round_trip() -> tuple:
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Fake)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # poll_interval: shutdown() waits for the next poll (0.5 s by default), which
+    # was most of the time `stuntkey test` took
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                              daemon=True)
     thread.start()
     work = tempfile.mkdtemp(prefix="skcheck")
     try:
@@ -114,13 +124,22 @@ def _fake_round_trip() -> tuple:
 def run_check(catalog: dict | None = None) -> Result:
     from . import clients, claudecode, fixcmd, hook
     problems = []
+    pnames = []          # the check's short name, one per problem (for --json)
+    passed = []          # (sentence) for the checks that are fine, in order
 
     kc = fixcmd._keychain_item()
     if kc.level == fixcmd.RED:
         problems.append((kc.text, kc.step))
-    for it in fixcmd._hook_items(hook.user_settings_path(), "user", required=True):
+        pnames.append("keychain")
+    else:
+        passed.append(("keychain", kc.level, kc.text, kc.step))
+    hook_items = fixcmd._hook_items(hook.user_settings_path(), "user", required=True)
+    for it in hook_items:
         if it.level == fixcmd.RED:
             problems.append((it.text, it.step or "Run `stuntkey fix`."))
+            pnames.append("hook")
+    if not any(it.level == fixcmd.RED for it in hook_items):
+        passed.append(("hook", fixcmd.GREEN, "The safety check for Claude Code is on.", ""))
     plugged = bool(clients.plugged()) or claudecode.state() == "ok"
     # The same checks `status` shows: if any AI app entry is not fully in place
     # (for example Claude Code for ALL folders), this test cannot say "plugged in".
@@ -141,8 +160,10 @@ def run_check(catalog: dict | None = None) -> Result:
             step = ("Install Claude Desktop or Claude Code first, then run "
                     "`stuntkey setup`")
         problems.append(("stuntkey is not plugged into any AI app yet", step))
+        pnames.append("ai-app")
     for it in app_items:
         problems.append((it.text, it.step or "Run `stuntkey fix`."))
+        pnames.append(str(it.key))
     ok, why = False, ""
     for _try in range(2):       # a busy computer can fail the first try: once more
         try:
@@ -153,31 +174,84 @@ def run_check(catalog: dict | None = None) -> Result:
             break
     if not ok:
         problems.append((why, "Run `stuntkey doctor` and read the first red line."))
+        pnames.append("pretend-call")
+    from . import ui
+    rows = [(ui.BLOCKED, _p(t).rstrip(".") + ".", s) for t, s in problems]
+    names = list(pnames)
+    if ok:
+        rows.append((ui.SAFE, "A pretend AI call went through and the key stayed hidden.", ""))
+        names.append("pretend-call")
+    if plugged and not any("plugged" in t for t, _s in problems) and not app_items:
+        rows.append((ui.SAFE, "stuntkey is plugged into your AI app.", ""))
+        names.append("ai-app")
+    for _k, lvl, text, step in passed:
+        rows.append((ui.SAFE if lvl == fixcmd.GREEN else ui.REVIEW, _p(text),
+                     step if lvl != fixcmd.GREEN else ""))
+        names.append(_k)
     if problems:
         text, step = problems[0]
         return Result(False, f"FAIL: {text.rstrip('.')}. Next: {step.rstrip('.')}.",
-                      [f"{t} Next: {s}" for t, s in problems], fault=not ok)
+                      [f"{t} Next: {s}" for t, s in problems], fault=not ok, rows=rows,
+                      names=names)
     return Result(True, "PASS: a pretend AI call went through, the key stayed hidden, "
-                        "and your AI app is plugged in.")
+                        "and your AI app is plugged in.", rows=rows, names=names)
+
+
+def _legacy_rows(res) -> list:
+    """Rows for a Result made without them (older callers, tests)."""
+    from . import ui
+    if res.ok:
+        return [(ui.SAFE, _p(res.line[len("PASS: "):] if res.line.startswith("PASS: ") else res.line), "")]
+    out = []
+    for d in (res.details or [res.line[len("FAIL: "):] if res.line.startswith("FAIL: ") else res.line]):
+        text, _, step = d.partition(" Next: ")
+        out.append((ui.BLOCKED, _p(text), step))
+    return out
 
 
 def cmd_test(args=None, catalog=None, out=None) -> int:
+    """One row per check, then one `Next:` command (the shared screen, ui.py)."""
+    from . import fixcmd, ui, views
     out = out or sys.stdout
+    service = getattr(args, "service", None)
+    if service:
+        from . import svctest
+        return svctest.cmd_test_service(args, catalog, out=out)
     res = run_check(catalog)
-    out.write(_p(res.line) + "\n")
+    rows = list(res.rows) or _legacy_rows(res)
+    level = ui.worst(rows)
+    notes = []
+    nxt = []
     if not res.ok:
-        n = max(1, len(res.details))
         if res.fault:
-            out.write("  Summary: the built-in check itself did not work. That is a real "
-                      "fault: run `stuntkey doctor` and read the first red line.\n")
+            notes.append("The built-in check itself did not work. That is a real fault, "
+                         "not something you set up wrong.")
+            nxt = ["stuntkey doctor"]
         else:
-            out.write(f"  Summary: {n} thing{'' if n == 1 else 's'} still to switch on. "
-                      "On a new computer this is normal; nothing is damaged. Do the "
-                      "Next step above, then run `stuntkey test` again.\n")
-    if getattr(args, "verbose", False) and len(res.details) > 1:
-        for d in res.details[1:]:
-            out.write(f"  also: {_p(d)}\n")
-    return 0 if res.ok else 1
+            notes.append("On a new computer this is normal; nothing is damaged.")
+        for lv, _t, step in sorted((r for r in rows if r[0] == ui.BLOCKED),
+                                   key=lambda r: ui.ORDER[r[0]]):
+            cand = fixcmd._command_in(step) or ""
+            if cand and cand not in nxt:
+                nxt.append(cand)
+        nxt = nxt[:2] or ["stuntkey doctor"]
+    else:
+        nxt = ["stuntkey get github"]
+    word = views.HEADLINE[level]
+    # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+    from . import exitcodes
+    code = max(exitcodes.from_level(level), exitcodes.OK if res.ok else exitcodes.ATTENTION)
+    if getattr(args, "json", False):
+        import json
+        names = list(res.names) + [f"check-{n + 1}" for n in range(len(res.names), len(rows))]
+        doc = views.report_doc("test", level, [(n,) + tuple(r) for n, r in zip(names, rows)],
+                               nxt[0] if nxt else "", code=code)
+        doc["notes"] = notes
+        out.write(json.dumps(doc, indent=2) + "\n")
+        return code
+    out.write(ui.report("stuntkey test", level, word, rows, nxt, notes=notes,
+                        stream=out))
+    return code
 
 
 # ------------------------------------------------------------------ setup
@@ -227,17 +301,39 @@ def _scan_env(root: str, catalog: dict, with_values: bool = False) -> dict:
                 have.append((recipe["service"], var))
             else:
                 new.append((rel, recipe, var, value if with_values else None))
+    if backend is None:
+        # no keychain: there is nothing to move keys INTO. A key in .env is where
+        # file storage keeps it, not a leak (see filestore.py).
+        plain = [(r["service"], v) for _f, r, v, _x in new]
+        new = []
+    else:
+        plain = []
     return {"new": new, "have": have, "skipped": skipped, "unknown": unknown,
-            "files": files, "backend": backend}
+            "files": files, "backend": backend, "plain": plain}
 
 
-def _plan_text(env: dict, examples: list, fixable: list, claude_note: str) -> str:
+def _plan_text(env: dict, examples: list, fixable: list, claude_note: str,
+               file_store: str = "") -> str:
     lines = ["", "  stuntkey setup: one go, one yes.", ""]
     lines.append("  What I found:")
-    if env["new"]:
+    if file_store == "offer":
+        lines.append("    - " + ostext.no_keychain_text())
+        lines.append("    - I will keep your keys in file storage instead: an owner-only "
+                     ".env file, added to .gitignore. It is weaker than a keychain (any "
+                     "program running as you can read it).")
+    elif file_store == "on":
+        lines.append("    - file storage is on: keys are kept in an owner-only .env file "
+                     "(weaker than a keychain)")
+    if env.get("plain"):
+        names = ", ".join(sorted({v for _s, v in env["plain"]}))
+        lines.append(f"    - {len(env['plain'])} key(s) already in {', '.join(env['files'])} "
+                     f"(file storage, left where they are): {_p(names)}")
+    elif env["new"]:
         names = ", ".join(sorted({v for _f, _r, v, _x in env["new"]}))
         lines.append(f"    - {len(env['new'])} key(s) in {', '.join(env['files'])} that I can "
                      f"move into your keychain: {_p(names)}")
+    elif file_store:
+        pass
     else:
         lines.append("    - no loose keys that I can move")
     for service, var in env["have"]:
@@ -528,6 +624,37 @@ def cmd_clean_env(args, catalog: dict, out=None, ask=None, interactive=None,
 
 # ------------------------------------------------------------------ setup
 
+BY_HAND_STEP = ("Open a terminal, paste the one command printed below, press Enter, then "
+                "close and reopen Claude.")
+
+
+def _one_cause(problems: list, handled: set) -> list:
+    """The test's own list repeats a cause already shown ("not plugged into any AI
+    app" after the Claude Code plug-in failed): keep the first, drop the echo."""
+    if not any(k.startswith(("client", "claude-code")) for k in handled):
+        return problems
+    out = []
+    for text, step in problems:
+        if "plugged into any AI app" in text and any(s == BY_HAND_STEP for _t, s in out):
+            continue
+        out.append((text, step))
+    return out
+
+
+def _say(out, level: str, text: str, fix: str = "") -> None:
+    """One badge row on the shared design (ui.py): `[ok] text`, `[!!] text`, `[xx] text`."""
+    from . import ui
+    out.write(ui.row(level, text, fix, stream=out) + "\n")
+
+
+def _bullet(out, text: str, indent: int = 7, lead: str = "- ") -> None:
+    from . import ui
+    if ui.plain():
+        out.write(("  " + lead + _p(text)).rstrip() + "\n")
+        return
+    out.write(ui.wrap(text, first=" " * indent + lead, hang=indent + len(lead), stream=out) + "\n")
+
+
 def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
     """ONE clear state: "All done" or "Almost done: N step(s) left". The
     "close Claude and open it again" words come only with "All done", that is,
@@ -536,21 +663,35 @@ def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
     if isinstance(problems, tuple):                 # one problem, the old way of calling
         problems = [problems]
     problems = list(problems or [])
+    from . import ui
     if not problems:
-        out.write("\n  All done. You're set up.\n")
+        out.write("\n")
+        _say(out, ui.SAFE, "All done. You're set up.")
         for s in ok_steps:
-            out.write(f"    - {_p(s)}\n")
+            _bullet(out, _p(s))
         if changed:
             out.write("\n  Now close Claude (Claude Code and Claude Desktop, every window) "
                       "and open it again.\n"
                       "  Then ask it: \"Which keys can you use?\"\n")
     else:
-        n = len(problems)
-        out.write(f"\n  Almost done: {n} step{'' if n == 1 else 's'} left.\n")
+        # one block per DIFFERENT step: two problems with the same cause print the
+        # manual step once, not once each (and never "run fix" for a step that
+        # `fix` just failed)
+        groups: dict = {}
         for text, step in problems:
-            out.write(f"    - {_p(text).rstrip('.')}.\n      Do this: {_p(step)}\n")
-        for s in ok_steps:
-            out.write(f"    - done: {_p(s)}\n")
+            groups.setdefault(step, []).append(text)
+        n = len(groups)
+        out.write("\n")
+        _say(out, ui.BLOCKED, f"Almost done: {n} step{'' if n == 1 else 's'} left - "
+                              f"{'this one needs' if n == 1 else 'these need'} you.")
+        for step, texts in groups.items():
+            for text in texts:
+                _bullet(out, f"{_p(text).rstrip('.')}.")
+            _bullet(out, f"Do this: {_p(step)}", indent=9, lead="")
+        if ok_steps:
+            out.write("  Already done:\n")
+            for s in ok_steps:
+                _bullet(out, _p(s), indent=4)
         if extra:
             extra()
         out.write("  When those are done, run `stuntkey setup` again (it only finishes "
@@ -559,12 +700,40 @@ def _final(out, ok_steps: list, problems, changed: bool, extra=None) -> int:
     return 0 if not problems else 1
 
 
+def _switch_on_file_store(root: str, change, first_time: bool) -> list:
+    """File storage for a computer with no keychain: the marker, an owner-only
+    .env, a .gitignore line. Every file is snapshotted first so `undo` puts it
+    back. Returns plain sentences for the screen."""
+    from . import filestore
+    env_file = os.path.join(root, ".env")
+    for path in (filestore.marker_path(), os.path.join(root, ".gitignore"), env_file):
+        try:
+            change.snapshot_file(path)
+        except Exception:       # noqa: BLE001 - a missing snapshot must not stop setup
+            pass
+    notes = []
+    if first_time:
+        filestore.enable()
+    notes += filestore.protect_env_file(env_file, root)
+    return notes
+
+
 def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
                   root: str | None = None) -> int:
-    from . import claudecode, fixcmd, findkeys, safeprompt, undo
+    from . import claudecode, filestore, fixcmd, findkeys, safeprompt, undo
+    from . import ui as ui_
     out = out or sys.stdout
     root = root or os.getcwd()
     env = _scan_env(root, catalog)
+    file_store = ""
+    if env["backend"] is None:
+        file_store = "on" if filestore.chosen() else "offer"
+    if interactive is None:
+        interactive = safeprompt.stdin_is_terminal()
+    if (not getattr(args, "yes", False) and not interactive and ask is None
+            and not getattr(args, "dry_run", False)):
+        out.write("\n  Not at a terminal: I cannot ask you, so this only shows the plan. "
+                  "Add --yes to do it: stuntkey setup --yes\n")
     examples = findkeys.examples_skipped(root, catalog)
     items = fixcmd.collect(catalog)
     fixable = []
@@ -577,12 +746,10 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
     if claudecode.detected() and claudecode.cli_path() is None and claudecode.state() != "ok":
         claude_note = ("I cannot find the `claude` program, so for Claude Code in every "
                        "folder you will type one command at the end.")
-    out.write(_plan_text(env, examples, fixable, claude_note))
+    out.write(_plan_text(env, examples, fixable, claude_note, file_store))
     if getattr(args, "dry_run", False):
         out.write("  (--dry-run: nothing was changed.)\n")
         return 0
-    if interactive is None:
-        interactive = safeprompt.stdin_is_terminal()
     if not getattr(args, "yes", False):
         if not interactive and ask is None:
             out.write("  Run it again in a terminal to answer, or add --yes.\n")
@@ -595,28 +762,83 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
     change = undo.begin("setup")
     done_steps = []
     failed_items = []
+    ran, errors = [], {}
     try:
         fixcmd.snapshot_files(change)
+        if file_store:
+            for line in _switch_on_file_store(root, change, file_store == "offer"):
+                out.write(f"  {_p(line)}\n")
+            if file_store == "offer":
+                out.write("  File storage is on. " + filestore.honest_line(root) + "\n")
+                done_steps.append("file storage switched on: keys are kept in an owner-only "
+                                  ".env file (weaker than a keychain)")
         saved = _import_keys(root, catalog, out, change) if env["new"] else 0
         if saved:
             done_steps.append(f"{saved} key(s) moved into your keychain")
-        worked = []
-        fixcmd.apply_fixes(fixable, out, worked) if fixable else 0
+        worked, errors = [], {}
+        ran = []
+        if fixable:
+            import io
+            # said below, once the repair has been checked, never before
+            fixcmd.apply_fixes(fixable, io.StringIO(), worked, errors)
         for i in fixable:
             if any(i is w for w in worked):
-                done_steps.append(i.fix_text or i.key)
+                ran.append(i)
             else:
                 failed_items.append(i)      # never "done" for a step that failed
+        # The first repairs can uncover another one (switching the safety check on
+        # creates ~/.claude, and only then is Claude Code there to plug into):
+        # do it now, in the same go, instead of ending with "run fix".
+        try:
+            tried = {i.key for i in fixable}
+            more, seen2 = [], []
+            for i in fixcmd.collect(catalog):
+                if (i.fixer and i.level != fixcmd.GREEN and i.key not in tried
+                        and i.key.startswith(("client", "claude-code"))
+                        and not any(i.fixer is s for s in seen2)):
+                    seen2.append(i.fixer)
+                    more.append(i)
+            if more:
+                import io
+                w2 = []
+                fixcmd.apply_fixes(more, io.StringIO(), w2, errors)
+                for i in more:
+                    (ran if any(i is w for w in w2) else failed_items).append(i)
+                fixable = list(fixable) + more
+        except Exception:       # noqa: BLE001 - the second pass is a bonus
+            pass
     finally:
         change.commit()
     # the same checks again, then the pretend call
     after = fixcmd.collect(catalog)
-    problems = []
+    still_red = {a.key for a in after if a.level == fixcmd.RED}
+    unverified = [i for i in ran if i.key in still_red]
+    for i in ran:
+        if i in unverified:
+            continue
+        done_steps.append(i.fix_text or i.key)
+        _say(out, ui_.SAFE, f"Done: {_p(i.fix_text or i.key)}")
     for i in failed_items:
-        problems.append((f"Could not {i.fix_text or i.key}", i.step or "Run `stuntkey fix`."))
-    for i in [i for i in after if i.level == fixcmd.RED]:
-        if not any(i.text == t for t, _s in problems):
-            problems.append((i.text, i.step or "Run `stuntkey fix`."))
+        _say(out, ui_.BLOCKED, f"Could not do this one ({_p(i.fix_text or i.key)}): "
+                               f"{_p(errors.get(i.key, 'it did not work'))}")
+    for i in unverified:
+        _say(out, ui_.REVIEW, f"I ran this ({_p(i.fix_text or i.key)}), but the check still says it "
+                              "is not working.")
+    problems = []
+    manual = "Run `stuntkey doctor` and read the first red line."
+    handled = set()
+    fixcmd.remember_failed({i.key for i in failed_items + unverified})
+    for i in failed_items + unverified:
+        # the same cause is said once, with the manual step - never "run fix" again
+        handled.add(i.key)
+        why = errors.get(i.key, "")
+        if i.key.startswith("claude-code") and i.manual:
+            why = ""                    # the command itself is the manual step below
+        problems.append((f"Could not {i.fix_text or i.key}" + (f": {why}" if why else ""),
+                         BY_HAND_STEP if i.key.startswith("claude-code") else manual))
+    for i in [i for i in after if i.level == fixcmd.RED and i.key not in handled]:
+        step = i.step or manual
+        problems.append((i.text, step))
     leftover = _scan_env(root, catalog)
     if leftover["have"] or leftover["new"]:
         if (not problems and not leftover["new"] and leftover["have"]
@@ -643,29 +865,32 @@ def cmd_setup_all(args, catalog: dict, out=None, ask=None, interactive=None,
                            | {v for _f, _r, v, _x in leftover["new"]})
             where = ", ".join(leftover["files"]) or ".env"
             if leftover["new"]:
-                step = (f"Open {where} in Notepad and delete those lines (or delete the "
-                        "file if nothing else is in it).")
+                step = (f"Open {where} in {ostext.text_editor()} and delete those lines (or "
+                        "delete the file if nothing else is in it).")
             else:
                 step = (f"Type this one line: {clean_env_command()}   (it comments out those "
                         f"lines in {where}, keeps a private backup, and `stuntkey undo` "
-                        "puts them back). Or delete the lines yourself in Notepad.")
+                        f"puts them back). Or delete the lines yourself in {ostext.text_editor()}.")
             if not problems or not any(where in t for t, _s in problems):
                 problems.append((f"{where} still holds {len(names)} key(s) in plain text "
                                  f"({', '.join(names)[:80]})", step))
     res = run_check(catalog)
     if res.ok:
-        out.write("\n  Test: " + _p(res.line) + "\n")
+        out.write("\n")
+        _say(out, ui_.SAFE, "Test: " + _p(res.line))
     elif not problems:
         for d in (res.details or [res.line[len("FAIL: "):]]):
             text, _, step = d.partition(" Next: ")
             problems.append((text, step or "Run `stuntkey fix`."))
+        problems = _one_cause(problems, handled)
     elif res.details:
         # the test found more than the checks above: say those too, once each
         for d in res.details:
             text, _, step = d.partition(" Next: ")
             if not any(text.rstrip(".") == t.rstrip(".") for t, _s in problems):
                 problems.append((text, step or "Run `stuntkey fix`."))
+        problems = _one_cause(problems, handled)
     # the one command is promised in the plan AND shown at the end whenever it is still needed
-    by_hand = any("claude mcp add" in s for _t, s in problems)
+    by_hand = any(s == BY_HAND_STEP or "claude mcp add" in s for _t, s in problems)
     return _final(out, done_steps, problems, bool(done_steps),
                   extra=(lambda: claude_by_hand(out)) if by_hand else None)

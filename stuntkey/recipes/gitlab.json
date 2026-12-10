@@ -1,0 +1,36 @@
+{
+  "display": "GitLab.com",
+  "docs": "https://docs.gitlab.com/api/rest/authentication/",
+  "env_var": "GITLAB_TOKEN",
+  "key_url": "https://gitlab.com/-/user_settings/personal_access_tokens",
+  "scopes": [
+    "read_user"
+  ],
+  "service": "gitlab",
+  "steps": [
+    "Sign in to GitLab.com; this is your avatar > Edit profile > Access > Personal access tokens",
+    "Open 'Generate token' and name the token",
+    "Set an expiry date",
+    "Tick the scopes you need. The check reads your own profile, which needs read_user (read_api and api include it)",
+    "Click 'Generate token' and copy it - you cannot see it again after you leave the page",
+    "This recipe is for GitLab.com. A GitLab server of your own has a different address"
+  ],
+  "validate": {
+    "auth": {
+      "header": "PRIVATE-TOKEN",
+      "type": "header"
+    },
+    "expect": [
+      200
+    ],
+    "method": "GET",
+    "reject": [
+      401
+    ],
+    "url": "https://gitlab.com/api/v4/user"
+  },
+  "least_privilege": {
+    "summary": "Pick the smallest scopes that work (read_user only reads your own profile) and set an expiry date.",
+    "url": "https://docs.gitlab.com/security/tokens/access_token_scopes/"
+  }
+}

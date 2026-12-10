@@ -7,7 +7,12 @@ you keep (a database address, a webhook secret) and a server of its own, and ask
 StuntKey to send the one to the other. So a recipe from that folder is NOT used
 until the person approves it:
 
-    stuntkey recipe approve <service>      (a person, in a terminal)
+    stuntkey recipe approve <service>      (a person; the yes is given in a window)
+
+The yes is asked in a WINDOW of the operating system (approve.py). A terminal is
+not proof of a person - a program can run this command inside a terminal of its
+own and type "yes" - so where no window can be opened the answer is no, unless the
+person turned terminal answers on themselves (`stuntkey headless on`).
 
 An approval is the sha256 fingerprint of the recipe file, kept in
 ~/.stuntkey/recipe-approvals.json and signed with a key held in the keychain (the
@@ -20,7 +25,8 @@ the approval lists it.
 Honest limit: a program that runs AS YOU and can reach your keychain could sign an
 approval itself. What this stops is the realistic attack - a planted recipe file,
 or an AI tool's call - because an AI tool's own calls (the MCP server) can never
-approve, and a recipe saved by anything but the person at a terminal stays unapproved.
+approve, and a recipe is approved only by a yes in a permission window (or, where the
+person turned that on, the terminal code).
 
 This module imports no keychain code (that would make an import cycle): functions
 that sign take `key_fn`, which is keychain.integrity_key. remote.py wraps them so
@@ -85,8 +91,9 @@ def in_agent_context() -> bool:
 
 
 def is_interactive() -> bool:
-    """A person at a terminal: input AND output are consoles. (Advisory: a program
-    can fake a terminal; see the note at the top.)"""
+    """Input AND output are consoles. NOT proof of a person (a program can run
+    this inside a terminal of its own): it only decides whether there is anyone
+    to show a question to. The yes itself comes from approve.ask_person."""
     try:
         return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
     except (AttributeError, ValueError, OSError):
@@ -212,7 +219,7 @@ def use_problem(recipe: dict, key_fn) -> str | None:
         return None
     svc = _name(recipe)
     tail = (f" Only you can approve it: run `stuntkey recipe approve {svc}` in a terminal, "
-            "read what it says, and answer yes. Do not retry.")
+            "read what it says, and answer yes in the window that opens. Do not retry.")
     if st == "changed":
         return (f"The recipe '{svc}' has changed since you approved it, so stuntkey will not "
                 f"use it.{tail}")
@@ -274,6 +281,10 @@ def explain(recipe: dict, now: float | None = None) -> list[str]:
     else:
         lines.append(f"  Where from:   only the keychain entry stored for '{_name(recipe)}'. "
                      "A .env file is never read for this recipe.")
+    if recipe.get("llm") is True:
+        lines.append("  No question:  it is marked as an AI-model service, so a program run "
+                     "through `stuntkey proxy` can send chat, message and embedding calls to "
+                     "the server above with this key WITHOUT asking you each time.")
     lines.append("  If you did not make this recipe yourself, or do not know the server, say no.")
     return lines
 
@@ -282,7 +293,7 @@ def explain(recipe: dict, now: float | None = None) -> list[str]:
 
 def _refusal(interactive: bool | None) -> str | None:
     if in_agent_context():
-        return ("Only you can approve a recipe, in a terminal. An AI tool cannot, so nothing "
+        return ("Only you can approve a recipe, yourself. An AI tool cannot, so nothing "
                 "was approved.")
     if not (is_interactive() if interactive is None else interactive):
         return ("A recipe can only be approved by you at a terminal (a window where you type), "
@@ -304,13 +315,38 @@ def _record(recipe: dict, key_fn) -> None:
     _update(key_fn, change)
 
 
+def window_text(recipe: dict, made_now: bool = False) -> str:
+    """The question the permission window shows for one recipe: its name, where
+    the key would go and what it would read. Plain words, short enough to be
+    shown whole."""
+    p = recipes_mod.printable
+    hosts = ", ".join(sorted(p(h) for h in recipes_mod.hosts_of(recipe))) or "(no server)"
+    used = ", ".join(p(v) for v in recipes_mod.env_vars(recipe)) or "(nothing)"
+    lead = (f"You just made the recipe '{_name(recipe)}'. Approve it" if made_now
+            else f"Approve the recipe '{_name(recipe)}' exactly as it is now")
+    text = (f"{lead}, so stuntkey may use it?\n\n"
+            f"It sends what is stored for '{_name(recipe)}' ({used}) to: {hosts}")
+    allow = [a for a in (recipe.get("allow_env") or []) if isinstance(a, str)]
+    if allow:
+        text += f"\nIt also asks to read {', '.join(p(a) for a in allow)} from a .env file."
+    return text + "\n\nIf you did not make this recipe yourself, or do not know the server, say No."
+
+
+def _person(text: str) -> bool:
+    """The person's yes or no: a window; the terminal code only where they turned
+    that on (`stuntkey headless on`); otherwise no."""
+    from . import approve as approve_mod
+    return bool(approve_mod.ask_person(text))
+
+
 def approve(service: str, key_fn, ask=None, out=print, interactive: bool | None = None,
             now: float | None = None) -> int:
     """`stuntkey recipe approve <service>`: show what the recipe would do and ask
-    once. Returns 0 when approved, 1 when not (and says why). `ask(question) -> bool`
-    is the answer (default: type "yes" at the terminal). Refused for an AI tool
-    (agent_context) and when no person is at a terminal."""
-    why = _refusal(interactive)
+    once, in a permission window (a terminal is not proof of a person). Returns 0
+    when approved, 1 when not (and says why). Refused for an AI tool
+    (agent_context). `ask(question) -> bool` and `interactive` are for tests: with
+    `ask` given, the old rule applies (someone at a terminal, and that answer)."""
+    why = _refusal(True if ask is None else interactive)
     if why:
         out(why)
         return 1
@@ -321,13 +357,12 @@ def approve(service: str, key_fn, ask=None, out=print, interactive: bool | None 
     for line in explain(recipe, now):
         out(line)
     if ask is None:
-        def ask(question: str) -> bool:
-            try:
-                return input(question).strip().lower() in ("y", "yes")
-            except (EOFError, OSError):
-                return False
-    if not ask(f"Approve '{_name(recipe)}' exactly as it is now? Type yes to approve, "
-               "anything else to cancel: "):
+        out("A permission window is opening: look for it and answer there.")
+        answer = _person(window_text(recipe))
+    else:
+        answer = ask(f"Approve '{_name(recipe)}' exactly as it is now? Type yes to approve, "
+                     "anything else to cancel: ")
+    if not answer:
         out("Not approved. The recipe stays unused.")
         return 1
     try:
@@ -340,17 +375,24 @@ def approve(service: str, key_fn, ask=None, out=print, interactive: bool | None 
     return 0
 
 
-def approve_saved(service: str, key_fn, interactive: bool | None = None) -> bool:
-    """For a flow where the PERSON just made this recipe themselves at a terminal
-    (`stuntkey add`, `connect`, `get <site>`): record it as approved without asking
-    again. True when recorded. Does nothing (False) for an AI tool, when no person
-    is at a terminal, for a recipe that asks to read a .env file (`allow_env`: that
-    one needs the explicit `recipe approve`), or if the file is not what it should be."""
+def approve_saved(service: str, key_fn, interactive: bool | None = None, confirm=None) -> bool:
+    """For a flow where the person just made this recipe themselves (`stuntkey add`,
+    `connect`, `get <site>`): ask ONE yes in a permission window and record it. True
+    when recorded. Does nothing (False) for an AI tool, when nobody is at a terminal
+    to be asked, for a recipe that asks to read a .env file (`allow_env`: that one
+    needs the explicit `recipe approve`), or if the file is not what it should be.
+
+    Being at a terminal is not the yes (a program can be "at a terminal" too): the
+    window is. `interactive=True` with no `confirm` records without a window and
+    is for tests only; no command passes it."""
     if _refusal(interactive):
         return False
     recipe, problem = recipes_mod.load_user_recipe(service)
     if recipe is None or recipe.get("allow_env"):
         return False
+    if interactive is None or confirm is not None:
+        if not (confirm or _person)(window_text(recipe, made_now=True)):
+            return False
     try:
         _record(recipe, key_fn)
     except (TrustError, OSError):
@@ -360,8 +402,8 @@ def approve_saved(service: str, key_fn, interactive: bool | None = None) -> bool
 
 def save_and_approve(data: dict, key_fn, directory: str | None = None,
                      interactive: bool | None = None) -> tuple[str, bool]:
-    """recipes.save_recipe, then approve_saved when the person is at a terminal
-    and `directory` is their own recipe folder. (path, approved)."""
+    """recipes.save_recipe, then approve_saved (one yes in a permission window)
+    when `directory` is the person's own recipe folder. (path, approved)."""
     path = recipes_mod.save_recipe(data, directory)
     mine = directory is None or recipes_mod._is_user_dir(directory)
     return path, bool(mine and approve_saved(data["service"], key_fn, interactive))

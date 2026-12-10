@@ -363,7 +363,7 @@ class McpFailsClosedAndScrubs(unittest.TestCase):
             r = call_tool("call_api", {"service": "openai", "method": "GET", "path": "/v1/models"})
         text = r["result"]["content"][0]["text"]
         self.assertTrue(r["result"]["isError"])
-        self.assertIn("password vault", text)
+        self.assertIn("did not answer", text)
         self.assertNotIn("No key is saved", text)
 
     def test_directory_text_that_looks_like_a_key_is_masked(self):

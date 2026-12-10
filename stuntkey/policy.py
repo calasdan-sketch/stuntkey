@@ -24,8 +24,16 @@ import os
 import re
 import urllib.parse
 
-from .broker import BrokerError
+from .brokererror import BrokerError
+from . import policyfile
+from .routeutil import _clean_path, _plain_prefix, _shown, _under  # noqa: F401  (kept here: tests and callers use policy._under etc.)
 
+def _integrity_key(*a, **k):
+    from . import keychain
+    return keychain.integrity_key(*a, **k)
+
+
+policyfile.KEY_FN = _integrity_key      # the signed record of approved project policies
 FILE = "stuntkey.policy"
 LEGACY_FILE = "oathkey.policy"     # 0.8's name: used when ours is absent
 MAX_BYTES = 64_000
@@ -78,12 +86,6 @@ def _no_duplicates(pairs):
     return dict(pairs)
 
 
-def _plain_prefix(p: str) -> bool:
-    """A path rule that is a plain absolute path: no `..` or `.` part, no encoded
-    characters, no backslash, `;` or control character (see _clean_path)."""
-    return p.startswith("/") and _clean_path(p) is not None
-
-
 def parse(raw: bytes, where: str = FILE) -> dict:
     """{service: (frozenset(methods), tuple(path prefixes))}. Service names are kept in
     lower case (a rule written for "OpenAI" applies to "openai")."""
@@ -129,37 +131,6 @@ def parse(raw: bytes, where: str = FILE) -> dict:
     return rules
 
 
-def _clean_path(path: str) -> str | None:
-    """The request path as the server will read it, or None when it uses a trick that
-    could make a prefix rule say yes to a path the server reads differently: a `..` or
-    `.` part (`/v1/models/../admin`), a second layer of %-encoding (`%252e%252e`), a
-    backslash, a `;` parameter (`/v1/models;/../admin`), a control character or NUL.
-    The query string and fragment are not part of the path."""
-    if "#" in path.split("?")[0]:
-        return None
-    raw = path.split("?")[0]
-    if any(ord(c) < 32 or ord(c) == 127 for c in raw) or "\\" in raw or ";" in raw:
-        return None
-    plain = urllib.parse.unquote(raw)
-    if "%" in plain or "\\" in plain or ";" in plain or any(ord(c) < 32 or ord(c) == 127 for c in plain):
-        return None
-    if any(part in (".", "..") for part in plain.split("/")):
-        return None
-    return plain
-
-
-def _shown(text: str, limit: int = 80) -> str:
-    """A path as an error message shows it: control characters as ?, cut at `limit`."""
-    return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
-
-
-def _under(path: str, prefix: str) -> bool:
-    """Prefix match on whole path segments: /v1/chat does not cover /v1/chatX."""
-    if prefix.endswith("/"):
-        return path.startswith(prefix)
-    return path == prefix or path.startswith(prefix + "/")
-
-
 def narrow(user: dict, project: dict) -> dict:
     """The rules that pass both files."""
     out = dict(user)
@@ -202,9 +173,10 @@ def load(home: str, project_dir: str) -> dict:
     approved = _approved(home)
     user = _checked(user_file(home), approved)
     proj = project_file(project_dir)
-    if _key(proj) == _key(user_file(home)):
-        return user
-    return narrow(user, _checked(proj, approved))
+    rules = user if _key(proj) == _key(user_file(home)) else narrow(user, _checked(proj, approved))
+    # round 16: .stuntkey/policy.json (committable; loosening needs a person, see policyfile.py)
+    pf = policyfile.load_checked(home, project_dir)
+    return narrow(rules, policyfile.route_rules(pf)) if pf else rules
 
 
 # ---- GraphQL: a read and a write look the same on the wire ------------------------

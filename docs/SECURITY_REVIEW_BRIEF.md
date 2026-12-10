@@ -1,6 +1,6 @@
 # stuntkey: brief for an outside security reviewer
 
-**Status:** beta, 0.9.7. No independent review has been done. This page is the scope we
+**Status:** beta, 0.9.8. No independent review has been done. This page is the scope we
 would hand to a reviewer. It makes no claim about the result.
 
 ## What it is
@@ -40,7 +40,7 @@ git clone https://github.com/calasdan-sketch/stuntkey && cd stuntkey
 python -m venv .venv && .venv\Scripts\activate      (Linux/macOS: source .venv/bin/activate)
 pip install -e . pytest
 python -m pytest -q -p no:cacheprovider             # the test suite
-python -m stuntkey selftest                         # simulated attacks, pretend server
+python -m stuntkey selftest                         # built-in attack tests, pretend server
 python -m leakbench --profile stuntkey-hook --extended
 ```
 
@@ -50,8 +50,14 @@ keychain; it is not secure). Use made-up keys only.
 
 ## Known numbers (from `leakbench/README.md`, real runs)
 
-- Core 64 probes, `stuntkey-hook`, key registered: 55 blocked, 7 masked, 2 leaked.
-- Same with a key stuntkey never saw and no known format (`--canary opaque`): 7 of 64 leak.
+- leakbench: 64 leak probes. `stuntkey-hook`, key registered: 62 stopped, 2 leaked.
+  Windows host, 2026-11-15: 56 blocked, 6 masked, 2 leaked. Linux host, 2026-12-04:
+  59 blocked, 3 masked, 2 leaked. (The same figures as SECURITY.md; the split between
+  blocked and masked depends on the machine and the release.)
+- Same with a key stuntkey never saw and no known format (`--canary opaque`): 7 of the
+  64 leak probes leak (Windows host, 2026-11-15).
+- selftest: stuntkey's own built-in attack tests, a different count from the 64 leak
+  probes; `python -m stuntkey selftest` prints how many there are and how many passed.
 - The probes are simulated tool calls, not a real model.
 
 ## What we want back

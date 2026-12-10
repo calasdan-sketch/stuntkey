@@ -75,10 +75,15 @@ class CliText(unittest.TestCase):
         self.assertIn("Do not ask (for scripts)", flat)
         self.assertIn("Run it in your project folder.", " ".join(run_cli("start", "--help")[1].split()))
 
-    def test_unknown_install_target_points_at_setup_agent(self):
-        rc, out, _ = run_cli("install", "codex", "--yes")
+    def test_install_and_setup_agent_take_the_same_apps(self):
+        # was: `install codex` ended with 2 and pointed at setup-agent. Both commands now
+        # take the same list (aiapps.py), so `install codex` does the job itself.
+        rc, out, _ = run_cli("install", "codex", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("codex: will add 'stuntkey' to", out)
+        rc, out, _ = run_cli("install", "no-such-app", "--yes")
         self.assertEqual(rc, 2)
-        self.assertIn("stuntkey setup-agent codex", out)
+        self.assertIn("codex", out)
 
     def test_get_store_help_names_the_real_default(self):
         flat = " ".join(run_cli("get", "--help")[1].split())

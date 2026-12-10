@@ -446,8 +446,11 @@ class ConsentHardening(unittest.TestCase):
         (cmd, kw), = rec.calls
         self.assertTrue(cmd[0].lower().endswith(r"system32\icacls.exe"))
         self.assertIn("/inheritance:r", cmd)
-        grants = [a for a in cmd if a.startswith("*S-1-")]
+        grants = [cmd[i + 1] for i, a in enumerate(cmd) if a == "/grant:r"]
         self.assertEqual(len(grants), 2)
+        removed = [cmd[i + 1] for i, a in enumerate(cmd) if a == "/remove:g"]
+        self.assertIn("*S-1-5-32-544", removed)             # Administrators come off the list
+        self.assertIn("*S-1-1-0", removed)                  # Everyone too
         self.assertTrue(grants[1].startswith("*S-1-5-18:"))
         self.assertTrue(all(g.endswith("(OI)(CI)F") for g in grants))     # a folder: files made later inherit
         self.assertEqual(kw["creationflags"], subprocess.CREATE_NO_WINDOW)

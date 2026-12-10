@@ -82,6 +82,18 @@ class MakeRelease(unittest.TestCase):
                       for n in os.listdir(_committed_manifest_dir())}
         cls.out = tempfile.mkdtemp(prefix="sk-r14-release-")
         cls.res = cls.mod.make_release(cls.out, skip_wheel=True)
+        # Phase A (2026-12-10): winget installs the stand-alone Windows zip, which only the
+        # release workflow builds, so the manifest copy is filled from a release's SHA256SUMS.
+        cls.win_sha = "ab" * 32
+        release_sums = os.path.join(cls.out, "RELEASE_SHA256SUMS")
+        with open(release_sums, "w", encoding="utf-8") as f:
+            for i, name in enumerate(("macos-arm64.tar.gz", "macos-x64.tar.gz",
+                                      "linux-arm64.tar.gz", "linux-x64.tar.gz")):
+                f.write("%s  stuntkey-%s-%s\n" % (str(i) * 64, _version(), name))
+            f.write("%s  stuntkey-%s-windows-x64.zip\n" % (cls.win_sha, _version()))
+        cls.mod.fill_package_managers(release_sums, cls.out)
+        cls.res["manifest_dir"] = os.path.join(cls.out, "winget", "manifests", "c", "Calas",
+                                               "StuntKey", _version())
 
     @classmethod
     def tearDownClass(cls):
@@ -98,7 +110,7 @@ class MakeRelease(unittest.TestCase):
         self.assertIn("%s  %s" % (want, os.path.basename(zip_path)), lines)
 
     def test_the_copy_is_filled_and_valid(self):
-        want = hashlib.sha256(_read_bytes(self.res["zip"])).hexdigest().upper()
+        want = self.win_sha.upper()
         copy = os.path.join(self.res["manifest_dir"], "Calas.StuntKey.installer.yaml")
         with open(copy, encoding="utf-8") as f:
             text = f.read()
@@ -181,7 +193,9 @@ class WindowsInstaller(unittest.TestCase):
             self.assertIn("pipx install --force stuntkey", r.stdout)
             self.assertIn("pipx ensurepath", r.stdout)
             # PowerShell itself may create an AppData folder; the plan must add nothing else
-            self.assertEqual([n for n in os.listdir(home) if n.lower() != "appdata"], [],
+            # PowerShell itself makes AppData (Windows) or .cache/.config/.local (Linux, macOS)
+            self.assertEqual([n for n in os.listdir(home)
+                              if n.lower() not in ("appdata", ".cache", ".config", ".local")], [],
                              "the dry run wrote into the home folder")
             for n in ("pipx", "Python", "stuntkey", ".stuntkey"):
                 self.assertFalse(os.path.exists(os.path.join(home, "l", n)))

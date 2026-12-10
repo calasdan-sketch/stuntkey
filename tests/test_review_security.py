@@ -201,9 +201,20 @@ class RemoteAsksInAWindow(unittest.TestCase):
                                 scan=lambda *a: (None, None), isatty=False)
 
     def test_no_window_falls_back_to_the_terminal(self):
-        remote.confirm_host("u@h", "github", window=lambda *a: None,
-                            scan=lambda *a: ("ED25519 SHA256:zz", None), isatty=True,
-                            ask=lambda q: "y" if "SHA256:zz" in q else "n", pin=lambda k: None)
+        # launch review: only where the person turned terminal answers on
+        # (`stuntkey headless on`); by default no window means no
+        from unittest import mock
+        with self.assertRaises(remote.RemoteError) as caught:
+            remote.confirm_host("u@h", "github", window=lambda *a: None,
+                                scan=lambda *a: ("ED25519 SHA256:zz", None), isatty=True,
+                                ask=lambda q: self.fail("a terminal alone must not be asked"))
+        self.assertIn("stuntkey headless on", str(caught.exception))
+        self.assertEqual(remote.known_hosts(), {})
+        with mock.patch("stuntkey.approve.terminal_answers_on", lambda: True):
+            remote.confirm_host("u@h", "github", window=lambda *a: None,
+                                scan=lambda *a: ("ED25519 SHA256:zz", None), isatty=True,
+                                ask=lambda q: "y" if "SHA256:zz" in q and "weaker" in q else "n",
+                                pin=lambda k: None)
         self.assertIn("u@h", remote.known_hosts())
 
     def test_key_bearing_ssh_accepts_only_the_pinned_key(self):
@@ -249,7 +260,7 @@ class ExportNeedsAPerson(unittest.TestCase):
                                   env_file=os.path.join(d, ".env"), overwrite=False, yes=yes)
         sent, out = [], io.StringIO()
         code = export_mod.cmd_export(
-            args, CATALOG, ask=ask, interactive=lambda: interactive, out=out,
+            args, CATALOG, ask=ask, interactive=lambda: interactive, terminal_ok=True, out=out,
             which=lambda n: "/f/" + n, window=window, read_fn=lambda *a: None, backend="fake",
             run=lambda argv, input=None, **k: sent.append(1) or subprocess.CompletedProcess(argv, 0, b"", b""))
         return code, sent, out.getvalue()

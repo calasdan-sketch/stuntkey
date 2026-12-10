@@ -622,10 +622,14 @@ def _lock_once(path: str, lock_path: str, deadline: float, attempt: int = 0):
         tries = 0
         if _windows():
             import msvcrt
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
             while True:
                 try:
+                    # Inside the retry: when the holder locked the byte after we saw
+                    # an empty file, this write is refused (PermissionError 13).
+                    # That means "held", like a refused lock.
+                    if os.fstat(fd).st_size == 0:
+                        os.lseek(fd, 0, 0)
+                        os.write(fd, b"\0")
                     os.lseek(fd, 0, 0)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break

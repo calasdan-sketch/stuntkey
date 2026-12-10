@@ -1,0 +1,28 @@
+
+  stuntkey doctor           [ok] PROTECTED
+  ----------------------------------------------------------------------------
+  4 unknown, 3 fine.
+
+  [??] agent hook codex: verified; fails open; backstop: keys stay outside the
+       agent (proxy and MCP broker)
+       Fix: Hook: `stuntkey hook install --agent codex`. Either way the proxy
+       keeps keys out of the agent.
+  [??] agent hook gemini: verified (tool names from memory); fails open;
+       backstop: keys stay outside the agent (proxy and MCP broker)
+       Fix: Hook: `stuntkey hook install --agent gemini`. Either way the proxy
+       keeps keys out of the agent.
+  [??] agent hook cursor: UNVERIFIED (experimental); fails closed; backstop:
+       keys stay outside the agent (proxy and MCP broker)
+       Fix: Hook: `stuntkey hook install --agent cursor --experimental`. Either
+       way the proxy keeps keys out of the agent.
+  [??] agent hook copilot: partly verified (experimental); fail mode unknown;
+       backstop: keys stay outside the agent (proxy and MCP broker)
+       Fix: Hook: `stuntkey hook install --agent copilot --experimental`.
+  [ok] fine
+  [ok] agent hook claude: verified; fails closed; backstop: keys stay outside
+       the agent (proxy and MCP broker)
+  [ok] canary keys: 1 planted, 0 hits
+
+  This computer: Test OS.
+  Beta: not independently security-reviewed yet. Use at your own risk; MIT, no
+  warranty.

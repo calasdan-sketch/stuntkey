@@ -128,10 +128,46 @@ def _save_approved(data: dict, directory: str | None = None) -> str:
     return path
 
 
-def cmd_get(name: str, catalog: dict, connect_one, ask=input, out=None,
+def _save_and_confirm(recipe: dict, ask=input, out=None) -> str:
+    """Save the recipe `get <site>` made, then settle its approval with ONE clear
+    yes/no, asked in a permission window (a terminal is not proof of a person, so
+    a typed "y" is no longer the answer; `ask` is unused and kept for callers).
+    recipetrust refuses a script, a pipe and an AI tool: there nothing is approved
+    and the single exact command is printed instead. Returns "approved",
+    "declined" or "needs-terminal"."""
+    from . import recipetrust, remote
+    out = out or sys.stdout
+    path = recipes_mod.save_recipe(recipe)
+    del path
+    slug = recipe["service"]
+    shown = recipes_mod.printable(slug)
+    command = f"stuntkey recipe approve {shown}"
+    hosts = ", ".join(sorted(recipes_mod.printable(h) for h in recipes_mod.hosts_of(recipe)))
+    if recipetrust._refusal(None):          # an AI tool, a script, a pipe: no person here
+        out.write(f"\n  Saved, but NOT approved yet: stuntkey will not use this key until you "
+                  f"approve the recipe, and only you can, in a terminal (not from a script or "
+                  f"an AI tool). Run this one command there and answer yes:\n"
+                  f"      {command}\n")
+        return "needs-terminal"
+    out.write(f"\n  One yes/no: let stuntkey send the "
+              f"{recipes_mod.printable(recipe.get('display', slug), words=True)} key to "
+              f"{hosts or 'that site'}, and nowhere else?\n"
+              "  A permission window is opening: look for it and answer there.\n")
+    out.flush()
+    if remote.recipe_approve_saved(slug):
+        out.write(f"  Approved. Use it with `stuntkey run {shown} -- <your command>`. "
+                  f"`stuntkey recipe revoke {shown}` takes the approval back.\n")
+        return "approved"
+    out.write(f"  Not approved. The key is saved, but `stuntkey run {shown}` will refuse "
+              f"until you run: {command}\n")
+    return "declined"
+
+
+def cmd_get(name: str, catalog: dict, connect_one, ask=None, out=None,
             lookup=_catalog_domain, save=_save_approved) -> int:
     """`connect_one(recipe, open_url)` runs the normal copy-and-go connect."""
     out = out or sys.stdout
+    ask = ask or input              # looked up now, so a test can replace input()
     try:
         domain = resolve(name, ask, out, lookup)
     except (EOFError, KeyboardInterrupt):
@@ -150,5 +186,8 @@ def cmd_get(name: str, catalog: dict, connect_one, ask=input, out=None,
                   f"as '{recipe['service']}'.\n")
     code = connect_one(recipe, search_url(domain) if recipe.get("untested") else None)
     if code == 0 and not known:
-        save(recipe)
+        if save is _save_approved:
+            _save_and_confirm(recipe, ask, out)
+        else:
+            save(recipe)
     return code

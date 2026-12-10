@@ -1,5 +1,17 @@
 # Contributing
 
+**Quickstart.** Fork, clone, then from the repository folder:
+
+```bash
+python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e .
+python -m unittest discover -s tests            # the whole suite: offline, no real keys
+```
+
+Adding a recipe, a key detector or a hook adapter each takes about 15 minutes: the steps
+are in [ROADMAP.md](ROADMAP.md#add-a-recipe-a-detector-or-an-adapter-in-about-15-minutes).
+Security problems go to [SECURITY.md](SECURITY.md), never to a public issue.
+
 The most useful contribution is a correct recipe. A recipe is a small JSON
 file in `stuntkey/recipes/` that says where a key is made, the click path,
 and one harmless call that proves the key works.
@@ -65,8 +77,7 @@ Community recipes are reviewed, pinned and never trusted automatically.
    Put the vendor docs links in the description.
 2. **Pin it.** Put the file's SHA-256 in the pull request description
    (`sha256sum stuntkey/recipes/<slug>.json`, or on Windows
-   `certutil -hashfile stuntkey
-ecipes\<slug>.json SHA256`). A maintainer
+   `certutil -hashfile stuntkey\recipes\<slug>.json SHA256`). A maintainer
    checks that the hash matches the file being merged; any later change is a
    new pull request with a new hash.
 3. **Review.** A maintainer checks every address against the vendor docs and

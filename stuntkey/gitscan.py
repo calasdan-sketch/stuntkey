@@ -145,7 +145,7 @@ def scan(paths: list[str], home: str | None = None, include_home: bool = True,
         if found and any(norm.endswith(a) for a in AGENT_FILES):
             warnings.append({"file": f, "why": "an AI-tool settings/config file holds a "
                              "key. Keys saved here are readable by the assistant and often "
-                             "get committed. Move it to the keychain: `stuntkey connect`."})
+                             "get committed. Move it to the keychain: `stuntkey get <service>`."})
         if base == ".env" or base.startswith(".env."):
             if os.name != "nt":
                 try:
@@ -216,8 +216,14 @@ def doctor(env=None, which=shutil.which) -> dict:
     add("python", sys.version_info >= (3, 10), platform.python_version(),
         "stuntkey needs Python 3.10 or newer.")
     backend = keychain_mod.detect_backend()
-    add("keychain", backend is not None, keychain_mod.label(backend) if backend else "none",
-        keychain_fix_hint())
+    from . import filestore
+    if backend is None and filestore.chosen():
+        add("keychain", True, "file storage: no OS keychain, keys are in an owner-only "
+            ".env file (weaker than a keychain)", keychain_fix_hint(), info=True)
+    else:
+        add("keychain", backend is not None, keychain_mod.label(backend) if backend else "none",
+            keychain_fix_hint() + " Or run `stuntkey setup --file-store` to keep keys in an "
+            "owner-only .env file.")
     if keychain_mod.test_backend():
         add("keychain", True, f"test backend {env.get(keychain_mod.TEST_ENV, '')}", info=True)
     have_ssh = bool(which("ssh"))
@@ -272,13 +278,25 @@ def _doctor_stuntkey_checks(add) -> None:
     except Exception as e:                                   # noqa: BLE001
         add("AI tools", False, f"could not check ({type(e).__name__})", "")
     try:
+        from . import sandboxcheck
+        detail, fix = sandboxcheck.advisory()
+        add("Claude Code sandbox", True, detail, fix, info=True)
+    except Exception as e:                                   # noqa: BLE001
+        add("Claude Code sandbox", True, f"could not check ({type(e).__name__})", "", info=True)
+    try:
         from . import selftest
         # one short line first (to stderr, so --json stays clean), and a clean
-        # result from the last few minutes is reused instead of running 6 seconds again
-        passed, total, cached = selftest.checked(
-            say=lambda t: print("  " + t, file=sys.stderr, flush=True))
+        # result from the last few minutes is reused instead of running the attacks again
+        said = []
+
+        def _say(t):
+            said.append(t)
+            print("  " + t, file=sys.stderr, flush=True)
+        passed, total, cached = selftest.checked(say=_say)
+        took = next((t.split(" took ", 1)[1].rstrip(".") for t in said if " took " in t), "")
         add("self-attack test", passed == total,
-            f"{passed} of {total} attacks stopped" + (" (checked a moment ago)" if cached else ""),
+            selftest.summary_line(passed, total)
+            + (" (checked a moment ago)" if cached else f" (took {took})" if took else ""),
             "Run `stuntkey selftest` to see which attack got through, and report it (see https://github.com/calasdan-sketch/stuntkey/blob/main/SECURITY.md).")
     except Exception as e:                                   # noqa: BLE001
         add("self-attack test", False, f"could not run ({type(e).__name__})", "")
@@ -301,7 +319,7 @@ def format_doctor(result: dict) -> str:
 # ---- git history and pre-commit hook ----------------------------------------------
 
 def scan_git(repo: str = ".", staged: bool = False, max_lines: int = 5_000_000,
-             matcher=_pattern_hits) -> dict:
+             matcher=_pattern_hits, revs: list[str] | None = None) -> dict:
     """Look for keys in what git remembers: every added line in every
     commit (or only the staged change). A key that was ever committed is
     still readable in history even after the file is cleaned."""
@@ -313,8 +331,9 @@ def scan_git(repo: str = ".", staged: bool = False, max_lines: int = 5_000_000,
            "-c", "diff.external=", "-c", "core.attributesFile="]
     cmd += (["diff", "--cached", "-U0", "--no-color", "--no-textconv", "--no-ext-diff"]
             if staged else
-            ["log", "--all", "-p", "-U0", "--no-color", "--no-textconv",
-             "--no-ext-diff", "--format=commit %H"])
+            ["log", *(["--all"] if revs is None else []), "-p", "-U0", "--no-color",
+             "--no-textconv", "--no-ext-diff", "--format=commit %H",
+             *(list(revs) + ["--"] if revs is not None else [])])
     findings: list[dict] = []
     examples = 0
     try:
@@ -385,28 +404,42 @@ def format_git(res: dict) -> str:
 
 
 HOOK_MARK = "# stuntkey pre-commit"
+PUSH_HOOK_MARK = "# stuntkey pre-push"
 
 
-def install_hook(repo: str = ".") -> str:
+def install_hook(repo: str = ".", kind: str = "pre-commit") -> str:
+    """Write .git/hooks/pre-commit (default) or .git/hooks/pre-push. Never
+    overwrites a hook that is not stuntkey's own."""
     import sys as _sys
+    if kind not in ("pre-commit", "pre-push"):
+        raise OSError(f"unknown hook kind {kind!r}")
     hooks = os.path.join(repo, ".git", "hooks")
     if not os.path.isdir(hooks):
         raise OSError("not a git repository (no .git/hooks)")
-    path = os.path.join(hooks, "pre-commit")
+    path = os.path.join(hooks, kind)
+    mark = HOOK_MARK if kind == "pre-commit" else PUSH_HOOK_MARK
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            if HOOK_MARK not in f.read():
-                raise OSError("a pre-commit hook already exists; not overwriting it")
+            if mark not in f.read():
+                raise OSError(f"a {kind} hook already exists; not overwriting it")
     from . import clients
     py = _sys.executable.replace("\\", "/")
     me = [a.replace("\\", "/") for a in clients.self_args()]
     if any(c in a for a in (py, *me) for c in '"$`'):
         raise OSError("the Python path has a character that is unsafe in a hook")
     me = f'"{me[0]}"' if len(me) == 1 else " ".join(me)     # the .pyz path, quoted
-    _flag = "-P" if _sys.version_info >= (3, 11) else "-I"
-    body = (f"#!/bin/sh\n{HOOK_MARK}\n"
-            f"# blocks the commit if a key is staged, and if the scanner itself fails\n"
-            f"\"{py}\" {_flag} {me} scan-git --staged || {{ echo 'commit blocked by stuntkey' >&2; exit 1; }}\n")
+    _flag = " ".join(clients.python_flags()) or ("-P" if _sys.version_info >= (3, 11) else "-I")
+    if clients.frozen():            # the stand-alone program: no Python flag, no -m stuntkey
+        _flag = me = ""
+    if kind == "pre-commit":
+        body = (f"#!/bin/sh\n{HOOK_MARK}\n"
+                f"# blocks the commit if a key is staged, and if the scanner itself fails\n"
+                f"\"{py}\" {_flag} {me} scan-git --staged || {{ echo 'commit blocked by stuntkey' >&2; exit 1; }}\n")
+    else:
+        # git gives a pre-push hook the ref lines on stdin: scan-git --pre-push reads them
+        body = (f"#!/bin/sh\n{PUSH_HOOK_MARK}\n"
+                f"# blocks the push if a commit about to be pushed adds a key, and if the scanner itself fails\n"
+                f"\"{py}\" {_flag} {me} scan-git --pre-push || {{ echo 'push blocked by stuntkey' >&2; exit 1; }}\n")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(body)
     try:
@@ -414,3 +447,38 @@ def install_hook(repo: str = ".") -> str:
     except OSError:
         pass
     return path
+
+
+_ZERO = "0" * 40
+
+
+def push_ranges(stdin_text: str) -> list[list[str]]:
+    """The revision arguments to scan for each ref line a pre-push hook gets
+    (`<local ref> <local sha> <remote ref> <remote sha>` per line). A branch
+    that is new on the remote is scanned back to what remote-tracking branches
+    already hold; a deleted branch has nothing to scan."""
+    out: list[list[str]] = []
+    for line in stdin_text.splitlines():
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        local, remote = parts[1], parts[3]
+        if not re.fullmatch(r"[0-9a-fA-F]{40,64}", local) or set(local) == {"0"}:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{40,64}", remote) and set(remote) != {"0"}:
+            out.append([f"{remote}..{local}"])
+        else:
+            out.append([local, "--not", "--remotes"])
+    return out
+
+
+def scan_push(repo: str, stdin_text: str, matcher=_pattern_hits) -> dict:
+    """scan_git over every range push_ranges() names; findings are merged."""
+    merged: dict = {"findings": [], "error": None, "examples": 0}
+    for revs in push_ranges(stdin_text):
+        res = scan_git(repo, revs=revs, matcher=matcher)
+        if res.get("error"):
+            return res
+        merged["findings"].extend(res["findings"])
+        merged["examples"] += res.get("examples", 0)
+    return merged

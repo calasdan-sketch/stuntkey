@@ -10,7 +10,18 @@ import _isolation  # noqa: F401
 from _isolation import REPO
 
 
-@unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest not installed")
+def _pytest_importable_in_isolated_mode() -> bool:
+    """`-I` also drops the per-user site folder, so a pytest installed with `pip install
+    --user` is invisible to it. Then this test cannot run here; it is not a stuntkey fault."""
+    try:
+        return subprocess.run([sys.executable, "-I", "-c", "import pytest"],
+                              capture_output=True, timeout=60).returncode == 0
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(importlib.util.find_spec("pytest") and _pytest_importable_in_isolated_mode(),
+                     "pytest is not importable under `python -I` here (installed in the user site only)")
 class IsolatedCollect(unittest.TestCase):
     def test_collects_with_dash_I(self):
         r = subprocess.run([sys.executable, "-I", "-m", "pytest", "--collect-only", "-q",

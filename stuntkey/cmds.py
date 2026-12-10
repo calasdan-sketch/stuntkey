@@ -123,7 +123,7 @@ def cmd_status(catalog: dict, env_file: str, as_json: bool) -> int:
 
 # ---- asking the person (call, resume) ----------------------------------------------
 
-WINDOW_NOTICE = "A permission window has opened - look for it (or type the code here)."
+WINDOW_NOTICE = "A permission window has opened - look for it and answer there."
 
 
 def _say(text: str) -> None:
@@ -162,23 +162,17 @@ def ask_with_notice(summary: str, ask=None, say=None, wait=None, grace: int = 5)
 
 def cmd_resume(args=None, home: str | None = None, ask=None, interactive=None) -> int:
     """`stuntkey resume`: allow calls again after `stuntkey stop`. A window asks
-    first. --yes skips that question ONLY when you typed the command in a real
-    terminal; from a script or an AI's shell a window still decides, so an AI
-    cannot switch the kill switch off on its own."""
+    first, always. --yes used to skip that question at a terminal; it no longer
+    does, because a program can run this in a terminal of its own - so an AI
+    cannot switch the kill switch off by itself. (`interactive` is kept so old
+    callers still work; it changes nothing.)"""
     from . import caps
     home = home or _home()
-    chooser = ask
     if getattr(args, "yes", False) and ask is None:
-        if interactive is None:
-            from . import safeprompt
-            interactive = safeprompt.stdin_is_terminal()
-        if interactive:
-            chooser = lambda _summary: True      # noqa: E731
-        else:
-            _say("--yes only works when you type this in a terminal window yourself; "
-                 "here a permission window decides instead.")
+        _say("--yes no longer skips the question for `resume`: a terminal is not proof "
+             "that you are the one typing, so a permission window decides.")
     try:
-        return caps.cmd_resume(home, chooser or ask_with_notice)
+        return caps.cmd_resume(home, ask or ask_with_notice)
     except broker.BrokerError as e:
         print(f"error: {e}", file=sys.stderr)
         return e.code

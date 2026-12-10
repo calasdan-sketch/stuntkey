@@ -9,6 +9,10 @@ No third-party `keyring` package - each platform uses what it ships with:
            advapi32 CredWriteW / CredReadW / CredDeleteW, as a generic
            credential persisted for the local machine (same store as
            `cmdkey`). The blob is UTF-16-LE like cmdkey/.NET write it.
+           The entry is named "stuntkey:<service>/<VAR>". Up to 0.9.8 it was
+           "stuntkey:<service>", which let the second value of a two-value
+           service overwrite the first; an old entry is still read (only for
+           the variable it was saved for) and moved to the new name.
 - Linux:   `secret-tool` (libsecret / GNOME Keyring / KWallet via the
            Secret Service API) when it is installed; the key goes in on
            stdin.
@@ -60,6 +64,24 @@ class KeychainUnavailable(KeychainError):
 
 def target_name(service: str, prefix: str = TARGET_PREFIX) -> str:
     return f"{prefix}:{service}"
+
+
+LINE_BREAK_WORDS = ("This key has a line break in it, so it cannot be saved "
+                    "safely. Copy the key again, on one line.")
+_UNSAFE = ("\r", "\n", "\0")
+
+
+def check_storable(service: str, account: str, key: str | None) -> None:
+    """Refuse a value (or a name) with a line break or a NUL in it, before any
+    OS tool sees it. macOS is handed ONE line of commands on stdin
+    (`security -i`): a line break inside the key would end that line and the
+    rest would be run as further `security` commands. No real API key has
+    one, so it is refused on every platform alike."""
+    if any(c in (key or "") for c in _UNSAFE):
+        raise KeychainError(LINE_BREAK_WORDS)
+    if any(c in f"{service}{account}" for c in _UNSAFE):
+        raise KeychainError("This key's name has a line break in it, so the "
+                            "key cannot be saved safely.")
 
 
 def detect_backend(platform: str | None = None, which=shutil.which,
@@ -318,6 +340,94 @@ def _win_unreachable(code) -> None:
         raise KeychainUnavailable(_win_error_words(code, "read"))
 
 
+WINDOWS_MAX_TARGET = 32767   # CRED_MAX_GENERIC_TARGET_NAME_LENGTH
+# Services whose values were, up to 0.9.8, all ONE shared entry on Windows and
+# must stay readable under every variable name: the signing keys. Each purpose
+# (AUDIT, LEDGER, ...) asked for "stuntkey:integrity" and got whichever key was
+# made first, so everything on that computer is signed with it. Handing a
+# purpose a fresh key now would make its own, honest files look tampered with.
+# So an old shared entry is copied to each purpose's new name and left in
+# place; a new install gets a separate key per purpose.
+_WIN_SHARED_OLD = frozenset({"integrity"})
+# {(service, variable): the variable the old entry holds instead}: values that
+# were overwritten by 0.9.8 or earlier on Windows and must be saved again.
+_resave: dict[tuple[str, str], str] = {}
+_resave_told: set = set()
+
+
+def windows_target(service: str, account: str, prefix: str = TARGET_PREFIX) -> str:
+    """The Credential Manager name of one value: service AND variable."""
+    return f"{target_name(service, prefix)}/{account}"
+
+
+def resave_note(service: str, account: str) -> str:
+    """Plain words when this value was overwritten by an older version on
+    Windows (found while reading), else ""."""
+    if (service, account) not in _resave:
+        return ""
+    return (f"An older StuntKey on Windows kept only one of the values for "
+            f"'{printable(service)}', and {printable(account)} is the one that "
+            f"was lost. Save it again: `stuntkey get {printable(service)}`.")
+
+
+def _win_entry(ct, advapi32, CREDENTIAL, target: str):
+    """(blob, UserName) of the entry called `target`, or None when there is
+    none. KeychainUnavailable when Windows cannot be asked."""
+    pcred = ct.POINTER(CREDENTIAL)()
+    if not advapi32.CredReadW(target, CRED_TYPE_GENERIC, 0, ct.byref(pcred)):
+        _win_unreachable(_win_last_error(ct))     # "not there" is None; "cannot ask" raises
+        return None
+    try:
+        c = pcred.contents
+        return ct.string_at(c.CredentialBlob, c.CredentialBlobSize), c.UserName
+    finally:
+        advapi32.CredFree(pcred)
+
+
+def _win_text(blob: bytes) -> str:
+    try:
+        return blob.decode("utf-16-le")
+    except UnicodeDecodeError:
+        # an entry of this name that another program wrote in another
+        # format: say so, never a traceback and never "not stored"
+        raise KeychainError("the Windows Credential Manager entry for this "
+                            "key is not in a format StuntKey can read "
+                            "(another program may have written it)") from None
+
+
+def _win_write(ct, advapi32, CREDENTIAL, target: str, account: str, key: str) -> None:
+    blob = key.encode("utf-16-le")
+    _check_windows_size(blob)
+    if len(account) > WINDOWS_MAX_USERNAME:
+        raise KeychainError("Windows Credential Manager cannot keep a "
+                            "variable name this long.")
+    if len(target) > WINDOWS_MAX_TARGET:
+        raise KeychainError("Windows Credential Manager cannot keep a "
+                            "service name this long.")
+    buf = ct.create_string_buffer(blob, len(blob))
+    cred = CREDENTIAL()
+    cred.Flags = 0
+    cred.Type = CRED_TYPE_GENERIC
+    cred.TargetName = target
+    cred.Comment = "stored by stuntkey"
+    cred.CredentialBlobSize = len(blob)
+    cred.CredentialBlob = ct.cast(buf, ct.POINTER(ct.c_ubyte))
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE
+    cred.AttributeCount = 0
+    cred.Attributes = None
+    cred.TargetAlias = None
+    cred.UserName = account
+    if not advapi32.CredWriteW(ct.byref(cred), 0):
+        raise KeychainError(_win_error_words(_win_last_error(ct), "save"))
+
+
+def _win_old_is_ours(ct, advapi32, CREDENTIAL, old: str, account: str) -> bool:
+    """Is the 0.9.8-style entry `old` this variable's own (and not the other
+    value of a two-value service)?"""
+    found = _win_entry(ct, advapi32, CREDENTIAL, old)
+    return found is not None and found[1] == account
+
+
 def _windows(op: str, service: str, account: str, key: str | None,
              ctypes_mod=None, prefix: str = TARGET_PREFIX) -> str | None:
     ct = ctypes_mod
@@ -327,50 +437,54 @@ def _windows(op: str, service: str, account: str, key: str | None,
         ct = ctypes
     advapi32 = ct.windll.advapi32
     CREDENTIAL = _win_structs(ct)
-    target = target_name(service, prefix)
+    target = windows_target(service, account, prefix)
+    old = target_name(service, prefix)          # the name up to 0.9.8
+    shared = service in _WIN_SHARED_OLD
     if op == "store":
-        blob = (key or "").encode("utf-16-le")
-        _check_windows_size(blob)
-        if len(account) > WINDOWS_MAX_USERNAME:
-            raise KeychainError("Windows Credential Manager cannot keep a "
-                                "variable name this long.")
-        buf = ct.create_string_buffer(blob, len(blob))
-        cred = CREDENTIAL()
-        cred.Flags = 0
-        cred.Type = CRED_TYPE_GENERIC
-        cred.TargetName = target
-        cred.Comment = "stored by stuntkey"
-        cred.CredentialBlobSize = len(blob)
-        cred.CredentialBlob = ct.cast(buf, ct.POINTER(ct.c_ubyte))
-        cred.Persist = CRED_PERSIST_LOCAL_MACHINE
-        cred.AttributeCount = 0
-        cred.Attributes = None
-        cred.TargetAlias = None
-        cred.UserName = account
-        if not advapi32.CredWriteW(ct.byref(cred), 0):
-            raise KeychainError(_win_error_words(_win_last_error(ct), "save"))
+        _win_write(ct, advapi32, CREDENTIAL, target, account, key or "")
+        _resave.pop((service, account), None)
+        # this variable's stale copy under the old name would otherwise stay
+        # in the Credential Manager for good. Best effort: the key is saved.
+        try:
+            if not shared and _win_old_is_ours(ct, advapi32, CREDENTIAL, old, account):
+                advapi32.CredDeleteW(old, CRED_TYPE_GENERIC, 0)
+        except KeychainError:
+            pass
         return None
     if op == "read":
-        pcred = ct.POINTER(CREDENTIAL)()
-        if not advapi32.CredReadW(target, CRED_TYPE_GENERIC, 0, ct.byref(pcred)):
-            _win_unreachable(_win_last_error(ct))     # "not there" is None; "cannot ask" raises
+        found = _win_entry(ct, advapi32, CREDENTIAL, target)
+        if found is not None:
+            return _win_text(found[0])
+        found = _win_entry(ct, advapi32, CREDENTIAL, old)
+        if found is None:
             return None
+        blob, user = found
+        if not shared and user != account:
+            # the old entry is the OTHER value of this service (the last one
+            # saved won): never hand it out under this variable's name
+            _resave[(service, account)] = str(user or "")
+            return None
+        value = _win_text(blob)
+        if prefix != TARGET_PREFIX:
+            return value            # a 0.8 entry: `stuntkey migrate` moves those
+        # Move it to the new name: write, read back, and only then remove the
+        # old one. Best effort - the key was read and is returned either way.
         try:
-            c = pcred.contents
-            blob = ct.string_at(c.CredentialBlob, c.CredentialBlobSize)
-        finally:
-            advapi32.CredFree(pcred)
-        try:
-            return blob.decode("utf-16-le")
-        except UnicodeDecodeError:
-            # an entry of this name that another program wrote in another
-            # format: say so, never a traceback and never "not stored"
-            raise KeychainError("the Windows Credential Manager entry for this "
-                                "key is not in a format StuntKey can read "
-                                "(another program may have written it)") from None
+            _win_write(ct, advapi32, CREDENTIAL, target, account, value)
+            back = _win_entry(ct, advapi32, CREDENTIAL, target)
+            if back is not None and back[0] == blob and not shared:
+                advapi32.CredDeleteW(old, CRED_TYPE_GENERIC, 0)
+        except KeychainError:
+            pass
+        return value
     ok = advapi32.CredDeleteW(target, CRED_TYPE_GENERIC, 0)
     if not ok:
         _win_unreachable(_win_last_error(ct))
+    # ... and the entry under the old name, when it is this variable's (the
+    # other value of a two-value service is left for its own delete)
+    if _win_old_is_ours(ct, advapi32, CREDENTIAL, old, account):
+        ok = bool(advapi32.CredDeleteW(old, CRED_TYPE_GENERIC, 0)) or ok
+    _resave.pop((service, account), None)
     return None if ok else ""
 
 
@@ -464,8 +578,11 @@ def _integrity_in_file(directory: str, create: bool, store_mod,
         got = _read()               # another process may have made it meanwhile
         if got:
             return got
-        store_mod.write_private(path, secrets.token_hex(32) + "\n")
-    return _read()
+        fresh = secrets.token_hex(32)
+        store_mod.write_private(path, fresh + "\n")
+    # not read back: on Windows a scanner may hold the new file for a moment, and a
+    # failure here would leave a saved key that the caller believes was not saved
+    return bytes.fromhex(fresh)
 
 
 def sign(key: bytes, data: bytes) -> str:
@@ -490,6 +607,8 @@ def _dispatch(op: str, backend: str, service: str, account: str,
     forced = test_backend()
     if forced:
         backend = forced
+    if op == "store":
+        check_storable(service, account, key)     # every path to an OS tool
     if backend.startswith(TEST_PREFIX):
         return _test_store(op, backend, service, account, key, prefix)
     try:
@@ -515,7 +634,9 @@ def _dispatch(op: str, backend: str, service: str, account: str,
 def store(service: str, env_var: str, key: str, backend: str | None = None,
           run=subprocess.run, ctypes_mod=None) -> str:
     """Store the key. Returns the backend used. Raises KeychainError when
-    there is no backend or the OS tool refused."""
+    there is no backend or the OS tool refused, or the key has a line break
+    in it (check_storable)."""
+    check_storable(service, env_var, key)
     backend = backend or detect_backend()
     if backend is None:
         raise KeychainError("no OS keychain available on this system")
@@ -557,7 +678,21 @@ def read(service: str, env_var: str, backend: str | None = None,
     if key is None and _had_oathkey():     # saved by 0.8 (oathkey), not migrated yet
         key = _dispatch("read", backend, service, env_var, None, run, ctypes_mod,
                         LEGACY_PREFIX)
+    if key is None:
+        _tell_resave(service, env_var)
     return key
+
+
+def _tell_resave(service: str, env_var: str) -> None:
+    """Say once, in words, that this value must be saved again (Windows, a
+    two-value service saved by 0.9.8 or earlier)."""
+    note = resave_note(service, env_var)
+    if note and (service, env_var) not in _resave_told:
+        _resave_told.add((service, env_var))
+        try:
+            sys.stderr.write(f"stuntkey: {note}\n")
+        except (OSError, ValueError):
+            pass
 
 
 def _had_oathkey() -> bool:
@@ -698,8 +833,10 @@ def gather(recipe: dict, backend: str | None = None, read_fn=None,
         if key is None and unavailable is not None:
             raise unavailable
         if key is None:
+            note = resave_note(recipe["service"], var)
             raise KeychainError(f"no key stored for '{recipe['service']}'"
-                                + ("" if var == recipe["env_var"] else f" ({var})"))
+                                + ("" if var == recipe["env_var"] else f" ({var})")
+                                + (f". {note}" if note else ""))
         found[var] = key
     return found
 

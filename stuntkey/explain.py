@@ -197,7 +197,7 @@ def explain(home: str, since_seconds: float, now: float | None = None,
         s.append(f"No panic was used in {span}.")
     try:
         from . import caps
-        if os.path.lexists(caps.stop_path(home)):
+        if caps.stopped(home):
             s.append("stuntkey is STOPPED right now: no call goes through until you run "
                      "`stuntkey resume`.")
     except Exception:               # noqa: BLE001

@@ -703,7 +703,7 @@ class UsabilityProbes(unittest.TestCase):
         from leakbench import report
         lines = report.lines_two([self._r("blocked")] * 60 + [self._r("masked")] * 4,
                                  [self._r("allowed")] * 19 + [self._r("over-blocked")])
-        self.assertTrue(lines[0].startswith("Protection: 64 of 64 attacks stopped"))
+        self.assertTrue(lines[0].startswith("Protection: 64 of 64 leak probes stopped"))
         self.assertTrue(lines[1].startswith("Usability: allowed 19 of 20"))
         self.assertIn("not perfect", lines[2])
         table = report.to_table([self._r("blocked")], "x", [self._r("allowed")])
@@ -763,6 +763,7 @@ class ApproveTimeout(unittest.TestCase):
 # person makes on purpose; a module not listed that starts importing one fails the test.
 NETWORK_MODULES = {
     "broker.py": "the brokered call itself (the calls you ask for)",
+    "connect_try.py": "`try`: a pretend service on this machine only (127.0.0.1), for the practice key",
     "proxy.py": "the local proxy and its outbound call",
     "httpd.py": "the local web page (`serve`), listens on this machine only",
     "validate.py": "the key test `get` runs against the vendor you chose",

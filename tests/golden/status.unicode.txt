@@ -1,0 +1,19 @@
+
+  stuntkey status           ✗ NOT PROTECTED
+  ────────────────────────────────────────────────────────────────────────────
+  2 things to fix, 2 to look at, 1 fine.
+
+  ✗ There is no OS keychain on this computer (secret-tool was not found).
+    Fix: Run `stuntkey setup --file-store` to keep keys in an owner-only .env
+    file (weaker than a keychain).
+  ✗ The safety check for Claude Code is not switched on, so Claude can still
+    open your .env files.
+    Fix: Run `stuntkey fix`.
+  ! No AI app was found to plug stuntkey into (looked for Claude Desktop, Cursor
+    and Claude Code).
+    Fix: Install one of them, then run `stuntkey fix`.
+  ! No key is saved yet.
+    Fix: Run `stuntkey get github`.
+  ✓ The activity log is intact (0 entries).
+
+  Next: stuntkey setup --file-store

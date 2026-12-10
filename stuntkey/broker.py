@@ -16,22 +16,28 @@ import contextlib
 import functools
 import hashlib
 import hmac
-import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
-import ssl
+import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
-from . import validate as _v
+from ._lazy import LazyModule as _LazyModule
+from .brokererror import BrokerError  # noqa: F401  (defined in brokererror.py: re-exported)
 from .scrub import Scrubber, loosely_contains, scrub_text
+
+# Loaded the first time a call goes out. `status` and the Claude Code hook use
+# only the activity log from this module, and these cost them about 45 ms.
+_v = _LazyModule("stuntkey.validate")
+ssl = _LazyModule("ssl")
+_httpclient = _LazyModule("http.client")
+_urlrequest = _LazyModule("urllib.request")
+_urlerror = _LazyModule("urllib.error")
 
 MAX_BODY_OUT = 1_000_000      # most we read back
 RETURN_CAP = 24_000           # default most the MCP call_api hands to the AI
@@ -78,14 +84,6 @@ def _clean(text, limit=80) -> str:
     return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
 
 
-class BrokerError(Exception):
-    """A refusal or failure. The text never contains the key."""
-
-    def __init__(self, message: str, code: int = 5):
-        super().__init__(message)
-        self.code = code        # 5 = refused by policy, 7 = network, 4 = auth
-
-
 class Policy:
     """What this session may do. Defaults are the safe ones."""
 
@@ -118,7 +116,8 @@ class Policy:
             self.calls += 1
             self._stamps.append(now)
 
-    def gate(self, service: str, method: str, path: str, body=None, query=None) -> None:
+    def gate(self, service: str, method: str, path: str, body=None, query=None,
+             host: str | None = None) -> None:
         """Route policy, kill switch and caps: checked before every call. `body`
         (bytes) and `query` (dict) let the route policy tell a GraphQL query from
         a mutation (policy.graphql_kind)."""
@@ -126,9 +125,39 @@ class Policy:
         home = self.limits_home()
         route.check(route.load(home, self.project_dir or os.getcwd()),
                     service, method, path, body=body, query=query)
+        pf = self._project_policy()
+        if pf is not None and host:
+            from . import policyfile
+            policyfile.enforce(pf, service, host, self.service_calls.get(service, 0))
         with self.lock:
             caps.begin(home, service, self.service_calls.get(service, 0))
             self.service_calls[service] = self.service_calls.get(service, 0) + 1
+
+    def _project_policy(self):
+        from . import policyfile
+        return policyfile.load_checked(self.limits_home(), self.project_dir or os.getcwd())
+
+    def needs_host_approval(self, service: str, host: str) -> bool:
+        """First use of service+host this run (policy.json `approval`: session = once
+        per run, once = remembered across runs, always = every time)."""
+        from . import policyfile
+        mode = policyfile.approval_mode(self._project_policy(), service)
+        if mode == "always":
+            return True
+        if (service, host) in self.approved_hosts:
+            return False
+        return not (mode == "once" and policyfile.seen_once(
+            self.limits_home(), self.project_dir or os.getcwd(), service, host))
+
+    def note_host_approved(self, service: str, host: str) -> None:
+        from . import policyfile
+        mode = policyfile.approval_mode(self._project_policy(), service)
+        if mode == "always":
+            return
+        self.approved_hosts.add((service, host))
+        if mode == "once":
+            policyfile.remember_once(self.limits_home(), self.project_dir or os.getcwd(),
+                                     service, host)
 
     def add_tokens(self, service: str, n: int) -> None:
         from . import caps
@@ -178,7 +207,10 @@ def is_public_ip(text: str) -> bool:
 def resolve_public(host: str, port: int = 443, resolver=None) -> str:
     """One public IP for host, or refuse. Every address it resolves to must
     be public, so a name that also points inside is not accepted."""
-    infos = (resolver or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
+    try:
+        infos = (resolver or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
+    except OSError:       # socket.gaierror: an unresolvable name is a refusal, not a crash
+        raise BrokerError(f"could not resolve {_clean(host, 80)}", 7) from None
     ips = []
     for info in infos:
         ip = info[4][0].split("%")[0]
@@ -191,17 +223,97 @@ def resolve_public(host: str, port: int = 443, resolver=None) -> str:
     return ips[0]
 
 
-class _Pinned(http.client.HTTPSConnection):
-    """Connect to the IP we already checked, but verify the certificate for
-    the real name (so DNS cannot change its answer between check and use)."""
+_TLS = None
+_TLS_LOCK = threading.Lock()
 
-    def __init__(self, host, ip=None, **kw):
-        super().__init__(host, **kw)
-        self._ip = ip
 
-    def connect(self):
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+def _system_roots(ctx) -> int:
+    """Load this computer's own trusted roots into `ctx` WITHOUT asking the environment.
+    Returns how many places gave something."""
+    found = 0
+    if sys.platform == "win32":
+        # the Windows certificate stores (what ssl.load_default_certs reads there)
+        for store in ("CA", "ROOT"):
+            try:
+                blob = bytearray()
+                for cert, encoding, trust in ssl.enum_certificates(store):
+                    if encoding == "x509_asn" and (
+                            trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+                        blob.extend(cert)
+                if blob:
+                    ctx.load_verify_locations(cadata=bytes(blob))
+                    found += 1
+            except (OSError, ssl.SSLError, ValueError):
+                pass
+    # the places this Python's OpenSSL was BUILT to look (openssl_cafile / openssl_capath),
+    # not `.cafile` / `.capath`, which give SSL_CERT_FILE / SSL_CERT_DIR when those are set
+    paths = ssl.get_default_verify_paths()
+    cafile = paths.openssl_cafile if os.path.isfile(paths.openssl_cafile or "") else None
+    capath = paths.openssl_capath if os.path.isdir(paths.openssl_capath or "") else None
+    if cafile or capath:
+        try:
+            ctx.load_verify_locations(cafile=cafile, capath=capath)
+            found += 1
+        except (OSError, ssl.SSLError):
+            pass
+    return found
+
+
+def tls_context(fresh: bool = False):
+    """The TLS settings for every call that carries a key. Built by hand, not with
+    ssl.create_default_context(), so three environment variables a program around us
+    could set are NOT obeyed:
+      SSLKEYLOGFILE  create_default_context() writes each connection's secrets to that
+                     file; with them a recorded connection (and the key in it) can be read.
+      SSL_CERT_FILE, SSL_CERT_DIR  OpenSSL's default-locations lookup takes its trusted
+                     roots from there, so whoever sets them chooses who may pose as the API.
+    The roots come from the computer's own store instead (the Windows certificate
+    stores; elsewhere the locations this Python's OpenSSL was built with, which is where
+    python.org, Homebrew and Linux distributions put theirs). If that gives nothing at
+    all (an unusual build with no store of its own), the default lookup is used after
+    all, because refusing every call would be worse; the key log stays off either way.
+    A company that inspects TLS should add its root to the system store, not to
+    SSL_CERT_FILE. The name is checked and TLS 1.2 is the oldest version taken."""
+    global _TLS
+    with _TLS_LOCK:
+        if _TLS is not None and not fresh:
+            return _TLS
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)      # verifies the chain and the name
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if not _system_roots(ctx):
+            ctx.load_default_certs()
+        if not fresh:
+            _TLS = ctx
+        return ctx
+
+
+@functools.lru_cache(maxsize=1)
+def _pinned():
+    """The _Pinned connection class, made on first use so that importing this
+    module does not load http.client. `broker._Pinned` still works (see
+    __getattr__ below)."""
+
+    class _Pinned(_httpclient.HTTPSConnection):
+        """Connect to the IP we already checked, but verify the certificate for
+        the real name (so DNS cannot change its answer between check and use)."""
+
+        def __init__(self, host, ip=None, **kw):
+            if kw.get("context") is None:
+                kw["context"] = tls_context()
+            super().__init__(host, **kw)
+            self._ip = ip
+
+        def connect(self):
+            sock = socket.create_connection((self._ip, self.port), self.timeout)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+    return _Pinned
+
+
+def __getattr__(name: str):
+    if name == "_Pinned":
+        return _pinned()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _dropped_connection(exc) -> bool:
@@ -209,7 +321,7 @@ def _dropped_connection(exc) -> bool:
     without a reply)? Only then is a second try of a READ worth making: a
     timeout may mean a slow server, and a certificate problem will not mend."""
     reason = getattr(exc, "reason", exc)
-    return isinstance(reason, (ConnectionError, http.client.RemoteDisconnected)) and not isinstance(
+    return isinstance(reason, (ConnectionError, _httpclient.RemoteDisconnected)) and not isinstance(
         reason, ssl.SSLError)
 
 
@@ -235,27 +347,27 @@ def _net_words(exc) -> str:
     return "network error talking to the API"
 
 
-def _real_send(req: urllib.request.Request, ip: str, timeout: float):
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
+def _real_send(req: _urlrequest.Request, ip: str, timeout: float):
+    class NoRedirect(_urlrequest.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
             return None
 
-    class Pin(urllib.request.HTTPSHandler):
+    class Pin(_urlrequest.HTTPSHandler):
         def https_open(self, r):
-            return self.do_open(functools.partial(_Pinned, ip=ip), r)
+            return self.do_open(functools.partial(_pinned(), ip=ip), r)
 
     # ProxyHandler({}) ignores HTTP(S)_PROXY: a proxy would defeat the pin
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+    opener = _urlrequest.build_opener(_urlrequest.ProxyHandler({}),
                                          Pin(), NoRedirect())
     attempts = 2 if req.get_method() in READ_METHODS else 1     # never retry a write
     for attempt in range(attempts):
         try:
             resp = opener.open(req, timeout=timeout)
             break
-        except urllib.error.HTTPError as e:
+        except _urlerror.HTTPError as e:
             resp = e
             break
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        except (_urlerror.URLError, OSError, _httpclient.HTTPException) as e:
             if attempt + 1 < attempts and _dropped_connection(e):
                 time.sleep(0.5)
                 continue
@@ -276,11 +388,11 @@ def open_stream(host: str, ip: str, method: str, target: str, headers: dict,
     is for tests only."""
     attempts = 2 if method in READ_METHODS else 1          # never retry a write
     for attempt in range(attempts):
-        conn = (connect or functools.partial(_Pinned, ip=ip))(host, timeout=timeout)
+        conn = (connect or functools.partial(_pinned(), ip=ip))(host, timeout=timeout)
         try:
             conn.request(method, target, body=body, headers=headers)
             return conn, conn.getresponse()
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, _httpclient.HTTPException) as e:
             conn.close()
             if attempt + 1 < attempts and _dropped_connection(e):
                 time.sleep(0.5)
@@ -420,7 +532,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
                 gate_body = json.dumps(body).encode()
             except (TypeError, ValueError):
                 gate_body = b"\x00"          # cannot be read: treated as unknown
-        policy.gate(recipe["service"], method, path, body=gate_body, query=query)
+        policy.gate(recipe["service"], method, path, body=gate_body, query=query, host=host)
     except BrokerError:
         _log(audit, recipe, values, method, "?", _clean(path), 0, 0, "refused")
         raise
@@ -450,6 +562,11 @@ def call(recipe: dict, values: dict, method: str, path: str,
             _log(audit, recipe, values, method, host, path, 0, 0, "refused")
             raise BrokerError("request body too large", 5)
 
+    from . import canary, caps
+    canary.guard([path, json.dumps(query) if query else "", data], "a broker call",
+                 home=policy.limits_home(), audit=audit, service=recipe["service"],
+                 notify=caps.notice)
+
     # permission: writes need a grant or a person's yes
     with policy.lock:
         if method in WRITE_METHODS and not policy.allow_write:
@@ -464,7 +581,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
             if not policy.ask(summary):
                 _log(audit, recipe, values, method, host, path, 0, 0, "denied")
                 raise BrokerError(NO_APPROVAL, 5)
-        elif (recipe["service"], host) not in policy.approved_hosts:
+        elif policy.needs_host_approval(recipe["service"], host):
             if policy.approve is not None:
                 if not policy.ask(f"First use of '{_clean(recipe['service'], 80)}' "
                                   f"(talks to {host}). Read-only requests will "
@@ -472,7 +589,7 @@ def call(recipe: dict, values: dict, method: str, path: str,
                                   + recipe_note(recipe) + "]"):
                     _log(audit, recipe, values, method, host, path, 0, 0, "denied")
                     raise BrokerError(NO_APPROVAL, 5)
-            policy.approved_hosts.add((recipe["service"], host))
+            policy.note_host_approved(recipe["service"], host)
 
     if audit is not None:
         audit.ready()
@@ -1339,6 +1456,17 @@ class AuditLog:
     def verify(self) -> tuple[bool, int]:
         d = self.verify_detail()
         return d["ok"], d["n"]
+
+    def chain_head(self) -> dict:
+        """{"ok", "n", "head", "mode"}: the whole log checked once, and the hash
+        of its last line (64 zeros for an empty log). The head is a keyed hash
+        of the line and the one before it, so a copy kept somewhere else pins
+        the log's history up to that line: it reveals no entry and no key.
+        (`stuntkey log checkpoint` writes it out; `log verify --against` checks it.)"""
+        d = self.verify_detail()
+        s = self._scan_full(self._key())
+        return {"ok": bool(d["ok"] and s["ok"]), "n": s["n"], "head": s["last"],
+                "mode": d["mode"], "rotated_files": self.rotated_files()}
 
     def describe(self) -> str:
         """One plain line for `status` / `audit` to print: empty when the log

@@ -15,6 +15,7 @@
   ],
   "key_url": "https://platform.claude.com/settings/keys",
   "scopes": [],
+  "llm": true,
   "service": "anthropic",
   "steps": [
     "Sign in to the Claude Console (platform.claude.com)",

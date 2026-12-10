@@ -4,6 +4,7 @@ include CHANGELOG.md
 recursive-include tests *.py
 global-exclude __pycache__ *.py[cod]
 include CONTRIBUTING.md
+include ROADMAP.md
 recursive-include .github *.yml *.md
 include docs/guide.md
 recursive-include docs/site *.html *.css *.svg *.png *.md
@@ -16,3 +17,13 @@ recursive-include packaging *.json *.js *.cmd *.yaml *.md
 
 # The Agent Leak Benchmark: tests/test_leakbench.py imports it.
 recursive-include leakbench *.py *.json *.md
+
+# Data files the tests read (golden screens, the benign-command corpus), the extra docs and
+# packaging scripts they check, and the two shim packages: the release workflow runs the
+# whole suite from the unpacked sdist, so all of these must be in it.
+recursive-include tests *.txt *.json
+include docs/*.md
+recursive-include packaging *.ps1 *.py *.rb
+recursive-include shim *.toml *.md *.py
+recursive-include shim-oathkey *.toml *.md *.py
+recursive-include stuntkey/data *.txt

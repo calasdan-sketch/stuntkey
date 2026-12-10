@@ -23,7 +23,13 @@ MCP "first use" window and the "3 refusals" stop):
   * AI-model calls stay prompt-free, as documented: the usual POST endpoints
     (SAFE_WRITES: chat, responses, messages, embeddings) and reading the model
     list (MODEL_READS). A consent window cannot show a long prompt, and these
-    are the whole point of the proxy.
+    are the whole point of the proxy. ONLY for a recipe marked `"llm": true`
+    (llm_ok): the built-in AI-model recipes, or a recipe of your own that says
+    so AND that you approved with `stuntkey recipe approve` (the approval is
+    tied to the file's bytes, so adding the mark later needs a new approval,
+    and the approval text names the mark). For any other recipe `POST
+    /v1/messages` is just a write: refused unless stuntkey.policy allows it,
+    and then asked every time.
   * Everything else is NOT prompt-free:
       - the first READ (GET/HEAD) to any other path of a service asks ONCE per
         service+host, like the MCP path ("First use of ..."). A yes is
@@ -43,8 +49,8 @@ sk_ph_<service>_<random> (mint_tokens). It is accepted only for that service; us
 another one it is refused and written to the activity log. Every run also has a signed
 session file (stuntkey/session.py) with a time limit (`--ttl`, default 8 hours) that
 `stuntkey revoke` and `stuntkey sessions` manage; `--max-calls N` caps a run. What a
-placeholder does NOT prevent: a program running as you can still ask the Windows
-password vault for a key itself, or delete the sessions folder. It stops a leaked
+placeholder does NOT prevent: a program running as you can still ask the computer's
+keychain for a key itself, or delete the sessions folder. It stops a leaked
 environment from working for other services, after the run, or once revoked.
 
 What the program gets in its environment: an ALLOW-LIST (see ALLOW_ENV), not a
@@ -91,7 +97,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-from . import broker, caps, httpd
+from . import broker, caps, httpd, ostext
 from . import session as session_mod
 from . import policy as route
 from . import recipes as recipes_mod
@@ -101,20 +107,98 @@ from .scrub import Scrubber, loosely_contains
 # SDK base-URL variables checked against each official SDK's _client.py
 # (openai-python, anthropic-sdk-python, groq-python, together-py), with the
 # suffix that makes the SDK's own paths land on the recipe host's paths.
-# Other recipes (openrouter, mistral, ...) still work at /<service>/... with
-# --print-env, but no base-URL variable is set for them.
 ENV = {"openai": ("OPENAI_BASE_URL", "/openai/v1"),
        "anthropic": ("ANTHROPIC_BASE_URL", "/anthropic"),
        "groq": ("GROQ_BASE_URL", "/groq"),
-       "together": ("TOGETHER_BASE_URL", "/together")}
+       "together": ("TOGETHER_BASE_URL", "/together"),
+       # Google's own SDK (google-genai) reads GOOGLE_GEMINI_BASE_URL when no base URL is
+       # passed in code, and adds /v1beta/models/... itself. Read on 2026-12-04 in
+       # https://raw.githubusercontent.com/googleapis/python-genai/v3.1.0/google/genai/_base_url.py
+       "google-gemini": ("GOOGLE_GEMINI_BASE_URL", "/google-gemini")}
+# More names an SDK reads its KEY from, beside the recipe's own variable: they get the
+# placeholder too. google-genai: "Set the GEMINI_API_KEY or GOOGLE_API_KEY ... if both
+# are set, GOOGLE_API_KEY takes precedence" (README of python-genai v3.1.0, same date).
+EXTRA_KEY_VARS = {"google-gemini": ("GOOGLE_API_KEY",)}
+# No variable is set for Mistral or OpenRouter, because their official SDKs read none for
+# the address (checked 2026-12-04: Mistral's client-python README lists only the
+# `server_url` argument, https://github.com/mistralai/client-python/blob/main/README.md ;
+# OpenRouter's Python SDK page names only OPENROUTER_API_KEY,
+# https://openrouter.ai/docs/sdks/python). They are carried at /mistral/... and
+# /openrouter/...: `--generic` gives the placeholder key plus STUNTKEY_URL_MISTRAL /
+# STUNTKEY_URL_OPENROUTER to pass in code, e.g.
+#   Mistral(server_url=os.environ["STUNTKEY_URL_MISTRAL"])
+#   OpenAI(base_url=os.environ["STUNTKEY_URL_OPENROUTER"] + "/api/v1")
+# and `--map NAME=mistral` does it for a program that reads its address from NAME.
 EXTRA_DROP = ("ANTHROPIC_AUTH_TOKEN",)     # makes the Anthropic SDK send its own Bearer
 
 SAFE_WRITES = {"/v1/chat/completions", "/v1/completions", "/v1/responses",
                "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings",
                "/openai/v1/chat/completions", "/openai/v1/embeddings",
-               "/api/v1/chat/completions"}
+               "/api/v1/chat/completions",
+               # Gemini's OpenAI-compatible endpoint (base .../v1beta/openai/):
+               # https://ai.google.dev/gemini-api/docs/openai
+               "/v1beta/openai/chat/completions", "/v1beta/openai/embeddings"}
 # reading the list of AI models is also prompt-free (the SDKs do it on start)
-MODEL_READS = ("/v1/models", "/openai/v1/models", "/api/v1/models")
+MODEL_READS = ("/v1/models", "/openai/v1/models", "/api/v1/models",
+               "/v1beta/openai/models", "/v1beta/models")
+# Writes whose path holds the model's name, per service. Gemini's own API: "post
+# https://generativelanguage.googleapis.com/v1beta/{model=models/*}:generateContent" and
+# :streamGenerateContent (https://ai.google.dev/api/generate-content), :countTokens
+# (https://ai.google.dev/api/tokens), :embedContent and :batchEmbedContents
+# (https://ai.google.dev/api/embeddings).
+SERVICE_WRITES = {"google-gemini": re.compile(
+    r"/v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]{0,99}:"
+    r"(?:generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents)\Z")}
+# A route that wants the key in another place than the recipe's check call. Gemini's
+# OpenAI-compatible endpoint is documented with `Authorization: Bearer $GEMINI_API_KEY`
+# (https://ai.google.dev/gemini-api/docs/openai); the recipe's own call uses x-goog-api-key.
+ROUTE_AUTH = {"google-gemini": ("/v1beta/openai/", {"type": "bearer"})}
+
+# ---- token caps: what each vendor documents (checked 2026-12-04) -------------------
+# A streamed OpenAI-style answer reports its token count only when asked to; the proxy
+# asks when the program did not, for the routes whose vendor documents the field:
+#   OpenAI chat: `stream_options` has `include_usage`; "an extra chunk will be streamed
+#     as the final chunk" with the usage (https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/
+#     and https://developers.openai.com/cookbook/examples/how_to_stream_completions)
+#   OpenAI completions: "stream_options ... an additional chunk will be streamed before
+#     the data: [DONE] message" (https://developers.openai.com/api/reference/resources/completions/methods/create/)
+#   Gemini OpenAI-compatible: the page's own example sets stream_options include_usage
+#     (https://ai.google.dev/gemini-api/docs/openai)
+# NOT injected: OpenAI /v1/responses (its stream ends with the usage anyway; no such
+# field), Anthropic (always reports usage), OpenRouter ("Deprecated: This field has no
+# effect. Full usage details are always included."), Groq, Together and Mistral (their
+# reference pages do not list include_usage).
+USAGE_STREAM = {("openai", "/v1/chat/completions"), ("openai", "/v1/completions"),
+                ("google-gemini", "/v1beta/openai/chat/completions")}
+# The output ceiling, used ONLY when a token cap is set for the key: (fields a program
+# may have set: each is lowered to what is left of the cap; the field to add when it set
+# none, or None when the vendor's page did not settle which one is safe to add).
+#   OpenAI chat: both names appear on its pages; which to add for every model was not
+#     confirmed, so a field is lowered but never added.
+#   OpenAI completions: max_tokens (same page as above). OpenAI responses:
+#     max_output_tokens (https://developers.openai.com/api/reference/resources/responses/methods/create/)
+#   Anthropic: max_tokens, "The maximum number of tokens to generate before stopping."
+#     (https://platform.claude.com/docs/en/api/messages/create.md)
+#   Groq: max_completion_tokens; max_tokens is "Deprecated in favor of
+#     max_completion_tokens" (https://console.groq.com/docs/api-reference.md)
+#   Together: max_tokens (https://docs.together.ai/reference/chat-completions)
+#   Mistral: max_tokens (https://docs.mistral.ai/api/endpoint/chat)
+#   OpenRouter: max_completion_tokens; max_tokens "deprecated, use max_completion_tokens"
+#     (https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
+#   Gemini (OpenAI-compatible): its page names neither field, so none is set.
+CEILING = {
+    ("openai", "/v1/chat/completions"): (("max_completion_tokens", "max_tokens"), None),
+    ("openai", "/v1/completions"): (("max_tokens",), "max_tokens"),
+    ("openai", "/v1/responses"): (("max_output_tokens",), "max_output_tokens"),
+    ("anthropic", "/v1/messages"): (("max_tokens",), "max_tokens"),
+    ("groq", "/openai/v1/chat/completions"): (("max_completion_tokens", "max_tokens"),
+                                              "max_completion_tokens"),
+    ("together", "/v1/chat/completions"): (("max_tokens",), "max_tokens"),
+    ("together", "/v1/completions"): (("max_tokens",), "max_tokens"),
+    ("mistral", "/v1/chat/completions"): (("max_tokens",), "max_tokens"),
+    ("openrouter", "/api/v1/chat/completions"): (("max_completion_tokens", "max_tokens"),
+                                                 "max_completion_tokens"),
+}
 REQ_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta",
                "openai-beta", "idempotency-key"}
 RESP_HEADERS = {"content-type", "retry-after", "request-id", "x-request-id"}
@@ -323,7 +407,8 @@ def child_env(catalog: dict, base: str, token: str, environ=None, keep=(),
     for service, (var, suffix) in ENV.items():
         if service in catalog and tok(service):
             env[var] = base + suffix
-            for key_var in recipes_mod.env_vars(catalog[service]):
+            for key_var in (*recipes_mod.env_vars(catalog[service]),
+                            *EXTRA_KEY_VARS.get(service, ())):
                 env[key_var] = tok(service)
     for var, (service, suffix) in (maps or {}).items():
         env[var] = f"{base}/{service}{suffix}"
@@ -431,6 +516,131 @@ def prompt_free(method: str, path: str) -> bool:
         plain == p or plain.startswith(p + "/") for p in MODEL_READS)
 
 
+def llm_ok(recipe: dict) -> bool:
+    """Is this an AI-model service whose usual calls go through without a question?
+    The recipe must say `"llm": true`, and a recipe from your own recipes folder
+    counts only once you approved it (remote.recipe_use_problem): a file a program
+    dropped there cannot give itself the mark."""
+    if not isinstance(recipe, dict) or recipe.get("llm") is not True:
+        return False
+    if recipe.get("_builtin") is True and not recipe.get("_needs_approval"):
+        return True
+    try:
+        from . import remote
+        return remote.recipe_use_problem(recipe) is None
+    except Exception:
+        return False
+
+
+def llm_free(recipe: dict, method: str, path: str) -> bool:
+    """prompt_free, for this recipe: False for every recipe that is not an approved
+    AI-model one, whatever the path looks like."""
+    if not llm_ok(recipe):
+        return False
+    if prompt_free(method, path):
+        return True
+    rule = SERVICE_WRITES.get(recipe.get("service"))
+    return bool(rule and method == "POST" and rule.fullmatch(path))
+
+
+def shape_body(service: str, path: str, body, headers, tokens_left):
+    """The request body with (a) `stream_options.include_usage` switched on for a
+    streamed OpenAI-style call that did not set it, so the answer's tokens can be
+    counted, and (b) the output ceiling lowered to `tokens_left` when a token cap is
+    set (`tokens_left` is None when it is not: then no ceiling is touched or added).
+    Only the routes in USAGE_STREAM / CEILING; anything that is not plain JSON is
+    returned as it came."""
+    key = (service, path)
+    ceiling = CEILING.get(key) if tokens_left is not None else None
+    if not body or (key not in USAGE_STREAM and not ceiling):
+        return body
+    if (headers.get("Content-Encoding") or "").strip().lower() not in ("", "identity"):
+        return body
+    try:
+        doc = json.loads(body)
+    except (ValueError, RecursionError):
+        return body
+    if not isinstance(doc, dict):
+        return body
+    changed = False
+    if key in USAGE_STREAM and doc.get("stream") is True:
+        opts = doc.get("stream_options")
+        if opts is None:
+            doc["stream_options"], changed = {"include_usage": True}, True
+        elif isinstance(opts, dict) and (
+                "include_usage" not in opts
+                or (tokens_left is not None and opts.get("include_usage") is not True)):
+            # with a token cap, a program may not switch the count off
+            opts["include_usage"], changed = True, True
+    if ceiling:
+        fields, add = ceiling
+        seen = False
+        for name in fields:
+            value = doc.get(name)
+            if isinstance(value, int) and not isinstance(value, bool):
+                seen = True
+                if value > tokens_left:
+                    doc[name], changed = tokens_left, True
+        if not seen and add:
+            doc[add], changed = tokens_left, True
+    return json.dumps(doc).encode("utf-8") if changed else body
+
+
+INJECT_MAX_BODY = 4 * 1024 * 1024    # bigger bodies are not searched for a placeholder
+
+
+def values_secret(recipe: dict, values: dict):
+    """The one secret text a placeholder stands for, or None (a recipe with several
+    fields has no single answer, so nothing is substituted)."""
+    try:
+        cred = broker.credentials(recipe, values)
+    except (KeyError, TypeError):
+        return None
+    return cred if isinstance(cred, str) and cred else None
+
+
+def inject_placeholder(ph, secret, target: str, body, headers):
+    """Swap this service's own placeholder for the real key where a program put it:
+    the URL path or query (`?api_key=<placeholder>`) and the request body (a JSON
+    field or a form field). Returns (target, body, skipped_reason or None).
+
+    Bodies that cannot be searched safely are sent as they are with the placeholder
+    still in them (so the key is NOT injected) and the reason is returned for the
+    activity log: compressed, multipart, or larger than 4 MiB."""
+    if not ph or not secret:
+        return target, body, None
+    if ph in target:
+        target = target.replace(ph, urllib.parse.quote(secret, safe=""))
+    if not body or ph.encode() not in body:
+        return target, body, None
+    enc = (headers.get("Content-Encoding") or "").strip().lower()
+    ctype = (headers.get("Content-Type") or "").lower()
+    if enc not in ("", "identity"):
+        return target, body, "inject-skipped-compressed"
+    if "multipart/" in ctype:
+        return target, body, "inject-skipped-multipart"
+    if len(body) > INJECT_MAX_BODY:
+        return target, body, "inject-skipped-too-big"
+    if "json" in ctype:
+        real = json.dumps(secret)[1:-1]
+    elif "x-www-form-urlencoded" in ctype:
+        real = urllib.parse.quote_plus(secret)
+    else:
+        real = secret
+    return target, body.replace(ph.encode(), real.encode()), None
+
+
+def note_skip(audit, recipe, method: str, host: str, reason: str) -> None:
+    if audit is None:
+        return
+    try:
+        audit.write({"service": recipe.get("service"), "method": method,
+                     "host": _clean_host(host), "path": "", "status": 0, "bytes": 0,
+                     "result": reason, "ms": 0})
+    except Exception:
+        pass
+
+
 BODY_SECONDS = 120.0           # the whole request body must arrive within this
 
 
@@ -459,7 +669,9 @@ def _given_token(headers) -> str:
     auth = headers.get("Authorization") or ""
     if auth[:7].lower() == "bearer ":
         return auth[7:].strip()
-    return (headers.get("x-api-key") or headers.get("api-key") or "").strip()
+    # x-goog-api-key: where Google's SDK puts its key
+    return (headers.get("x-api-key") or headers.get("api-key")
+            or headers.get("x-goog-api-key") or "").strip()
 
 
 def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
@@ -502,12 +714,32 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
         def log_message(self, *a):
             pass
 
+        def _bad_request_head(self) -> str | None:
+            """Why the request's header block cannot be trusted, or None. A header
+            value with a CR or LF in it (an obs-fold continuation line, or a bare
+            line break smuggled into a value) is refused, and so is a
+            Content-Length that is not plain ASCII digits (Python's int() takes
+            `1_0` as 10 and ` +5 ` as 5, a server in front may read it
+            differently)."""
+            try:
+                items = list(self.headers.items())
+            except Exception:
+                return "bad request"
+            for k, v in items:
+                if "\r" in str(v) or "\n" in str(v) or "\r" in str(k) or "\n" in str(k):
+                    return "bad request: a header value contains a line break"
+            for v in self.headers.get_all("Content-Length") or []:
+                if not _STRICT_LENGTH.fullmatch(str(v).strip()):
+                    return "bad request: Content-Length must be only digits"
+            return None
+
         def _drain(self) -> None:
             """Read (and throw away) a small unread request body before
             answering a refusal, so the client sees our message and not a
             'connection reset' while it is still sending."""
             try:
-                n = int((self.headers.get("Content-Length") or "0").strip() or 0)
+                raw_n = (self.headers.get("Content-Length") or "0").strip() or "0"
+                n = int(raw_n) if _STRICT_LENGTH.fullmatch(raw_n) else 0
                 if 0 < n <= 1_000_000 and self.headers.get("Transfer-Encoding") is None:
                     self.connection.settimeout(2)
                     left, end = n, time.monotonic() + 2
@@ -533,10 +765,16 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
         def _handle(self):
             if not httpd.local_only(self.headers, self.server.server_address[1]):
                 return self._fail(403, "forbidden")
+            why_bad = self._bad_request_head()
+            if why_bad:
+                return self._fail(400, why_bad)
             service, _, rest = self.path.lstrip("/").partition("/")
             given = _given_token(self.headers)
             holder = who(given)
             if holder is None:
+                from . import canary
+                canary.check_and_report(given, "the proxy (presented as a key)",
+                                        policy.limits_home(), audit, service, caps.notice)
                 self._drain()
                 return self._fail(401, "unauthorized: this key is not one this stuntkey run "
                                        "gave out (an earlier run may have ended or been "
@@ -594,6 +832,9 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 return self._fail(403, "forbidden")
             if tunnel is None:
                 return self._fail(403, "the tunnel is off; start with --tunnel")
+            why_bad = self._bad_request_head()
+            if why_bad:
+                return self._fail(400, why_bad)
             try:
                 scheme, _, blob = (self.headers.get("Proxy-Authorization") or "").partition(" ")
                 given = base64.b64decode(blob.strip(), validate=True).decode("utf-8").partition(":")[2]
@@ -687,15 +928,16 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             except Exception as e:
                 log("refused")
                 if "did not answer" in str(e):
-                    raise broker.BrokerError(
-                        "The computer's password vault did not answer, so no call was "
-                        "made. Unlock it (sign in to Windows again) and retry.", 5) from None
+                    raise broker.BrokerError(ostext.vault_did_not_answer(), 5) from None
                 from . import remote            # (was used without being imported: a NameError)
                 if isinstance(e, remote.RecipeNotApproved):
                     raise broker.BrokerError(str(e), 5) from None
                 raise broker.BrokerError(f"no key is stored for '{service}'. Run "
                                          f"`stuntkey get {service}` first.", 5) from None
             spec = dict(recipe["validate"], url=url)
+            other = ROUTE_AUTH.get(service)
+            if other and path.startswith(other[0]):
+                spec["auth"] = dict(other[1])
             req = _v._build_request(spec, broker.credentials(recipe, values))
             headers = {k: v for k, v in self.headers.items() if k.lower() in REQ_HEADERS}
             for k, v in req.header_items():          # static + credential headers win
@@ -703,6 +945,11 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 headers[k] = v
             parts = urllib.parse.urlsplit(req.full_url)
             target = parts.path + (f"?{parts.query}" if parts.query else "")
+            target, body, skipped = inject_placeholder(
+                table.get(service) or table.get("*"), values_secret(recipe, values),
+                target, body, self.headers)
+            if skipped:
+                note_skip(audit, recipe, method, host, skipped)
             try:
                 ip = broker.resolve_public(host, 443, resolver)
                 if audit is not None:
@@ -719,7 +966,12 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                 raise
             with contextlib.closing(conn):
                 secrets_ = [v for v in values.values() if isinstance(v, str)]
-                size, result = self._relay(resp, secrets_, service)
+                try:
+                    size, result = self._relay(resp, secrets_, service)
+                except broker.BrokerError:
+                    log("skipped-compressed", host, resp.status, 0,
+                        int((time.time() - started) * 1000))
+                    raise
             log(result, host, resp.status, size, int((time.time() - started) * 1000))
 
         def _check(self, recipe, method, path, query):
@@ -733,9 +985,14 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             policy.count()
             host, url = broker.build_url(
                 recipe, path, dict(urllib.parse.parse_qsl(query, keep_blank_values=True)))
-            if method in broker.WRITE_METHODS and path not in SAFE_WRITES:
+            if method in broker.WRITE_METHODS and not llm_free(recipe, method, path):
                 rules = route.load(policy.limits_home(), policy.project_dir or os.getcwd())
                 if service not in rules:
+                    if path in SAFE_WRITES and not llm_ok(recipe):
+                        raise broker.BrokerError(
+                            f"'{service}' is not marked as an AI-model service, so {method} "
+                            f"{path[:80]} was not sent without asking. A person can allow it "
+                            "in stuntkey.policy and run `stuntkey policy approve`.", 5)
                     raise broker.BrokerError(
                         f"The proxy only sends {method} to the usual AI endpoints (chat, "
                         f"responses, messages, embeddings), so {path[:80]} was not sent. A "
@@ -752,7 +1009,10 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             if len({x.strip() for x in lengths}) > 1:
                 raise broker.BrokerError("the request has two different lengths; refused", 5)
             try:
-                n = int(lengths[0].strip()) if lengths and lengths[0].strip() else 0
+                text_n = lengths[0].strip() if lengths else ""
+                if text_n and not _STRICT_LENGTH.fullmatch(text_n):
+                    raise ValueError("Content-Length is not plain digits")
+                n = int(text_n) if text_n else 0
             except ValueError:
                 n = -1
             if n < 0 or n > MAX_BODY:
@@ -760,8 +1020,17 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             if n and method in broker.READ_METHODS:
                 raise broker.BrokerError("GET/HEAD may not have a body", 5)
             body = read_body(self.rfile, n) if n else None
+            if body and method == "POST" and ((service, path) in USAGE_STREAM
+                                              or (service, path) in CEILING):
+                left = (caps.tokens_left(policy.limits_home(), service)
+                        if (service, path) in CEILING else None)
+                body = shape_body(service, path, body, self.headers, left)
+            from . import canary
+            canary.guard([path, query, body], "a request through the proxy",
+                         home=policy.limits_home(), audit=audit, service=service,
+                         notify=caps.notice)
             self._ask_person(recipe, method, host, url, path, body)
-            policy.gate(service, method, path, body=body)
+            policy.gate(service, method, path, body=body, host=host)
             return host, url, body
 
         def _ask_person(self, recipe, method, host, url, path, body) -> None:
@@ -770,7 +1039,7 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
             BrokerError when the answer is no. Runs BEFORE policy.gate so a
             refusal spends no cap."""
             service = recipe["service"]
-            if prompt_free(method, path):
+            if llm_free(recipe, method, path):
                 return
             # a route policy that forbids it is a plain refusal: no window
             route.check(route.load(policy.limits_home(),
@@ -783,8 +1052,8 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                     if len(summary) > broker.MAX_REVIEW:
                         raise broker.BrokerError(broker.TOO_LONG, 5)
                     asked = summary
-                elif (service, host) in policy.approved_hosts:
-                    return                      # said yes earlier in this run
+                elif not policy.needs_host_approval(service, host):
+                    return                      # said yes earlier (this run, or for good: policy.json)
                 else:
                     asked = (f"A program run through `stuntkey proxy` wants to use your "
                              f"'{service}' key to read from {host} (first request: "
@@ -805,7 +1074,7 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
                                 f"request for '{service}'; it was refused.")
                     raise broker.BrokerError(broker.NO_APPROVAL, 5)
                 if method in broker.READ_METHODS:
-                    policy.approved_hosts.add((service, host))
+                    policy.note_host_approved(service, host)
 
         def _relay(self, resp, secrets_, service):
             enc = (resp.getheader("content-encoding") or "").lower()
@@ -851,62 +1120,12 @@ def make_proxy(catalog: dict, get_values, token: str, policy: broker.Policy,
 # ---- commands --------------------------------------------------------------------
 
 def add_parsers(sub) -> None:
-    import argparse
-    pr = sub.add_parser("proxy", help="Run a program with AI base URLs pointing at a "
-                                      "local proxy; it never gets the real key.",
-                        usage="stuntkey proxy [--env-file F] [--print-env] [-- COMMAND ...]")
-    pr.add_argument("--env-file", default=".env")
-    pr.add_argument("--print-env", action="store_true",
-                    help="Print the variables to set and keep the proxy open "
-                         "(for tools you start yourself).")
-    pr.add_argument("--keep-env", dest="keep_env", action="append", metavar="NAME",
-                    help="Also pass this one environment variable to the program "
-                         "(it gets only a short safe list otherwise). Repeat for more; "
-                         "or set STUNTKEY_KEEP_ENV=NAME,NAME.")
-    pr.add_argument("--generic", action="store_true",
-                    help="Give the program a stand-in key and a proxy address "
-                         "(STUNTKEY_URL_<SERVICE>) for every service stuntkey can carry.")
-    pr.add_argument("--map", action="append", metavar="NAME=service[/path]",
-                    help="Make the variable NAME hold the proxy address of a service, "
-                         "for a program that reads its web address from NAME.")
-    pr.add_argument("--tunnel", action="store_true",
-                    help="Also set HTTPS_PROXY to a tunnel that only reaches the AI "
-                         "services' hosts (it adds no key and sees nothing inside).")
-    pr.add_argument("--allow-host", dest="allow_host", action="append", metavar="HOST",
-                    help="With the tunnel: one more host the program may reach "
-                         "(for example api.github.com). Repeat for more.")
-    pr.add_argument("--port", type=int, default=0,
-                    help="Use this port for the proxy (default: any free one).")
-    pr.add_argument("--ttl", default=None, metavar="TIME",
-                    help="How long this run may last, like 30m, 2h or 1d (default 8h; "
-                         "0 = no limit). When time is up the proxy refuses every call.")
-    pr.add_argument("--max-calls", dest="max_calls", type=int, default=None, metavar="N",
-                    help="Stop after N calls through this run (all services together).")
-    pr.add_argument("command", nargs=argparse.REMAINDER)
-    rv = sub.add_parser("revoke", help="Switch off running proxy runs at once "
-                                       "(`--all`, or one service).")
-    rv.add_argument("service", nargs="?", default=None, help="Cut off just this service.")
-    rv.add_argument("--all", action="store_true", help="End every open proxy run.")
-    sub.add_parser("sessions", help="List the open proxy runs (services, time left, "
-                                    "process number; never placeholders).")
-    cp = sub.add_parser("caps", help="Show or set per-key call and token caps.")
-    cps = cp.add_subparsers(dest="caps_cmd", required=True)
-    cps.add_parser("show", help="Caps and today's usage.")
-    cs = cps.add_parser("set", help="Set caps for one service (asks you first).")
-    cs.add_argument("service")
-    cs.add_argument("--calls-session", dest="calls_session", type=int)
-    cs.add_argument("--calls-hour", dest="calls_hour", type=int)
-    cs.add_argument("--calls-day", dest="calls_day", type=int)
-    cs.add_argument("--tokens-day", dest="tokens_day", type=int)
-    cs.add_argument("--clear", action="store_true", help="Remove this service's caps.")
-    sub.add_parser("stop", help="Kill switch: no API call is made through stuntkey "
-                                "until `stuntkey resume`.")
-    sub.add_parser("resume", help="Undo `stuntkey stop` (asks you first).")
-    po = sub.add_parser("policy", help="Show or approve the route policy (stuntkey.policy).")
-    po.add_argument("policy_cmd", choices=["show", "approve"])
+    from . import cliparsers
+    cliparsers.proxy_parsers(sub)
 
 
-COMMANDS = {"proxy", "caps", "stop", "resume", "policy", "revoke", "sessions"}
+COMMANDS = {"proxy", "caps", "stop", "resume", "policy", "revoke", "sessions",
+            "canary", "exec", "gen-secret", "audit-token"}
 
 
 def dispatch(args, catalog: dict):
@@ -923,7 +1142,20 @@ def dispatch(args, catalog: dict):
         if args.cmd == "resume":
             return caps.cmd_resume(home, approve_mod.ask_person)
         if args.cmd == "policy":
-            return _cmd_policy(args.policy_cmd, home, approve_mod.ask_person)
+            return _cmd_policy(args.policy_cmd, home, approve_mod.ask_person, args)
+        if args.cmd == "canary":
+            from . import canary
+            return canary.main(args.canary_args, home=home)
+        if args.cmd == "exec":
+            from . import execref
+            items, cmd = execref.split_dashdash(args.exec_args)
+            return execref.cmd_exec(items, cmd, catalog)
+        if args.cmd == "gen-secret":
+            from . import execref
+            return execref.cmd_gen_secret(args.bytes, args.store, catalog)
+        if args.cmd == "audit-token":
+            from . import keyaudit
+            return keyaudit.cmd(args.service, catalog)
         if args.cmd == "revoke":
             return session_mod.cmd_revoke(args, home)
         if args.cmd == "sessions":
@@ -937,9 +1169,18 @@ def dispatch(args, catalog: dict):
 EXAMPLE = '{"openai": {"methods": ["GET", "POST"], "paths": ["/v1/chat/completions", "/v1/models"]}}'
 
 
-def _cmd_policy(action: str, home: str, ask) -> int:
+def _cmd_policy(action: str, home: str, ask, args=None) -> int:
+    from . import policydry, policyfile
+    if action == "validate":
+        return policyfile.cmd_validate(getattr(args, "file", None))
+    if action == "dry-run":
+        return policydry.cmd_dry_run(getattr(args, "last", 50), home=home)
+    if action == "forget":
+        print("forgot the approval of .stuntkey/policy.json."
+              if policyfile.forget(home, os.getcwd()) else "nothing to forget.")
+        return 0
     if action == "approve":
-        n = route.approve(home, os.getcwd(), ask)
+        n = route.approve(home, os.getcwd(), ask) + policyfile.approve(home, os.getcwd(), ask)
         print(f"approved {n} policy file(s).")
         return 0
     rules = route.load(home, os.getcwd())
@@ -1036,13 +1277,14 @@ def cmd_proxy(catalog: dict, args, home: str) -> int:
                   "question. Anything else (for example GET /github/user) opens a "
                   "permission window the first time for each service, and after 3 'no' "
                   "answers nothing more is allowed. If no window can open, it is refused. "
-                  "A placeholder does not stop a program running as you from asking the "
-                  "Windows password vault for a key itself.",
+                  "A placeholder does not stop a program running as you from asking "
+                  f"{ostext.keychain_name()} for a key itself.",
                   file=sys.stderr, flush=True)
             watch(srv, guard)
             httpd.serve_forever(srv)
             return 0
         httpd.start_background(srv)
+        watching = watch(srv, guard, interval=1.0)   # a switched-off run closes the proxy at once
         try:
             return subprocess.call(command, env=env)
         except OSError as e:
@@ -1050,10 +1292,14 @@ def cmd_proxy(catalog: dict, args, home: str) -> int:
             print(f"error: could not start {name!r}: {e.strerror or e}", file=sys.stderr)
             return 127
         finally:
+            watching.set()
             srv.shutdown()
             srv.server_close()
     finally:
         guard.close()
+
+
+_STRICT_LENGTH = re.compile(r"[0-9]{1,12}")      # ASCII digits only: no "1_0", "+5", "\u0661"
 
 
 class RunPolicy(broker.Policy):

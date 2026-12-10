@@ -1,20 +1,26 @@
-"""Build the release files into a fresh folder and fill a COPY of the winget manifest.
+"""Build the release files into a fresh folder, or fill COPIES of the package-manager files.
 
 Standard library only (the wheel step uses `python -m build` when it is installed).
-Nothing in the repo is changed: the committed manifest keeps its placeholder, and the
-output goes to a folder you name (default: a new temp folder).
+Nothing in the repo is changed: the committed templates keep their placeholders, and
+the output goes to a folder you name (default: a new temp folder).
 
     python packaging/make_release.py [--out DIR] [--skip-wheel]
 
 Writes into DIR:
-    stuntkey-<version>-windows.zip   (the file the winget manifest points at)
+    stuntkey-<version>-windows.zip   (stuntkey.pyz with a launcher; needs Python)
     stuntkey.pyz
     stuntkey-<version>-py3-none-any.whl     (unless --skip-wheel or `build` is missing)
     SHA256SUMS                       (sha256 of each file, "hash  name" lines)
-    winget/manifests/c/Calas/StuntKey/<version>/*.yaml   (copy with the real InstallerSha256)
 
-After you upload the zip to the GitHub release, check that the release's SHA256SUMS
-matches this one, then copy the filled manifest folder to winget-pkgs.
+    python packaging/make_release.py --from-sums SHA256SUMS [--out DIR]
+
+builds nothing. The stand-alone programs are built by the release workflow, one per
+operating system, so their hashes exist only in that release's SHA256SUMS. This reads
+them and writes filled copies:
+    DIR/homebrew-tap/Formula/stuntkey.rb
+    DIR/scoop-bucket/bucket/stuntkey.json
+    DIR/winget/manifests/c/Calas/StuntKey/<version>/*.yaml
+It stops if a file is missing from SHA256SUMS. Nothing is published.
 """
 import argparse
 import hashlib
@@ -105,25 +111,74 @@ def make_release(out_dir: str, skip_wheel: bool = False) -> dict:
     with open(sums, "w", encoding="utf-8", newline="\n") as f:
         for p in files:
             f.write("%s  %s\n" % (sha256_of(p), os.path.basename(p)))
-    src = os.path.join(ROOT, MANIFEST_REL, version)
-    dst = os.path.join(out_dir, "winget", "manifests", "c", "Calas", "StuntKey", version)
-    manifest = fill_manifest(src, dst, sha256_of(win))
-    return {"version": version, "zip": win, "sums": sums, "manifest_dir": dst,
-            "manifest": manifest, "files": files}
+    return {"version": version, "zip": win, "sums": sums, "files": files}
+
+
+PACKAGE_MANAGERS = (      # template in the repo -> where the filled copy goes
+    (os.path.join("packaging", "homebrew", "stuntkey.rb"),
+     os.path.join("homebrew-tap", "Formula", "stuntkey.rb")),
+    (os.path.join("packaging", "scoop", "stuntkey.json"),
+     os.path.join("scoop-bucket", "bucket", "stuntkey.json")),
+)
+
+
+def fill_package_managers(sums_path: str, out_dir: str, version: str = "") -> list:
+    """Fill COPIES of the Homebrew formula and the Scoop manifest from a release's
+    SHA256SUMS (the stand-alone programs are built by the release workflow, one
+    per operating system, so their hashes exist only there). Raises ValueError
+    when a file the templates name is not in SHA256SUMS. Returns the new paths."""
+    version = version or _load_build_pyz().version()
+    sums = {}
+    with open(sums_path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 2:
+                sums[parts[1].lstrip("*")] = parts[0].lower()
+
+    def sha_for(platform) -> str:           # "macos-arm64", or a regex match holding it
+        platform = platform if isinstance(platform, str) else platform.group(1)
+        prefix = "stuntkey-%s-%s." % (version, platform)
+        found = [h for name, h in sums.items() if name.startswith(prefix)]
+        if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{64}", found[0]):
+            raise ValueError("SHA256SUMS has no single sha256 for %s*" % prefix)
+        return found[0]
+
+    written = []
+    for src, dst in PACKAGE_MANAGERS:
+        with open(os.path.join(ROOT, src), encoding="utf-8") as f:
+            text = f.read()
+        text = re.sub(r"REPLACE_SHA256_([a-z0-9]+-[a-z0-9]+)", sha_for, text)
+        text = text.replace("REPLACE_VERSION", version)
+        out = os.path.join(out_dir, dst)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        written.append(out)
+    # winget installs the same Windows zip as Scoop
+    return written + fill_manifest(
+        os.path.join(ROOT, MANIFEST_REL, version),
+        os.path.join(out_dir, "winget", "manifests", "c", "Calas", "StuntKey", version),
+        sha_for("windows-x64"))
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", help="folder to write into (default: a new temp folder)")
     ap.add_argument("--skip-wheel", action="store_true", help="do not build the wheel")
+    ap.add_argument("--from-sums", metavar="SHA256SUMS",
+                    help="only fill the Homebrew, Scoop and winget files from this "
+                         "release's SHA256SUMS file; builds nothing")
     a = ap.parse_args(argv)
     out = a.out or tempfile.mkdtemp(prefix="dist-release-")
+    if a.from_sums:
+        for p in fill_package_managers(a.from_sums, out):
+            print("wrote  :", p)
+        print("Nothing was published. Copy each file into its own repository to publish.")
+        return 0
     res = make_release(out, a.skip_wheel)
     print("version:", res["version"])
     for p in res["files"] + [res["sums"]]:
         print("wrote  :", p)
-    print("manifest (filled copy):", res["manifest_dir"])
-    print("The committed manifest was not changed.")
     return 0
 
 

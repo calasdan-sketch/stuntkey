@@ -240,8 +240,8 @@ class TestScanNextLine(unittest.TestCase):
             f.write("OPENAI_API_KEY=sk-" + "proj-Ab3dEf9Gh2Jk5Lm8Np1Qr4St7Uv0Wx\n")
         catalog = recipes_mod.load_recipes(recipes_mod.RECIPES_DIR)
         text = scan_mod.render_text(scan_mod.scan_path(root, catalog))
-        self.assertIn("after saving, delete that line from .env or run stuntkey forget "
-                      "openai, then start your app with stuntkey run openai -- "
+        self.assertIn("then: delete those lines from the files above (or run stuntkey forget "
+                      "openai), and start your app with stuntkey run openai -- "
                       "<your command>", text)
 
 

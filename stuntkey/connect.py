@@ -17,6 +17,7 @@ import webbrowser
 
 from . import clipboard as clipboard_mod
 from . import doctor as doctor_mod
+from . import ostext
 from . import procs
 from . import safeprompt
 from . import store as store_mod
@@ -391,7 +392,8 @@ def store_in_env_file(env_file: str):
 
 
 def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
-             confirm=None, generic: bool = False, where: str = "") -> str | None:
+             confirm=None, generic: bool = False, where: str = "",
+             rejected: str = "", said: list | None = None) -> str | None:
     """One value: from the clipboard when copy-and-go is on, else the hidden
     prompt. Returns None when the person cancelled. Never shows the value.
     Ctrl-C while waiting for a Copy cancels; it does not fall through to the
@@ -450,8 +452,9 @@ def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
                 tail = "clipboard emptied."
             else:
                 tail = ("WARNING: I could NOT empty the clipboard - the key is still "
-                        "on it.\n    Copy something harmless (any word) over it now, "
-                        "and check Windows clipboard history (Win+V).")
+                        "on it.\n    Copy something harmless (any word) over it now"
+                        + (", and check Windows clipboard history (Win+V)."
+                           if ostext.current() == ostext.WINDOWS else "."))
             out.write(f"  ✓ Got your {label} from the clipboard "
                       f"({clipboard_mod.describe(value)}; hidden) - {tail}\n")
             out.flush()
@@ -491,9 +494,16 @@ def _ask_one(field: dict, single: bool, prompt, out, clip, taken: set,
     try:
         return safeprompt.strip_paste_marks(prompt(text)).strip()
     except EOFError:
-        out.write("\n  I cannot take typing in this window. Run this in a normal "
-                  "terminal window (Command Prompt, PowerShell or Terminal) and "
-                  "try again. Nothing was saved.\n")
+        if rejected:
+            # the pipe ran dry because the key was refused, not because typing is
+            # impossible: say what really happened
+            out.write(f"\n  That key was rejected by {printable(rejected, words=True)}. "
+                      "Nothing was saved. Get a fresh key from the service and run the "
+                      "command again.\n")
+        else:
+            out.write(f"\n  {ostext.no_typing()}\n")
+        if said is not None:
+            said.append(True)       # the one message is out: no "cancelled." after it
         return None
     except KeyboardInterrupt:
         return None
@@ -591,6 +601,7 @@ def connect(
     via_cli: bool = False,
     cli_token_fn=None,
     opens_browser: bool = True,
+    retries: bool = True,
 ) -> int:
     """Run the guided flow. Returns 0 on success, 1 on failure.
 
@@ -638,6 +649,8 @@ def connect(
         return 1
 
     values: dict[str, str] | None = None
+    said: list = []                   # set when the reason for stopping was already said
+    rejected_by = ""                  # the service's name once it has refused a key
     for attempt in range(1, MAX_ATTEMPTS + 1):
         values = {}
         taken: set[str] = set()
@@ -649,6 +662,7 @@ def connect(
                     return 1
             else:
                 value = _ask_one(field, single, prompt, out, clipboard, taken, key_confirm,
+                                 rejected=rejected_by, said=said,
                                  generic=bool(recipe.get("untested")),
                                  where=(f"into {env_file}" if store_fn is None
                                         else "in your keychain"))
@@ -678,7 +692,8 @@ def connect(
             taken.add(value)
         if cancelled:
             values = None
-            out.write("\ncancelled.\n")
+            if not said:            # (a message was already given: one is enough)
+                out.write("\ncancelled.\n")
             return 1
         if again:
             values = None
@@ -716,8 +731,17 @@ def connect(
                 out.write(f"  \u2713 the key is real, but: {printable(note, words=True)}\n")
             break
         left = MAX_ATTEMPTS - attempt
-        what = "key" if single else "credentials"
-        out.write(f"  {what} rejected by the API."
+        who = printable(recipe.get("display") or recipe.get("service") or "the service",
+                        words=True)
+        rejected_by = who
+        if not retries:
+            # a pipe holds one key: there is nothing to try again with
+            out.write(f"  {'That key was' if single else 'Those credentials were'} "
+                      f"rejected by {who}. Nothing was saved.\n")
+            values = None
+            return 1
+        out.write(f"  {'That key was' if single else 'Those credentials were'} "
+                  f"rejected by {who}."
                   f"{f' {left} tries left.' if left else ''}\n")
         # Scrub the rejected values immediately.
         values = None

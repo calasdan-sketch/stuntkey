@@ -50,9 +50,16 @@ class StartCommand(unittest.TestCase):
     def test_start_runs_without_a_traceback(self):
         fake_scan = {"findings": [], "incomplete": False}
         buf = io.StringIO()
-        with mock.patch.object(gitscan, "scan", return_value=fake_scan), \
-                contextlib.redirect_stdout(buf):
-            code = cmds.cmd_start({}, ".env")
+        import tempfile
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as empty:
+            os.chdir(empty)          # an empty folder: the repo itself holds fake keys in its tests
+            try:
+                with mock.patch.object(gitscan, "scan", return_value=fake_scan), \
+                        contextlib.redirect_stdout(buf):
+                    code = cmds.cmd_start({}, ".env")
+            finally:
+                os.chdir(here)
         self.assertIn(code, (0, 1))
         self.assertIn("stuntkey", buf.getvalue())
         self.assertIn("No loose keys found", buf.getvalue())

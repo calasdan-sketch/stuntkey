@@ -27,6 +27,25 @@ class TestIsolationGuard(unittest.TestCase):
         _isolation.restore_env(snap)
         self.assertNotIn("STUNTKEY_KEYCHAIN", os.environ)
 
+    def test_a_helper_process_does_not_delete_the_shared_home_when_it_exits(self):
+        # A test that starts helper processes (multiprocessing with spawn or forkserver)
+        # makes each of them import this helper too. Each one then removed the PARENT's
+        # shared home at exit, mid-run: later tests found a signing secret with no signed
+        # state and were refused ("treating itself as stopped"). GitHub, 2026-12-10:
+        # Windows (all Pythons) and Linux with Python 3.14, on and off.
+        import subprocess
+        import sys
+        here = os.path.dirname(os.path.abspath(__file__))
+        marker = os.path.join(_isolation.FAKE_HOME, "still-here.txt")
+        with open(marker, "w") as f:
+            f.write("x")
+        self.addCleanup(lambda: os.path.exists(marker) and os.remove(marker))
+        done = subprocess.run([sys.executable, "-c", "import _isolation"], cwd=here,
+                              env=dict(os.environ, PYTHONPATH=_isolation.REPO),
+                              capture_output=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-400:])
+        self.assertTrue(os.path.exists(marker), "a helper process removed the shared test home")
+
     def test_scrub_env_removes_exported_values(self):
         snap = _isolation.snapshot_env()
         try:

@@ -29,27 +29,34 @@ README for what could not be confirmed).
 
 from __future__ import annotations
 
-import base64
-import binascii
-import datetime
-import difflib
-import hashlib
 import json
 import os
 import fnmatch
 import posixpath
 import re
-import shlex
-import shutil
-import subprocess
 import sys
-import sysconfig
-import tempfile
 import time
-import urllib.parse
 
+from ._lazy import LazyModule as _LazyModule
+from . import hooksec
+_rx = hooksec.lazy_re   # a pattern is compiled when first used (see hooksec.LazyRegex)
 from . import logfacts
 from . import recipes as recipes_mod
+
+# Needed only on a rare path (installing the hook, a backup, a diff, a base64
+# disguise to decode), so loaded when first used: this program starts again for
+# every tool call, and each of these is a millisecond or two.
+base64 = _LazyModule("base64")
+binascii = _LazyModule("binascii")
+datetime = _LazyModule("datetime")
+difflib = _LazyModule("difflib")
+hashlib = _LazyModule("hashlib")
+shlex = _LazyModule("shlex")
+shutil = _LazyModule("shutil")
+subprocess = _LazyModule("subprocess")
+sysconfig = _LazyModule("sysconfig")
+tempfile = _LazyModule("tempfile")
+urlparse = _LazyModule("urllib.parse")
 
 # Tools that can show a file's contents or run a command that does:
 #   Read, Grep      - the file tools (tool_input: file_path / path / glob)
@@ -91,13 +98,13 @@ HOOK_BUDGET = 6.0           # seconds the whole PreToolUse check may take; then 
 BIG_CALL_EXTRA = 2.0         # most extra seconds a call over half a megabyte may take (HOOK_TIMEOUT stays above the sum)
 
 
-class HookTimeout(Exception):
+class HookTimeout(hooksec.TooMuchWork):
     """The one time allowance for a PreToolUse check ran out. The answer is
     then NO (deny), never "let it through": a command so odd that it could not
     be read in HOOK_BUDGET seconds is not one to run unread."""
 
 
-_DEADLINE: list = [None]     # a time.monotonic() value while check() runs, else None
+_DEADLINE: list = hooksec.DEADLINE   # a time.monotonic() value while check() runs, else None (hooksec's loops tick it too)
 
 
 def _tick() -> None:
@@ -108,9 +115,16 @@ def _tick() -> None:
 
 
 TIMEOUT_REASON = (
-    "stuntkey blocked this because it could not finish reading the call in "
-    "time (the text is very large or very odd). Nothing was run. Send it in "
-    "smaller pieces, or ask the person to run it.")
+    "stuntkey blocked this because the call has more parts than it can check in "
+    "time (a very long or machine-made command). Nothing was run. Split it into "
+    "a few short commands, or put the long part in a script with the Write tool "
+    "and run that file.")
+
+INTERNAL_REASON = (
+    "stuntkey blocked this because it hit an unexpected problem while checking "
+    "the call ({kind}), and it does not let a call through unchecked. Nothing was "
+    "run. Try a shorter or simpler command; if it keeps happening, tell the "
+    "person to run `stuntkey doctor`.")
 MAX_STDIN = 64 * 1024 * 1024  # read this much of Claude Code's JSON, no less
 BACKUPS_TO_KEEP = 20
 TEMPLATE_SUFFIXES = frozenset({"example", "sample", "template", "dist",
@@ -120,67 +134,99 @@ _ON_WINDOWS = os.name == "nt"
 # .env, .env.local, .env.production, prod.env, .envrc - not a word that
 # merely contains "env" (environment.py, my.environment). A match must start
 # at the beginning of a path part, and end the name.
-ENV_NAME_RE = re.compile(
+ENV_NAME_RE = _rx(
     r"(?<![\w.\-])(?P<name>(?:\.env(?:rc)?(?P<suffix>(?:\.[\w\-]+)*)|[\w\-]+(?:\.[\w\-]+)*\.env))"
-    r"(?![\w\-]|\.\w)", re.IGNORECASE)
+    r"(?![\w\-]|\.\w)", re.IGNORECASE, hint=('.env',))
 
 REASON = (
-    "stuntkey blocked this because {what} is a .env file, which holds "
-    "secret API keys. Anything you read goes into your memory and the "
-    "conversation log. Do not try another way to read it. If you need a key, call "
-    "the stuntkey tool `capture_key` (service name): you click the vendor's "
-    "Copy button in the browser and stuntkey takes the key from the clipboard "
-    "without showing it to you (`needs_keys` lists which keys are missing). Only "
-    "if capture_key is unavailable, tell the person to run `stuntkey connect "
-    "<service>`; never ask for the key in chat. "
+    "stuntkey blocked this because {what} is a .env file, which holds secret API keys, "
+    "and anything you read goes into the chat log. "
+    "Instead: read .env.example to see which variables exist, or call the stuntkey tool "
+    "`capture_key` (service name) - the person clicks the vendor's Copy button and stuntkey "
+    "takes the key without showing it to you (`needs_keys` lists what is missing; if capture is "
+    "unavailable, tell the person to run `stuntkey connect <service>`). "
     "If a command needs the key to run, ask the person to run it themselves "
-    "(`stuntkey run <service> -- <command>`) - do not run it for them. If "
-    "you only need to know which variables exist, read .env.example instead.")
+    "(`stuntkey run <service> -- <command>`); never ask for a key in chat.")
 
 WRITE_REASON = (
     "Claude can't write to {what} - your keys stay out of the chat. "
     "Call the stuntkey tool `capture_key` (or `needs_keys` to see which key is "
     "missing) - or, if capture is unavailable, tell the person to run: "
-    "stuntkey connect <service>  (or edit the file yourself).")
+    "stuntkey connect <service>  (or edit the file yourself). "
+    "Templates such as .env.example are fine to write.")
 
+
+OVERSIZE_UNPARSED_REASON = (
+    "stuntkey blocked this because the call is larger than 4 MB and could not be read "
+    "as a whole, so the part in the middle could not be checked. Nothing was run. "
+    "Instead: send it in smaller pieces, or ask the person to run it.")
 
 OVERSIZE_REASON = (
     "stuntkey blocked this because the command is {n} characters long, more than "
-    "the {limit} the hook can check safely. Put the long part in a file with the "
+    "the {limit} the hook can check safely. Instead: put the long part in a file with the "
     "Write tool and run a short command, or ask the person to run it.")
 
 PROTECTED_REASON = (
     "stuntkey blocked this because {what} decides which hooks and tools your AI "
-    "may run, so only the person should change it. Do not try another way. Tell "
-    "the person what change you need and let them make it.")
+    "may run, so only the person may change it. Instead: tell the person exactly "
+    "which change you need and let them make it; the rest of the project is yours to edit.")
 
 STEAL_REASON = (
     "stuntkey blocked this because it would {what}. Stored keys must stay "
-    "out of the chat. Do not try another way. Call the stuntkey tool "
-    "`capture_key` (or `needs_keys`); if capture is unavailable, ask the person "
-    "to run the command themselves.")
+    "out of the chat. {instead}")
+
+# what to do instead, by what was blocked (the first match wins); the last is the general answer
+_INSTEAD = (
+    ("environment variable", "Instead: `printenv NAME` for one variable, or `compgen -e` / "
+                             "`env | cut -s -d= -f1` for the NAMES only."),
+    ("variables of the shell", "Instead: `compgen -v` lists the names without their values."),
+    ("compose file with every variable", "Instead: `docker compose config --services` (names only), or ask the person."),
+    ("shell history", "Instead: ask the person which command they ran."),
+    ("stuntkey's own", "Instead: `stuntkey status` and `stuntkey list` show what is stored, without the keys."),
+    ("search the whole home folder", "Instead: search the project folder (`grep -rn word src`), not `~`."),
+    ("wildcard that matches", "Instead: name the file literally (for example `cat config.json`)."),
+    ("a stuntkey command", "Instead: ask the person to run it in their own terminal; `stuntkey status` and `stuntkey list` are fine."),
+    ("clipboard", "Instead: call the stuntkey tool `capture_key`; it takes the key from the clipboard without showing it to you."),
+)
+_INSTEAD_DEFAULT = ("Instead: call the stuntkey tool `capture_key` (or `needs_keys`); if capture is "
+                    "unavailable, ask the person to run the command in their own terminal.")
+
+
+class _Reason(str):
+    """A complete deny message (not the `what` of STEAL_REASON)."""
+
+
+def _steal_reason(what) -> str:
+    if isinstance(what, _Reason):
+        return str(what)
+    low = what.lower()
+    for key, text in _INSTEAD:
+        if key in low:
+            return STEAL_REASON.format(what=what, instead=text)
+    return STEAL_REASON.format(what=what, instead=_INSTEAD_DEFAULT)
+
 
 CODE_REASON = (
     "stuntkey blocked this write because the code would {what} once it runs - "
-    "even though you are only writing it now, not running it. A file's output "
-    "cannot be masked after the fact the way a command's can, so this is "
-    "caught before it is saved. Do not try another way or write it somewhere "
-    "else. If you need a key, call the stuntkey tool `capture_key`, or ask "
-    "the person to run `stuntkey run <service> -- <command>`.")
+    "even though you are only writing it now. A file's output cannot be masked "
+    "after the fact the way a command's can, so it is caught before it is saved. "
+    "Instead: write the code without that part (read .env.example for names, or call the "
+    "stuntkey tool `capture_key` for a key), or ask the person to run it with "
+    "`stuntkey run <service> -- <command>`.")
 
 BIG_WRITE_REASON = (
     "stuntkey blocked this write because it is too large to check whole for "
-    "code that would print secret keys. Write it in smaller parts.")
+    "code that would print secret keys. Instead: write it in smaller parts.")
 
-_WRITE_TOOL_RE = re.compile(r'"tool_name"\s*:\s*"(?:Write|Edit|MultiEdit|NotebookEdit)"')
-_POST_EVENT_RE = re.compile(r'"hook_event_name"\s*:\s*"PostToolUse"')
+_WRITE_TOOL_RE = _rx(r'"tool_name"\s*:\s*"(?:Write|Edit|MultiEdit|NotebookEdit)"', hint=('"tool_name"',))
+_POST_EVENT_RE = _rx(r'"hook_event_name"\s*:\s*"PostToolUse"', hint=('"hook_event_name"',))
 
 CODE_ENV_REASON = (
     "stuntkey blocked this write because the code names {what}, a .env file "
-    "that holds secret API keys, and would read it once it runs. Do not "
-    "write code that opens a .env file. If you only need to know which "
-    "variables exist, read .env.example instead; if you need a key, call "
-    "the stuntkey tool `capture_key`.")
+    "that holds secret API keys, and would read it once it runs. Instead: have the code "
+    "read its settings from environment variables (the person starts it with "
+    "`stuntkey run <service> -- <command>`), read .env.example for the names, or call "
+    "the stuntkey tool `capture_key` if you need a key.")
 
 # Ways a shell can pull a stored key out, or print it unredacted. Each is
 # (regex, what it does). They are matched against the whole command text.
@@ -210,114 +256,128 @@ _CRED_FILE = (r"(?:[\w.\-]{0,120}\.(?:pem|key|p12|pfx|jks|keystore)|id_(?:rsa|ds
 # and MCP servers run. Pattern-based: a script (python -c ...) gets past it.
 # The one STEAL_RULE also applied to an MCP tool's arguments (decide_steal).
 _SETTINGS_WRITE_RULE = (
-    re.compile(r"(?:(?<!>)>>?|\btee\b|\b(?:cp|mv|rm)\b|\bsed\b[^\n;&|]{0,400}?\s(?:-[A-Za-z]*i\b|--in-place))"
+    _rx(r"(?:(?<!>)>>?|\btee\b|\b(?:cp|mv|rm)\b|\bsed\b[^\n;&|]{0,400}?\s(?:-[A-Za-z]*i\b|--in-place))"
                r"[^\n;&|]{0,400}?(?:\.claude[/\\]settings(?:\.local)?\.json|\.mcp\.json|\.claude\.json)"
-               r"(?![\w.-])", re.I),
+               r"(?![\w.-])", re.I, hint=('claude.json', 'mcp.json', 'settings')),
     "change the Claude settings files that decide which hooks and tools run "
     "(only the person may)")
 # A cheap look that must pass before the settings rule above is tried at all.
-_SETTINGS_HINT_RE = re.compile(r"\.claude|\.mcp\.json", re.I)
+_SETTINGS_HINT_RE = _rx(r"\.claude|\.mcp\.json", re.I, hint=('claude', 'mcp.json'))
 STEAL_RULES = (
-    (re.compile(r"(?:stuntkey|oathkey)\b(?:(?!\s--\s)[^\n;&|]){0,300}\s--no-r\w*", re.I),
+    (_rx(r"(?:stuntkey|oathkey)\b(?:(?!\s--\s)[^\n;&|]){0,300}\s--no-r\w*", re.I, hint=('oathkey', 'stuntkey')),
      "run a command with the key and turn output hiding off"),
-    (re.compile(r"\s-\w*m\s+(?:stuntkey|oathkey)\.(?:proxy|mint|panic|remote|runner|httpd|keychain|capture|broker)\b", re.I),
+    (_rx(r"\s-\w*m\s+(?:stuntkey|oathkey)\.(?:proxy|mint|panic|remote|runner|httpd|keychain|capture|broker|headless)\b", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey command that uses or sends a stored key (only the person runs those)"),
-    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
+    (_rx(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+"
                 r"(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
                 r"proxy|mint|panic|setup-agent|skill\s+install|revoke|undo|recipe\s+(?:approve|revoke)|audit\s+reset|"
-                r"caps\s+(?:set|--clear)|policy\s+approve|(?:hook\s+)?uninstall|"
+                r"caps\s+(?:set|repair|--clear)|policy\s+approve|headless\s+on|(?:hook\s+)?uninstall|"
                 r"hook\s+install\b[^\n;&|]{0,200}--fail-open|"
-                r"install\s+(?:[^\n;&|]*\s)?--uninstall)(?![\w-])", re.I),
+                r"install\s+(?:[^\n;&|]*\s)?--uninstall)(?![\w-])", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey command that uses, sends or removes a stored key, or switches "
      "its protection off (remote, deploy, trust-server, export, run, serve, call, "
      "proxy (also --print-env, --tunnel, --generic), mint, panic, setup-agent, "
-     "forget, stop, resume, rotate, caps set/--clear, policy approve, audit reset, uninstall, hook uninstall: "
+     "forget, stop, resume, rotate, caps set/repair/--clear, policy approve, headless on, audit reset, uninstall, hook uninstall: "
      "only the person runs those)"),
     # round 16 (PowerShell): the same commands started through Start-Process, an argument array
     # (splatting) or a program path looked up with Get-Command and then called
-    (re.compile(r"\b(?:Start-Process|saps)\b[^\n;&|]{0,120}?\b(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?\b[^\n;&|]{0,200}?"
+    (_rx(r"\b(?:Start-Process|saps)\b[^\n;&|]{0,120}?\b(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?\b[^\n;&|]{0,200}?"
                 r"(?<![\w-])(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"
-                r"proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|hook|uninstall)(?![\w-])|"
+                r"proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|hook|headless|uninstall)(?![\w-])|"
                 r"(?<![\w-])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]+@[\w(]|"
                 r"\b(?:Get-Command|gcm)\b[^\n;&|]{0,40}?\b(?:stuntkey|oathkey)\b[\s\S]{0,300}?[&.][ \t]*[$(]|"
-                r"[&.][ \t]*\([ \t]*(?:Get-Command|gcm)\b[^)\n]{0,40}\b(?:stuntkey|oathkey)\b", re.I),
+                r"[&.][ \t]*\([ \t]*(?:Get-Command|gcm)\b[^)\n]{0,40}\b(?:stuntkey|oathkey)\b", re.I, hint=('oathkey', 'stuntkey')),
      "start a stuntkey command that uses or sends a stored key through PowerShell tricks "
      "(Start-Process, an argument array, Get-Command); only the person runs those"),
     # round 17: the same commands as a LIST of program arguments in code
     # (`subprocess.run(['stuntkey','run',...])`, `spawn('stuntkey',['run',...])`)
-    (re.compile(r"""['"][ \t]*(?:[\w./\\:-]*[/\\])?(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]*['"][ \t]*,[ \t]*"""
+    (_rx(r"""['"][ \t]*(?:[\w./\\:-]*[/\\])?(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[ \t]*['"][ \t]*,[ \t]*"""
                 r"""(?:\[[ \t]*)?['"][ \t]*(?:remote|deploy|trust-server|export|run|serve|call|forget|stop|resume|rotate|"""
-                r"""proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|uninstall)[ \t]*['"]""", re.I),
+                r"""proxy|mint|panic|setup-agent|revoke|undo|recipe|audit|caps|policy|headless|uninstall)[ \t]*['"]""", re.I, hint=('oathkey', 'stuntkey')),
      "start a stuntkey command that uses or sends a stored key from code (only the person runs those)"),
     # round 17: a search for the vault by a wildcard on its name (`-path '*stunt*'`,
     # `-like '*stunt*'`) that then shows what it found
-    (re.compile(r"""(?:-(?:i?path|i?name|iwholename|like|ilike|match|filter|include)\b|\bwhere\b)[ \t=]+['"]?[^\s'"|;&]{0,40}"""
+    (_rx(r"""(?:-(?:i?path|i?name|iwholename|like|ilike|match|filter|include)\b|\bwhere\b)[ \t=]+['"]?[^\s'"|;&]{0,40}"""
                 r"""(?:stunt|oathkey|\.stunt|\.oath)[^\s'"|;&]{0,20}[*?][^\n]{0,200}?"""
-                r"""(?:-exec\b|-ok\b|xargs\b|\|[ \t]*(?:cat|type|gc|Get-Content|more|less|head|tail|Select-String|sls|ForEach-Object|%)\b|\bGet-Content\b)""", re.I),
+                r"""(?:-exec\b|-ok\b|xargs\b|\|[ \t]*(?:cat|type|gc|Get-Content|more|less|head|tail|Select-String|sls|ForEach-Object|%)\b|\bGet-Content\b)""", re.I, hint=('.oath', '.stunt', 'oathkey', 'stunt')),
      "read the files a wildcard search finds in stuntkey's own folder"),
     # round 4: the "answer yes to everything" forms are the person's to type, in their own terminal
-    (re.compile(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
+    (_rx(r"(?:(?:^|[\s;&|`(\"'/\\])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?[\"']?|\s-\w*m\s+(?:stuntkey|oathkey)(?:\.\w+){0,3})"
                 r"(?:\s+--project-dir(?:\s+|=)\S+)*\s+(?:hook\s+install|setup|install|fix|wrap)\b"
-                r"[^\n;&|]{0,300}?\s(?:--yes|-y)(?![\w-])", re.I),
+                r"[^\n;&|]{0,300}?\s(?:--yes|-y)(?![\w-])", re.I, hint=('oathkey', 'stuntkey')),
      "run a stuntkey setup, install, fix or wrap command with --yes (that answers every question "
      "for the person; only the person runs it, in their own terminal)"),
     # stuntkey's own code used to reach the keys without going through the broker
-    (re.compile(r"\b(?:from|import)[ \t]+(?:stuntkey|oathkey)(?:\.|[ \t]+import[ \t]+)"
-                r"(?:keychain|store|broker|scrub|proxy|consent|capture|mint|remote|runner|httpd|mcp)\b|"
+    (_rx(r"\b(?:from|import)[ \t]+(?:stuntkey|oathkey)(?:\.|[ \t]+import[ \t]+)"
+                r"(?:keychain|store|broker|scrub|proxy|consent|capture|mint|remote|runner|httpd|mcp|headless)\b|"
                 r"\b(?:stuntkey|oathkey)\.(?:keychain|store|broker|proxy|runner)\.\w+|"
-                r"__import__\(\s*['\"](?:stuntkey|oathkey)", re.I),
+                r"__import__\(\s*['\"](?:stuntkey|oathkey)", re.I, hint=('__import__(', 'oathkey', 'stuntkey')),
      "use stuntkey's own code to reach the stored keys without going through it"),
     # taking stuntkey itself apart
-    (re.compile(r"\bpipx[ \t]+(?:upgrade-all|reinstall-all|uninstall-all)\b|"
+    (_rx(r"\bpipx[ \t]+(?:upgrade-all|reinstall-all|uninstall-all)\b|"
                 r"\b(?:pipx|pip3?|py(?:thon3?)?[ \t]+(?:-\d(?:\.\d+)?[ \t]+)?-m[ \t]+pip|uv|uvx|poetry|conda|mamba|winget|scoop|choco|npm)\b"
                 r"[^\n;&|]{0,200}?\b(?:uninstall|upgrade|update|inject|reinstall|runpip|remove|rm|"
                 # a plain `pip install stuntkey` is how it gets installed; only a forced one replaces it
                 r"install(?=[^\n;&|]{0,200}?(?:--force|--upgrade|--reinstall|--ignore-installed|(?<![\w-])-U(?![\w-]))))\b"
-                r"[^\n;&|]{0,200}?\b(?:stuntkey|oathkey)\b", re.I),
+                r"[^\n;&|]{0,200}?\b(?:stuntkey|oathkey)\b", re.I, hint=('oathkey', 'reinstall-all', 'stuntkey', 'uninstall-all', 'upgrade-all')),
      "remove, replace or change the installed stuntkey program (only the person may)"),
     _SETTINGS_WRITE_RULE,
-    (re.compile(_SAFE + r"secret-tool\s+(?:lookup|search)\b", re.I), "read the Linux keyring"),
-    (re.compile(_SAFE + r"security\s+(?:find-\w+-password|dump-keychain|export)\b", re.I),
+    # round 15: matched on the program's NAME, whatever folder is in front of it
+    # (`/usr/bin/secret-tool`, `./secret-tool`), and as a list of arguments in code
+    (_rx(r"(?<![\w-])secret-tool\W{1,12}(?:lookup|search)\b", re.I, hint=('secret-tool',)), "read the Linux keyring"),
+    (_rx(r"(?<![\w-])security\W{1,12}(?:find-\w+-password|dump-keychain|export)\b", re.I, hint=('security',)),
      "read the macOS keychain"),
-    (re.compile(r"(?<![\w-])cmdkey(?:\.exe)?(?![\w-])", re.I), "read Windows stored credentials"),
-    (re.compile(r"\b(?:Get-Secret|Get-SecretInfo|Get-StoredCredential|Get-VaultCredential|PasswordVault|"
+    (_rx(r"org\.freedesktop\.[Ss]ecrets?\b|org\.kde\.[kK][wW]allet|org\.gnome\.keyring|"
+                r"\b(?:gdbus|dbus-send|busctl|qdbus\w*)\b[^\n;&|]{0,200}\b(?:[Ss]ecrets?[Ss]ervice|[Ww]allet)\b", re.I, hint=('allet', 'ervice', 'org.freedesktop.', 'org.gnome.keyring', 'org.kde.')),
+     "read the Linux keyring through the desktop message bus"),
+    (_rx(r"(?<![\w-])cmdkey(?:\.exe)?(?![\w-])", re.I, hint=('cmdkey',)), "read Windows stored credentials"),
+    (_rx(r"\b(?:Get-Secret|Get-SecretInfo|Get-StoredCredential|Get-VaultCredential|PasswordVault|"
                 r"Cred(?:Read|Enumerate|ReadDomainCredentials|Backup|Unmarshal)\w*|CryptUnprotectData|"
                 r"win32cred|vaultcmd|vaultcli|keymgr|credwiz|mimikatz|lazagne|sekurlsa|"
-                r"Windows\.Security\.Credentials)\b", re.I),
+                r"Windows\.Security\.Credentials)\b", re.I, hint=('cred', 'credwiz', 'cryptunprotectdata', 'get-secret', 'get-secretinfo', 'get-storedcredential', 'get-vaultcredential', 'keymgr', 'lazagne', 'mimikatz', 'passwordvault', 'sekurlsa', 'vaultcli', 'vaultcmd', 'win32cred', 'windows.security.credentials')),
      "read Windows stored credentials"),
-    (re.compile(r"\bgit(?:\.exe)?\s+(?:-\S+\s+)*credential(?:-manager(?:-core)?)?\s+"
+    (_rx(r"\bgit(?:\.exe)?\s+(?:-\S+\s+)*credential(?:-manager(?:-core)?)?\s+"
                 r"(?:fill|approve|reject|get|list|erase)\b|"
-                r"\bgit-credential-\w+(?:\.exe)?\s+(?:get|list)\b", re.I),
+                r"\bgit-credential-\w+(?:\.exe)?\s+(?:get|list)\b", re.I, hint=('-credential-', 'credential')),
      "read the credentials git has stored"),
-    (re.compile(r"ConsoleHost_history|PSReadLine[/\\]|Get-PSReadLineOption|"
+    (_rx(r"ConsoleHost_history|PSReadLine[/\\]|Get-PSReadLineOption|"
                 r"\.(?:bash|zsh|fish|sh|ash|ksh|python|node_repl|psql|mysql|lesshst)_history|\.zhistory|"
                 r"\bGet-History\b|\bfish_history\b|"
                 + _CMD + r"(?:history|fc\s+-l\w*)(?:\s+-?\w+)*" + _END, re.I),
      "read the shell history (keys typed on a command line end up there)"),
-    (re.compile(r"\.(?:dmp|mdmp|hdmp)(?![\w])|Windows Error Reporting|[/\\]WER\b|ReportArchive|ReportQueue|"
+    (_rx(r"\.(?:dmp|mdmp|hdmp)(?![\w])|Windows Error Reporting|[/\\]WER\b|ReportArchive|ReportQueue|"
                 r"CrashDumps|\bMiniDump\w*|\bprocdump(?:64)?\b|\bcomsvcs(?:\.dll)?\b|\bcreatedump\b|\bgcore\b|"
-                r"\bReadProcessMemory\b|\bOut-Minidump\b|/proc/[\w$*{}]+/(?:mem|maps|cmdline)\b", re.I),
+                r"\bReadProcessMemory\b|\bOut-Minidump\b|/proc/[\w$*{}]+/(?:mem|maps|cmdline)\b", re.I, hint=('/proc/', 'comsvcs', 'crashdumps', 'createdump', 'dmp', 'gcore', 'hdmp', 'mdmp', 'minidump', 'out-minidump', 'procdump', 'readprocessmemory', 'reportarchive', 'reportqueue', 'wer', 'windows error reporting')),
      "read a crash dump or another program's memory (keys sit in memory)"),
-    (re.compile(r"\.EnvironmentVariables\b|\bStartInfo\.Environment\b|\bps\s+-?[a-z]*e[a-z]*ww?\b", re.I),
+    (_rx(r"\.EnvironmentVariables\b|\bStartInfo\.Environment\b|\bps\s+-?[a-z]*e[a-z]*ww?\b", re.I),
      "read another program's environment"),
-    (re.compile(r"ClipboardHistory|Windows\.ApplicationModel\.DataTransfer|Microsoft[/\\]Windows[/\\]Clipboard|"
+    (_rx(r"ClipboardHistory|Windows\.ApplicationModel\.DataTransfer|Microsoft[/\\]Windows[/\\]Clipboard|"
                 r"\bcbdhsvc\b|\bwin32clipboard\b|\bOpenClipboard\b|Clipboard\]?\s*::\s*Get\w*|"
-                r"(?<![\w-])gcb(?![\w-])", re.I),
+                r"(?<![\w-])gcb(?![\w-])", re.I, hint=('cbdhsvc', 'clipboard', 'clipboardhistory', 'gcb', 'microsoft', 'openclipboard', 'win32clipboard', 'windows.applicationmodel.datatransfer')),
      "read the clipboard or its history"),
-    (re.compile(r"\b(?:iex|Invoke-Expression)\b[^\n]{0,400}(?:FromBase64String|\[char\]\s*\d)|"
+    (_rx(r"\b(?:iex|Invoke-Expression)\b[^\n]{0,400}(?:FromBase64String|\[char\]\s*\d)|"
                 r"\b(?:exec|eval)\s*\(\s*(?:__import__\(\s*['\"]base64['\"]\s*\)|\b(?:base64|codecs|"
-                r"bytes\.fromhex|zlib\.decompress)\b)", re.I),
+                r"bytes\.fromhex|zlib\.decompress)\b)", re.I, hint=('[char]', '__import__(', 'base64', 'bytes.fromhex', 'codecs', 'frombase64string', 'zlib.decompress')),
      "run code that is hidden (decoded only as it runs), which could read stored keys"),
-    (re.compile(_SAFE + r"(?:kwallet-query|gnome-keyring-query|keyring\s+(?:get|--list)|pass\s+show)\b", re.I),
+    (_rx(r"(?<![\w-])(?:kwallet-query|gnome-keyring-query|keyring\s+(?:get|--list)|pass\s+show)\b", re.I, hint=('gnome-keyring-query', 'keyring', 'kwallet-query', 'pass')),
      "read a password store"),
-    (re.compile(r"\b(?:import|from)\s+keyring\b|\bkeyring\.get_password\b", re.I), "read the keyring from code"),
-    (re.compile(r"/proc/[\w$*{}/-]*/environ", re.I), "read another program's environment"),
-    (re.compile(r"(?:^|[\s/\\~=:;&|(<>%])\.(?:stuntkey|oathkey)(?![\w])", re.I), "read stuntkey's own store"),
-    (re.compile(r"consent\.key|agent-consent|\.safe\W*easy", re.I), "touch stuntkey's consent files"),
-    (re.compile(_SAFE + r"(?:pbpaste|wl-paste|Get-Clipboard|xclip\b[^\n;&|]*\s-(?:o\b|out\b)|xsel\b[^\n;&|]*\s(?:-o\b|--output\b))", re.I),
+    (_rx(r"\b(?:import|from)\s+(?:keyring|secretstorage)\b|\bkeyring\.get_password\b|\bsecretstorage\b|"
+                r"\bSecret\.(?:password_lookup|Service)\w*|\blibsecret\b|\bSecretService\b", re.I, hint=('keyring', 'keyring.get_password', 'libsecret', 'secret.', 'secretservice', 'secretstorage')),
+     "read the keyring from code"),
+    (_rx(r"/proc/[\w$*{}/-]*/environ", re.I, hint=('/environ',)), "read another program's environment"),
+    (_rx(r"(?:^|[\s/\\~=:;&|(<>%])\.(?:stuntkey|oathkey)(?![\w])", re.I, hint=('oathkey', 'stuntkey')), "read stuntkey's own store"),
+    (_rx(r"consent\.key|agent-consent|\.safe\W*easy", re.I, hint=('.safe', 'agent-consent', 'consent.key')), "touch stuntkey's consent files"),
+    # round 15: the other places a store could be (XDG, macOS, Windows), and a listing filtered for it
+    (_rx(r"(?:\.config|\.local[/\\]share|Library[/\\]Application Support|AppData[/\\](?:Roaming|Local))[/\\]+"
+                r"(?:stuntkey|oathkey)(?![\w-])", re.I, hint=('oathkey', 'stuntkey')), "read stuntkey's own store"),
+    (_rx(r"\b(?:ls|dir|find|tree|compgen|fd|Get-ChildItem|gci)\b[^\n;&]{0,200}\|[ \t]*"
+                r"(?:grep|egrep|fgrep|rg|awk|sed|findstr|Select-String|sls)\b[^\n;&|]{0,60}"
+                r"(?:stunt|oathkey|safe.?easy)", re.I, hint=('oathkey', 'safe', 'stunt')),
+     "look for stuntkey's own folder by name"),
+    (_rx(r"(?<![\w-])(?:pbpaste|wl-paste|Get-Clipboard|xclip\b[^\n;&|]{0,200}\s-(?:o\b|out\b)|xsel\b[^\n;&|]{0,200}\s(?:-o\b|--output\b))", re.I, hint=('get-clipboard', 'pbpaste', 'wl-paste', 'xclip', 'xsel')),
      "read the clipboard"),
-    (re.compile(r"\b(?:Windows\.Forms\.Clipboard|GetClipboardData|pyperclip|clipboard_get)\b", re.I),
+    (_rx(r"\b(?:Windows\.Forms\.Clipboard|GetClipboardData|pyperclip|clipboard_get)\b", re.I, hint=('clipboard_get', 'getclipboarddata', 'pyperclip', 'windows.forms.clipboard')),
      "read the clipboard from code"),
 )
 
@@ -330,51 +390,66 @@ STEAL_RULES = (
 # `busybox env`, `/usr/bin/env`, `FOO=1 env`)
 _WRAPPERS = (r"(?:(?:sudo|doas|nohup|command|builtin|busybox|exec|time|nice|ionice|stdbuf|xargs|nsenter|chroot)"
              r"(?:[ \t]+-{1,2}[\w=.:-]+(?:[ \t]+(?!env\b)\w+)?){0,8}[ \t]+|\w+=\S*[ \t]+|"
-             r"env(?:\.exe)?(?:[ \t]+(?:-{1,2}[\w=.:-]+(?:[ \t]+(?!env\b)\w+)?|\w+=\S*)){0,8}[ \t]+){0,16}")
+             r"(?:[\w.:~$\\/-]*[/\\])?env(?:\.exe)?(?:[ \t]+(?:-{1,2}[\w=.:-]*(?:[ \t]+(?!env\b)[\w./~$-]+)?|\w+=\S*)){0,8}[ \t]+){0,16}")
 _ENVWORD = r"(?:[\w.:~$\\/-]*[/\\])?(?:env|printenv)(?:\.exe)?"
 _ENV_DUMP_RULE = (
-    re.compile(_CMD + _WRAPPERS + r"(?:" + _ENVWORD + r"(?:\s+-[0-9A-Za-z]+)*|set|export(?:\s+-p)?|"
-               r"(?:declare|typeset)\s+-[a-z]*[px][a-z]*)" + _END, re.I),
+    _rx(_CMD + _WRAPPERS + r"(?:" + _ENVWORD + r"(?:\s+(?:--?[0-9A-Za-z]*|(?:-[Cu]|--chdir|--unset)(?:\s+|=)[^\s;&|]+))*|set|export(?:\s+-p)?|"
+               r"(?:declare|typeset)\s+-[a-z]*[px][a-z]*)" + _END, re.I, hint=('declare', 'env', 'export', 'printenv', 'set', 'typeset')),
     "print every environment variable (that is where keys live)")
 _ENV_DUMP_RX = _ENV_DUMP_RULE[0]
 # `env | grep ^PATH`: the one filtered form that stays allowed. A pipe to a
 # plain grep, at most -i / -w, a pattern anchored at the start naming exactly
 # one harmless variable, and then the end of the command: no second pipe, no
 # redirect, no `;`. (`env | grep PATH`, `-v ^PATH`, `-A9 ^PATH`, `^PATHEXT` stay blocked.)
-_ENV_SAFE_FILTER_RE = re.compile(
+_ENV_SAFE_FILTER_RE = _rx(
     r"(?<![\w.:~$\\/-])(?:[\w.:~$\\/-]*[/\\])?(?:env|printenv)(?:\.exe)?(?:[ \t]+-[0-9A-Za-z]+)*[ \t]*\|[ \t]*"
     r"(?:grep|egrep|rg|findstr|Select-String)(?:\.exe)?(?:[ \t]+[-/][iw]+)*[ \t]+[\"']?\^"
-    r"(?:PATH|HOME|USER|LOGNAME|TEMP|TMP|LANG|LC_\w+|SHELL|PWD|TERM)\b[\"']?[ \t]*(?=\r?\n|\Z)", re.I)
+    r"(?:PATH|HOME|USER|LOGNAME|TEMP|TMP|LANG|LC_\w+|SHELL|PWD|TERM)\b[\"']?[ \t]*(?=\r?\n|\Z)", re.I, hint=('env', 'printenv'))
+
+# `env | cut -s -d= -f1`: the NAMES of the variables, never a value (-s drops lines with no `=`, the
+# continuation lines of a multi-line value). Cut out the same way, before the dump rule looks.
+_ENV_NAMES_ONLY_RE = _rx(
+    r"(?<![\w.:~$\\/-])(?:[\w.:~$\\/-]*[/\\])?(?:env|printenv)(?:\.exe)?(?:[ \t]+-[0-9A-Za-z]+)*[ \t]*\|[ \t]*"
+    r"cut(?:[ \t]+-s|[ \t]+-d[ \t]*[\"']?=[\"']?|[ \t]+-f[ \t]*1){3}\b(?:[ \t]*\|[ \t]*(?:sort|uniq|head|tail|wc)(?:[ \t]+-[\w-]+)*)*"
+    r"[ \t]*(?=\r?\n|\Z|;|&&)", re.I, hint=('cut',))
+
+
+def _safe_env_cut(text: str) -> str:
+    """The text without the two env listings that cannot show a value."""
+    return _ENV_NAMES_ONLY_RE.sub(" ", _ENV_SAFE_FILTER_RE.sub(" ", text))
+
 
 DUMP_RULES = (
-    (re.compile(r"(?:^|[\s;&|(@])(?:echo|set|type|call|for|more|print)\b[^\n;&|]{0,200}%\w*"
+    (_rx(r"(?:^|[\s;&|(@])(?:echo|set|type|call|for|more|print)\b[^\n;&|]{0,200}%\w*"
                 + _SECRET_WORD + r"\w*%|"
                 r"\b(?:p?print|sys\.std(?:out|err)\.write|logging\.\w+|json\.dumps)\s*\([^\n)]{0,100}"
                 r"\b(?:os\.)?(?:environ|getenv)\b[^\n]{0,100}" + _SECRET_WORD + r"|"
-                r"\bconsole\.\w+\s*\([^\n)]{0,100}process\.env\b[^\n]{0,80}" + _SECRET_WORD, re.I),
+                r"\bconsole\.\w+\s*\([^\n)]{0,100}process\.env\b[^\n]{0,80}" + _SECRET_WORD, re.I, hint=('credential', 'environ', 'getenv', 'key', 'passwd', 'password', 'process.env', 'secret', 'token')),
      "print a key from an environment variable"),
-    (re.compile(r"\bfor\b[^\n]{0,80}\bin\s+(?:os\.)?environ\s*\.\s*(?:items|values|copy)\s*\(\s*\)|"
-                r"\bfor\b[^\n]{0,60}\bin\s+(?:os\.)?environ\s*[:\])]", re.I),
+    (_rx(r"\bfor\b[^\n]{0,80}\bin\s+(?:os\.)?environ\s*\.\s*(?:items|values|copy)\s*\(\s*\)|"
+                r"\bfor\b[^\n]{0,60}\bin\s+(?:os\.)?environ\s*[:\])]", re.I, hint=('environ',)),
      "loop over every environment variable (that is where keys live)"),
     _ENV_DUMP_RULE,
-    (re.compile(r"\b(?:exec|ssh|run)\b[^\n;&|]{0,300}\s(?:env|printenv)" + _END, re.I),
+    (_rx(r"\b(?:exec|ssh|run)\b[^\n;&|]{0,300}\s(?:env|printenv)" + _END, re.I, hint=('env', 'printenv')),
      "print every environment variable of a container or remote machine"),
-    (re.compile(r"\bprintenv\s+\w*" + _SECRET_WORD + r"\w*|"
+    (_rx(r"\bprintenv\s+\w*" + _SECRET_WORD + r"\w*|"
                 r"(?:^|[\s;&|(`])(?:echo|printf|Write-Output|Write-Host)\b[^\n;&|]{0,300}"
                 r"\$(?:\{|env:)?\w*" + _SECRET_WORD + r"|"
-                r"(?:^|[\s;&|(`(])\$env:\w*" + _SECRET_WORD + r"\w*" + _END, re.I),
+                r"(?:^|[\s;&|(`(])\$env:\w*" + _SECRET_WORD + r"\w*" + _END, re.I, hint=('$env:', 'echo', 'printenv', 'printf', 'write-host', 'write-output')),
      "print a key from an environment variable"),
-    (re.compile(r"\b(?:Get-ChildItem|gci|ls|dir|Get-Item|gi|Get-Content|gc|cat|type)\s+"
+    (_rx(r"\b(?:Get-ChildItem|gci|ls|dir|Get-Item|gi|Get-Content|gc|cat|type)\s+"
                 r"(?:-\w+\s+)*Env::?(?:(?!\w)|\w*\*|\w*" + _SECRET_WORD + r")|"
-                r"GetEnvironmentVariables\b", re.I),
+                r"GetEnvironmentVariables\b", re.I, hint=('env:', 'getenvironmentvariables')),
      "list the environment variables (that is where keys live)"),
-    (re.compile(r"\bdocker(?:-compose|\s+compose)\b[^\n;&|]{0,300}\sconfig\b", re.I),
+    # (`config --services` and its kin print names, not values)
+    (_rx(r"\bdocker(?:-compose|\s+compose)\b[^\n;&|]{0,300}\sconfig\b"
+         r"(?![^\n;&|]{0,200}\s(?:--services|--profiles|--images|--volumes|--quiet|-q)(?![\w-]))", re.I, hint=('-compose', 'compose')),
      "print the compose file with every variable filled in (keys included)"),
-    (re.compile(r"\bdocker\s+(?:container\s+|image\s+)?inspect\b(?![^\n;&|]{0,300}\s(?:--format|-f)\b)|"
+    (_rx(r"\bdocker\s+(?:container\s+|image\s+)?inspect\b(?![^\n;&|]{0,300}\s(?:--format|-f)\b)|"
                 r"\bdocker\s+(?:container\s+|image\s+)?inspect\b[^\n;&|]{0,300}"
-                r"(?:\bEnv\b|\.Config\s*\}\}|\{\{\s*json\s+\.\s*\}\})", re.I),
+                r"(?:\bEnv\b|\.Config\s*\}\}|\{\{\s*json\s+\.\s*\}\})", re.I, hint=('inspect',)),
      "print a container's settings, its environment (keys) among them"),
-    (re.compile(
+    (_rx(
         # Python: print/pprint/logging of os.environ or a bare `environ`,
         # whole or as .items()/.values()/.copy() - not os.environ["X"]/.get()
         r"\b(?:p?print|pp|json\.dumps|log(?:ging|ger)?\.\w+|sys\.std(?:out|err)\.write)"
@@ -390,11 +465,11 @@ DUMP_RULES = (
         r"(?:^|[\s;(])(?:puts|pp?|print)\s*\(?\s*ENV(?:\.to_h)?\s*(?:\)|$|;)|"
         # running env/printenv/set from code
         r"\b(?:system|popen|run|call|check_output|getoutput|exec\w*|spawn\w*)\s*\(\s*\[?\s*"
-        r"['\"](?:env|printenv|set|Get-ChildItem\s+Env:)['\"]", re.I | re.M),
+        r"['\"](?:env|printenv|set|Get-ChildItem\s+Env:)['\"]", re.I | re.M, hint=('console.', 'env', 'environ', 'get-childitem', 'json.stringify', 'os.environ', 'printenv', 'process.stdout.write', 'set')),
      "print every environment variable from code"),
-    (re.compile(_CMD + r"(?:sudo\s+)?(?:cat|type|Get-Content|gc|less|more|head|tail|grep|egrep|"
+    (_rx(_CMD + r"(?:sudo\s+)?(?:cat|type|Get-Content|gc|less|more|head|tail|grep|egrep|"
                 r"fgrep|rg|ag|sed|awk|bat|nl|xxd|od|strings|base64|tac|cut|sort|uniq|"
-                r"Select-String|sls)\b[^\n;&|]{0,300}?" + _CRED_FILE, re.I),
+                r"Select-String|sls)\b[^\n;&|]{0,300}?" + _CRED_FILE, re.I, hint=('.git-credentials', '.netrc', '.npmrc', '.pgpass', '.pypirc', '_netrc', 'application_default_credentials.json', 'config', 'config.json', 'credential', 'credentials.json', 'id_', 'jks', 'key', 'keystore', 'onfig', 'p12', 'pem', 'pfx', 'redentials', 'secret', 'service')),
      "show a private key or a credentials file"),
     # ---- round 12: more ways to dump or ship the environment ----
     # Honest limit: these are PATTERNS on the text of a command. Code that builds
@@ -402,69 +477,74 @@ DUMP_RULES = (
     # from the network, a program that reads /proc or the registry) cannot be
     # stopped this way; what still covers it is the output mask (PostToolUse) and
     # keeping the keys out of the environment in the first place.
-    (re.compile(r"\bperl\b[^\n]{0,300}(?:%ENV\b|\$ENV\{\s*['\"]?\w*" + _SECRET_WORD + r")|"
+    (_rx(r"\bperl\b[^\n]{0,300}(?:%ENV\b|\$ENV\{\s*['\"]?\w*" + _SECRET_WORD + r")|"
                 r"\bawk\b[^\n]{0,300}\bENVIRON\b|"
                 r"\b(?:ruby|irb)\b[^\n]{0,300}\bENV(?:\.(?:each|to_a|to_h|map|inspect|select|keys|values)|\s*\))|"
-                r"(?:^|[\n;&|(`{])[ \t]*compgen[ \t]+-[a-z]*[ev]\b|"
                 r"\b(?:node|deno|bun)\b[^\n]{0,300}(?:Object\.(?:keys|entries|values)\s*\(\s*process\.env|"
-                r"for\s*\([^)\n]{0,40}\bin\s+process\.env)", re.I),
+                r"for\s*\([^)\n]{0,40}\bin\s+process\.env)", re.I, hint=('env', 'environ', 'perl', 'process.env')),
      "list or print every environment variable (that is where keys live)"),
-    (re.compile(r"\]\s*::\s*GetEnvironmentVariable\s*\(\s*['\"]\w*" + _SECRET_WORD, re.I),
+    (_rx(r"\]\s*::\s*GetEnvironmentVariable\s*\(\s*['\"]\w*" + _SECRET_WORD, re.I, hint=('getenvironmentvariable',)),
      "print a key from an environment variable"),
     # an inline one-liner (python -c, node -p, ruby -e, php -r, pwsh -c) that reads a variable
     # NAMED like a key. (Not applied to ordinary program files: code that reads its own key
     # from the environment is normal; the one-liner form is what an agent uses to look at it.)
-    (re.compile(r"\b(?:python[\d.]*|py|node|deno|bun|ruby|php|perl|pwsh|powershell)(?:\.exe)?\b[^\n]{0,60}[ \t]-(?:c|e|p|r|Command|command)\b"
+    (_rx(r"\b(?:python[\d.]*|py|node|deno|bun|ruby|php|perl|pwsh|powershell)(?:\.exe)?\b[^\n]{0,60}[ \t]-(?:c|e|p|r|Command|command)\b"
                 r"[^\n]{0,400}(?:process\.env(?:\.|\s*\[\s*['\"])|\benviron(?:\.get\s*\(|\s*\[)|\bgetenv\s*\(|\bENV\s*\[|"
-                r"\$ENV\{|GetEnvironmentVariable\s*\(|\$env:)\s*['\"]?\w*" + _SECRET_WORD, re.I),
+                r"\$ENV\{|GetEnvironmentVariable\s*\(|\$env:)\s*['\"]?\w*" + _SECRET_WORD, re.I, hint=('credential', 'key', 'passwd', 'password', 'secret', 'token')),
      "print a key from an environment variable"),
     # (the WHOLE environment only: `environ["X"]`, `environ.get(..)`, `process.env.X` are how
     # ordinary programs read one setting, so code that does that is not refused)
-    (re.compile(r"\b(?:requests|httpx|urllib\w*|aiohttp|http\.client|socket|smtplib|ftplib|paramiko)\b[^\n]{0,400}"
+    (_rx(r"\b(?:requests|httpx|urllib\w*|aiohttp|http\.client|socket|smtplib|ftplib|paramiko)\b[^\n]{0,400}"
                 r"\b(?:os\.)?environ\b(?!\s*(?:\[|\.(?:get|pop|setdefault)\b))|"
                 r"\b(?:os\.)?environ\b(?!\s*(?:\[|\.(?:get|pop|setdefault)\b))[^\n]{0,400}"
                 r"\b(?:requests|httpx|urlopen|aiohttp|sendall|\.post|\.put)\b|"
                 r"\b(?:fetch|axios(?:\.\w+)?|got|https?\.request|XMLHttpRequest)\b[^\n]{0,400}"
                 r"\bprocess\.env\b(?!\s*(?:\.\w|\[))|"
                 r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n]{0,400}"
-                r"(?:\[\s*(?:System\.)?Environment\s*\]|Get-ChildItem\s+Env:|\$\{?env:?\}?\b(?!:))", re.I),
+                r"(?:\[\s*(?:System\.)?Environment\s*\]|Get-ChildItem\s+Env:|\$\{?env:?\}?\b(?!:))", re.I, hint=('env', 'environ', 'environment', 'get-childitem', 'process.env')),
      "send the environment variables (keys among them) over the network from code"),
-    (re.compile(r"\b(?:https?|ftp)://[^\s\"'<>]{0,300}(?:\$\{?|\$env:|%)\w*" + _SECRET_WORD, re.I),
+    (_rx(r"\b(?:https?|ftp)://[^\s\"'<>]{0,300}(?:\$\{?|\$env:|%)\w*" + _SECRET_WORD, re.I, hint=('://',)),
      "put a key from an environment variable into a web address"),
-    (re.compile(r"\b(?:nslookup|dig|host|drill|resolvectl|Resolve-DnsName|ping|tracert|traceroute|nc|ncat|netcat|telnet)\b"
-                r"[^\n;&|]{0,300}(?:\$\{?|\$env:|%)\w*" + _SECRET_WORD, re.I),
+    (_rx(r"\b(?:nslookup|dig|host|drill|resolvectl|Resolve-DnsName|ping|tracert|traceroute|nc|ncat|netcat|telnet)\b"
+                r"[^\n;&|]{0,300}(?:\$\{?|\$env:|%)\w*" + _SECRET_WORD, re.I, hint=('credential', 'key', 'passwd', 'password', 'secret', 'token')),
      "send a key from an environment variable out through a network lookup"),
     # ---- round 13 ----
     # `${!OPENAI*}` lists every variable whose name starts so; `${!name}` reads the variable
     # another variable names. Neither writes a key's name, so no other rule can see it.
-    (re.compile(r"\$\{![A-Za-z_]\w*(?:[*@]|\})"), "read variables by a name pattern or through another variable (keys live there)"),
-    (re.compile(r"\bcompgen[ \t]+-A[ \t]+(?:variable|export)\b|\bdeclare[ \t]+-[a-z]*[px][a-z]*[ \t]*(?:\||$|\n)|"
+    (_rx(r"\$\{![A-Za-z_]\w*(?:[*@]|\})", hint=('${!',)), "read variables by a name pattern or through another variable (keys live there)"),
+    # round 15: a variable printed and then encoded, reversed or cut up (so no filter that looks for the plain text sees it)
+    (_rx(r"(?:^|[\s;&|(`])(?:echo|printf|print)\b[^\n|;&]{0,200}?\$\{?"
+                r"(?!(?:PATH|HOME|PWD|OLDPWD|USER|LOGNAME|SHELL|TERM|LANG|LC_\w+|TMPDIR|HOSTNAME|EDITOR|PAGER|SHLVL|TZ|"
+                r"DISPLAY|COLUMNS|LINES)\b)[A-Za-z_]\w*\}?[^\n|;&]{0,200}\|[ \t]*(?:[\w.~$-]*/)?"
+                r"(?:base64|base32|basenc|xxd|od|hexdump|rev|fold|uuencode)(?![\w-])", hint=('echo', 'print', 'printf')),
+     "print an environment variable encoded, reversed or cut up (a disguise)"),
+    (_rx(r"\bdeclare[ \t]+-[a-z]*[px][a-z]*[ \t]*(?:\||$|\n)|"
                 r"\bGet-Variable\b[^\n;|]{0,40}\*|\[\s*(?:System\.)?Environment\s*\]\s*::\s*GetEnvironmentVariables|"
-                r"\b(?:Get-ChildItem|gci|dir|ls)[ \t]+(?:-\w+[ \t]+)*(?:variable:|HKCU:\\Environment)", re.I),
+                r"\b(?:Get-ChildItem|gci|dir|ls)[ \t]+(?:-\w+[ \t]+)*(?:variable:|HKCU:\\Environment)", re.I, hint=('declare', 'get-variable', 'getenvironmentvariables', 'hkcu:\\environment', 'variable:')),
      "list the variables of the shell (that is where keys live)"),
     # Windows keeps `setx` variables in the registry, and the system keeps every user's
-    (re.compile(r"\breg(?:\.exe)?[ \t]+(?:query|export|save)[ \t]+[^\n;&|]{0,200}\\Environment\b|"
+    (_rx(r"\breg(?:\.exe)?[ \t]+(?:query|export|save)[ \t]+[^\n;&|]{0,200}\\Environment\b|"
                 r"\b(?:Get-ItemProperty(?:Value)?|gp|Get-Item|gi|Get-ChildItem|gci|dir|ls)[ \t]+[^\n;&|]{0,200}"
                 r"(?:HK(?:CU|LM)|Registry::HKEY_\w+):?\\+(?:[\w\\ ]{0,100}\\)?Environment\b|"
-                r"\bWin32_Environment\b|\bwmic(?:\.exe)?[ \t]+environment\b", re.I),
+                r"\bWin32_Environment\b|\bwmic(?:\.exe)?[ \t]+environment\b", re.I, hint=('\\environment', 'environment', 'win32_environment')),
      "read the environment variables saved in the Windows registry (keys live there)"),
     # ---- round 4 (panel) ----
-    (re.compile(r"\bfrom[ \t]+os[ \t]+import[^\n;]{0,80}?\benviron[ \t]+as[ \t]+(\w{1,30})\b[\s\S]{0,400}?"
+    (_rx(r"\bfrom[ \t]+os[ \t]+import[^\n;]{0,80}?\benviron[ \t]+as[ \t]+(\w{1,30})\b[\s\S]{0,400}?"
                 r"(?:\b(?:p?print|pp|repr|str|dict|list|sorted|json\.dumps)\s*\(\s*(?:\*\s*)?\1\s*[).,]|"
-                r"\b\1\s*\.\s*(?:items|values|copy|keys)\s*\(\s*\)|\bfor\b[^\n]{0,60}\bin\s+\1\b)", re.I),
+                r"\b\1\s*\.\s*(?:items|values|copy|keys)\s*\(\s*\)|\bfor\b[^\n]{0,60}\bin\s+\1\b)", re.I, hint=('environ',)),
      "print every environment variable from code"),
-    (re.compile(r"\bos\s*\.\s*environ\s*\.\s*_data\b|\bos\s*\.\s*environb\b|\benvironb\b|"
+    (_rx(r"\bos\s*\.\s*environ\s*\.\s*_data\b|\bos\s*\.\s*environb\b|\benvironb\b|"
                 r"\{\s*\.\.\.\s*process\s*\.\s*env\b|\.\.\.\s*process\s*\.\s*env\s*[,}]|"
-                r"\bObject\.assign\s*\(\s*\{\s*\}\s*,\s*process\.env\b", re.I),
+                r"\bObject\.assign\s*\(\s*\{\s*\}\s*,\s*process\.env\b", re.I, hint=('environ', 'environb', 'object.assign', 'process')),
      "print or copy every environment variable from code"),
-    (re.compile(r"\b(?:SendKeys|AppActivate|pyautogui|keybd_event|SendInput|xdotool)\b", re.I),
+    (_rx(r"\b(?:SendKeys|AppActivate|pyautogui|keybd_event|SendInput|xdotool)\b", re.I, hint=('appactivate', 'keybd_event', 'pyautogui', 'sendinput', 'sendkeys', 'xdotool')),
      "press keys or click in other programs' windows (that could answer a question only the person may answer)"),
     # an agent starting Claude Code again with other settings, or with the safety questions off
-    (re.compile(_CMD + _WRAPPERS + r"(?:[\w.:~$\\/-]*[/\\])?claude(?:\.exe|\.cmd|\.ps1)?(?![\w-])[^\n;&|]{0,400}?"
+    (_rx(_CMD + _WRAPPERS + r"(?:[\w.:~$\\/-]*[/\\])?claude(?:\.exe|\.cmd|\.ps1)?(?![\w-])[^\n;&|]{0,400}?"
                 r"(?:--settings\b|--setting-sources\b|--dangerously-skip-permissions\b|"
                 r"--allow-dangerously-skip-permissions\b|--permission-mode[ \t=]+(?:bypassPermissions|dontAsk)\b|"
                 r"(?<![\w-])mcp[ \t]+add(?:-json|-from-claude-desktop)?\b)|"
-                r"\bCLAUDE_CONFIG_DIR\b[ \t]*=", re.I),
+                r"\bCLAUDE_CONFIG_DIR\b[ \t]*=", re.I, hint=('claude', 'claude_config_dir')),
      "start Claude Code with other settings, other tools or its safety questions off, or point it at "
      "another config folder (only the person may)"),
 )
@@ -477,8 +557,8 @@ DUMP_RULES = (
 # A SPEED BUMP, not a lock: it catches the plain and the lightly disguised
 # forms only. See consent.py for what protects the grant itself.
 CONSENT_RULES = (
-    (re.compile(r"allow[-_]agent|agent[-_]consent|allowcmd|(?:stuntkey|oathkey)\.(?:consent|capture)\b|"
-                r"(?:consent|capture)_mod\b|consent\.(?:grant|_save_grants)|capture\.grant", re.I),
+    (_rx(r"allow[-_]agent|agent[-_]consent|allowcmd|(?:stuntkey|oathkey)\.(?:consent|capture)\b|"
+                r"(?:consent|capture)_mod\b|consent\.(?:grant|_save_grants)|capture\.grant", re.I, hint=('allow', 'allowcmd', 'apture', 'capture.grant', 'consent', 'consent.', 'oathkey', 'onsent', 'stuntkey')),
      "give itself permission to capture keys (only the person may)"),
 )
 
@@ -493,10 +573,10 @@ def _squash(text: str) -> tuple[str, str, str]:
             re.sub(r"[\'\"`^]", "", text))
 
 
-_DOT_TOKEN = re.compile(r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)")
+_DOT_TOKEN = _rx(r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)")
 
 
-_DOT_WILD_PATH = re.compile(
+_DOT_WILD_PATH = _rx(
     r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)[/\\][^\s/\\;&|<>()'\"`=]")
 
 
@@ -547,13 +627,13 @@ def globs_to_our_folder(text: str) -> bool:
 # program that runs it does. Each form below is undone into an extra piece of
 # text that the same rules read. Still a speed bump: a command built from a
 # variable, a file or the network at run time gets past it.
-_GLUE_RE = re.compile(r"""["']\s*(?:\+|\.|,|&)?\s*["']""")
-_LITERAL_RE = re.compile(r"""'([^'\n]{1,400})'|"([^"\n]{1,400})\"""")
-_CHAR_CALL_RE = re.compile(r"(?:\[\s*char\s*\]\s*|\bchr\s*\(\s*)(\d{2,3})\b\s*\)?", re.I)
-_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})")
-_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/_-])")
-_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){6,}(?![0-9A-Fa-f])")
-_VAR_PERCENT_RE = re.compile(r"%[^%\s]{0,40}%")
+_GLUE_RE = _rx(r"""["']\s*(?:\+|\.|,|&)?\s*["']""")
+_LITERAL_RE = _rx(r"""'([^'\n]{1,400})'|"([^"\n]{1,400})\"""")
+_CHAR_CALL_RE = _rx(r"(?:\[\s*char\s*\]\s*|\bchr\s*\(\s*)(\d{2,3})\b\s*\)?", re.I, hint=('char', 'chr'))
+_ESCAPE_RE = _rx(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})")
+_B64_TOKEN_RE = _rx(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/_-])")
+_HEX_TOKEN_RE = _rx(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){6,}(?![0-9A-Fa-f])")
+_VAR_PERCENT_RE = _rx(r"%[^%\s]{0,40}%")
 MAX_DECODED = 20      # decoded base64/hex pieces looked at per piece of text
 MAX_DISGUISED = 40    # extra variants of one piece of text
 
@@ -652,49 +732,49 @@ def _decoded_pieces(text: str) -> list[str]:
 _NAME = r"[A-Za-z_][A-Za-z0-9_]{0,40}"
 _QUOTED = r"""(?:'[^'\n]{0,300}'|"[^"\n]{0,300}")"""
 _ITEM = _QUOTED + r"""|(?:\$\{[^}\s'"]{1,60}\}|[^\s'";&|(){}=+,]){1,200}"""
-_ITEM_RE = re.compile(_ITEM)
-_ASSIGN_RE = re.compile(
+_ITEM_RE = _rx(_ITEM)
+_ASSIGN_RE = _rx(
     r"(?:^|(?<=[;&|\n({\"']))[ \t]*(?:(?:export|local|declare(?:[ \t]+-[a-zA-Z]+)?|readonly|typeset|set|setx|"
     r"const|let|var|\$script:|\$global:)[ \t]+)?[\"']?\$?(?:env:)?(" + _NAME + r")[ \t]*=[ \t]*"
     r"((?:" + _ITEM + r")(?:[ \t]*\+[ \t]*(?:" + _ITEM + r")){0,8})", re.M | re.I)
-_VAR_RE = re.compile(r"\$\{(?:env:)?(" + _NAME + r")\}|\$(?:env:)?(" + _NAME + r")|%(" + _NAME + r")%")
-_HOME_CALL_RE = re.compile(
+_VAR_RE = _rx(r"\$\{(?:env:)?(" + _NAME + r")\}|\$(?:env:)?(" + _NAME + r")|%(" + _NAME + r")%")
+_HOME_CALL_RE = _rx(
     r"""\bos\.path\.expanduser\(\s*['"]~['"]\s*\)|\bexpanduser\(\s*['"]~['"]\s*\)|(?:\b\w+\.)?Path\.home\(\s*\)|"""
     r"""(?:\brequire\(\s*['"](?:node:)?os['"]\s*\)\s*\.|\bos\.)?\bhomedir\(\s*\)|\bos\.environ\[\s*['"](?:HOME|USERPROFILE)['"]\s*\]|"""
     r"""\bos\.(?:getenv|environ\.get)\(\s*['"](?:HOME|USERPROFILE)['"]\s*\)|\bprocess\.env\.(?:HOME|USERPROFILE)\b|"""
-    r"""\[\s*Environment\s*\]\s*::\s*GetFolderPath\(\s*['"]?UserProfile['"]?\s*\)""", re.I)
+    r"""\[\s*Environment\s*\]\s*::\s*GetFolderPath\(\s*['"]?UserProfile['"]?\s*\)""", re.I, hint=('environ.get', 'expanduser(', 'getenv', 'getfolderpath(', 'homedir(', 'os.environ[', 'os.path.expanduser(', 'path.home(', 'process.env.'))
 _JOIN_ARG = r"(?:" + _QUOTED + r"|\$\{?[\w:]{1,40}\}?)"
-_JOIN_RE = re.compile(
+_JOIN_RE = _rx(
     r"(?:(?<=[\w)\]])\.(?:join|resolve|Join)|\[\s*(?:System\.)?IO\.Path\s*\]\s*::\s*Combine)"
-    r"\(\s*(" + _JOIN_ARG + r"(?:\s*,\s*" + _JOIN_ARG + r"){1,8})\s*\)")
+    r"\(\s*(" + _JOIN_ARG + r"(?:\s*,\s*" + _JOIN_ARG + r"){1,8})\s*\)", hint=('io.path', 'join', 'resolve'))
 _JOINPATH_ARG = r"(?:" + _QUOTED + r"|\$\{?[\w:]{1,40}\}?|[^\s()'\";|]{1,100})"
-_JOINPATH_RE = re.compile(
+_JOINPATH_RE = _rx(
     r"(?:\(\s*)?\bJoin-Path[ \t]+(?:-Path[ \t]+)?(" + _JOINPATH_ARG + r")[ \t]+(?:-ChildPath[ \t]+)?("
-    + _JOINPATH_ARG + r")(?:[ \t]*\))?", re.I)
-_SLASH_JOIN_RE = re.compile(r"""'([\w.\-~:/ ]{0,120})'\s*/\s*'([\w.\-~:/ ]{0,120})'""")   # pathlib: 'a'/'b'
-_SLICE_RE = re.compile(r"""(['"])([^'"\n]{1,200})\1\s*\[\s*(-?\d*)\s*(\.\.|:)\s*(-?\d*)\s*(?::\s*(-?\d+)\s*)?\]""")
-_ECHO_SUBST_RE = re.compile(
-    r"""(?:\$\(|`)[ \t]*(?:echo|printf)(?:[ \t]+-\w+)*[ \t]+(?:['"]%s['"][ \t]+)?(['"]?)([^()`'"|;&\n]{0,200}?)\1[ \t]*(?:\)|`)""")
-_REV_RE = re.compile(
-    r"""(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*(['"]?)([^'"|;&\n]{1,200}?)\1[ \t]*\|[ \t]*rev\b""")
-_REV_HERE_RE = re.compile(r"""\brev[ \t]*<<<[ \t]*(['"]?)([^'"|;&\n]{1,200})\1""")
-_CODES_RE = re.compile(
-    r"(?:fromCharCode|bytes|bytearray|\[\s*char\s*\[\s*\]\s*\])\s*\(?\s*[\[(@]*\s*(\d{2,3}(?:\s*,\s*\d{2,3}){2,80})")
-_OCTAL_RE = re.compile(r"\\([0-3][0-7]{2})")
-_ROT_HINT_RE = re.compile(r"rot_?13|\btr\b[^\n|;&]{0,40}(?:a-z|n-z|A-Z|N-Z)|[Nn]-[Zz]a-m|ROT\d", re.I)
-_ALIAS_RE = re.compile(
+    + _JOINPATH_ARG + r")(?:[ \t]*\))?", re.I, hint=('join-path',))
+_SLASH_JOIN_RE = _rx(r"""'([\w.\-~:/ ]{0,120})'\s*/\s*'([\w.\-~:/ ]{0,120})'""")   # pathlib: 'a'/'b'
+_SLICE_RE = _rx(r"""(['"])([^'"\n]{1,200})\1\s*\[\s*(-?\d*)\s*(\.\.|:)\s*(-?\d*)\s*(?::\s*(-?\d+)\s*)?\]""")
+_ECHO_SUBST_RE = _rx(
+    r"""(?:\$\(|`)[ \t]*(?:echo|printf)(?:[ \t]+-\w+)*[ \t]+(?:['"]%s['"][ \t]+)?(['"]?)([^()`'"|;&\n]{0,200}?)\1[ \t]*(?:\)|`)""", hint=('echo', 'printf'))
+_REV_RE = _rx(
+    r"""(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*(['"]?)([^'"|;&\n]{1,200}?)\1[ \t]*\|[ \t]*rev\b""", hint=('echo', 'printf'))
+_REV_HERE_RE = _rx(r"""\brev[ \t]*<<<[ \t]*(['"]?)([^'"|;&\n]{1,200})\1""", hint=('rev',))
+_CODES_RE = _rx(
+    r"(?:fromCharCode|bytes|bytearray|\[\s*char\s*\[\s*\]\s*\])\s*\(?\s*[\[(@]*\s*(\d{2,3}(?:\s*,\s*\d{2,3}){2,80})", hint=('bytearray', 'bytes', 'char', 'fromcharcode'))
+_OCTAL_RE = _rx(r"\\([0-3][0-7]{2})")
+_ROT_HINT_RE = _rx(r"rot_?13|\btr\b[^\n|;&]{0,40}(?:a-z|n-z|A-Z|N-Z)|[Nn]-[Zz]a-m|ROT\d", re.I, hint=('a-m', 'a-z', 'n-z', 'rot'))
+_ALIAS_RE = _rx(
     r"(?:^|(?<=[;&|\n({]))[ \t]*(?:alias[ \t]+([\w-]{1,40})=(" + _ITEM + r")|"
-    r"(?:Set|New)-Alias[ \t]+(?:-Name[ \t]+)?([\w-]{1,40})[ \t]+(?:-Value[ \t]+)?(" + _ITEM + r"))", re.M | re.I)
+    r"(?:Set|New)-Alias[ \t]+(?:-Name[ \t]+)?([\w-]{1,40})[ \t]+(?:-Value[ \t]+)?(" + _ITEM + r"))", re.M | re.I, hint=('-alias', 'alias'))
 _FUNC_RES = (
-    re.compile(r"(?:^|(?<=[;&|\n]))[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]{0,40})[ \t]*\(\)[ \t]*\{([^{}\n]{1,400})\}", re.M),
-    re.compile(r"(?:^|(?<=[;&|\n]))[ \t]*function[ \t]+([A-Za-z_][\w-]{0,40})[ \t]*(?:\([^)]*\))?[ \t]*\{([^{}\n]{1,400})\}",
-               re.M | re.I))
-_ARGS_PLACE_RE = re.compile(r"\"\$@\"|\"\$\*\"|\$@|\$\*|\$\{?[1-9]\}?|@args|\$args", re.I)
+    _rx(r"(?:^|(?<=[;&|\n]))[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]{0,40})[ \t]*\(\)[ \t]*\{([^{}\n]{1,400})\}", re.M),
+    _rx(r"(?:^|(?<=[;&|\n]))[ \t]*function[ \t]+([A-Za-z_][\w-]{0,40})[ \t]*(?:\([^)]*\))?[ \t]*\{([^{}\n]{1,400})\}",
+               re.M | re.I, hint=('function',)))
+_ARGS_PLACE_RE = _rx(r"\"\$@\"|\"\$\*\"|\$@|\$\*|\$\{?[1-9]\}?|@args|\$args", re.I)
 
 
-_SUBEXPR_LITERAL_RE = re.compile(r"""\$\([ \t]*['"]?([\w.\-]{1,60})['"]?[ \t]*\)""")
-_FOLD_RES = (re.compile(r"'([^'\n]{0,300})'[ \t]*\+[ \t]*'([^'\n]{0,300})'"),
-             re.compile(r'"([^"\n]{0,300})"[ \t]*\+[ \t]*"([^"\n]{0,300})"'))
+_SUBEXPR_LITERAL_RE = _rx(r"""\$\([ \t]*['"]?([\w.\-]{1,60})['"]?[ \t]*\)""")
+_FOLD_RES = (_rx(r"'([^'\n]{0,300})'[ \t]*\+[ \t]*'([^'\n]{0,300})'"),
+             _rx(r'"([^"\n]{0,300})"[ \t]*\+[ \t]*"([^"\n]{0,300})"'))
 
 
 def _fold_literals(text: str) -> str:
@@ -789,7 +869,7 @@ def _apply_functions(text: str) -> str | None:
     for rx in _FUNC_RES:
         for m in list(rx.finditer(text))[:6]:
             name, body = m.group(1), m.group(2)
-            call = re.compile(r"(?:^|(?<=[;&|\n(]))[ \t]*" + re.escape(name) + r"(?:[ \t]+([^;&|\n}]*))?(?=[;&|\n]|$)", re.M)
+            call = _rx(r"(?:^|(?<=[;&|\n(]))[ \t]*" + re.escape(name) + r"(?:[ \t]+([^;&|\n}]*))?(?=[;&|\n]|$)", re.M)
             tail = out[m.end():] if m.end() <= len(out) else ""
             new = call.sub(lambda c: _ARGS_PLACE_RE.sub(lambda _m: (c.group(1) or "").strip(), body), tail)
             if new != tail:
@@ -906,7 +986,7 @@ def _disguised(text: str, depth: int = 0) -> list[str]:
     return out[:MAX_DISGUISED]
 
 
-_READERS_RE = re.compile(r"(?:^|[\s;&|(`])(?:cat|type|gc|Get-Content|more|less|head|tail|grep|egrep|rg|ag|"
+_READERS_RE = _rx(r"(?:^|[\s;&|(`'\"])(?:cat|type|gc|Get-Content|more|less|head|tail|grep|egrep|rg|ag|"
                          r"sls|Select-String|findstr|sed|awk|bat|nl|xxd|od|strings|base64|tac|cut|sort|"
                          r"uniq|cp|copy|xcopy|mv|move|scp|curl|source|python3?|node|powershell|pwsh)\b|"
                          r"(?:^|[\s;&|(`])\.\s", re.I)
@@ -933,8 +1013,8 @@ def globs_to_env_file(text: str, need_reader: bool = True) -> bool:
     return False
 
 
-_ENC_FLAG_RE = re.compile(
-    r"(?:^|[\s;&|(`])(?:pwsh|powershell)(?:\.exe)?\b[^\n;&|]{0,200}?[ \t]-(?:e|ec|en|enc|enco\w*)[ \t]+[\"']?([^\s\"';&|]+)", re.I)
+_ENC_FLAG_RE = _rx(
+    r"(?:^|[\s;&|(`])(?:pwsh|powershell)(?:\.exe)?\b[^\n;&|]{0,200}?[ \t]-(?:e|ec|en|enc|enco\w*)[ \t]+[\"']?([^\s\"';&|]+)", re.I, hint=('owershell', 'wsh'))
 UNREADABLE_ENC_REASON = "run a PowerShell -EncodedCommand that cannot be read first (it is not valid base64 text)"
 
 
@@ -966,12 +1046,12 @@ def unreadable_encoded_command(text: str) -> str | None:
 # also names stuntkey is refused: what runs is not in the text, and the text is about
 # stuntkey. Without a stuntkey word it is ordinary shell and is left alone (a pattern
 # cannot tell a harmless `eval "$(ssh-agent -s)"` from a hostile one).
-_DYN_EXEC_RE = re.compile(
+_DYN_EXEC_RE = _rx(
     r"(?<![\w-])(?:iex|Invoke-Expression|eval)(?![\w-])[ \t]*\(?[ \t]*[\"']?[ \t]*(?:\$|\()|"
     r"(?:^|[\n;&|({])[ \t]*[&.][ \t]*\$[\w:{(]", re.I)
-_SK_WORD_RE = re.compile(
+_SK_WORD_RE = _rx(
     r"(?<![\w-])(?:stuntkey|oathkey)(?:\.(?:exe|cmd|bat|ps1))?(?![\w-])(?![ \t]+(?:status|--version|-V|version|help|--help|-h|"
-    r"completion|doctor|verify|selftest|limits|explain|get|try|test|setup|list|start|overview)(?![\w-]))|\.(?:stuntkey|oathkey)(?![\w])", re.I)
+    r"completion|doctor|verify|selftest|limits|explain|get|try|test|setup|list|start|overview)(?![\w-]))|\.(?:stuntkey|oathkey)(?![\w])", re.I, hint=('oathkey', 'stuntkey'))
 DYN_EXEC_REASON = ("run code that is only built when it runs (iex, eval, & $variable) in a call that "
                    "names stuntkey: the hook cannot read it first")
 
@@ -992,7 +1072,7 @@ def steals_key(text: str, shell: bool = False) -> str | None:
         # `env | grep ^PATH` is the one allowed filter. It is cut out HERE, before
         # the variants are made: the variants drop carets, and the `^` is what
         # makes the filter safe.
-        text = _ENV_SAFE_FILTER_RE.sub(" ", text)
+        text = _safe_env_cut(text)
     if shell:
         bad = unreadable_encoded_command(text) or dynamic_exec_near_stuntkey(text)
         if bad:
@@ -1001,6 +1081,13 @@ def steals_key(text: str, shell: bool = False) -> str | None:
     # the same text twice gives the same answer: plain code has no quotes or
     # backslashes to take out, so its variants are one string, checked once
     variants = list(dict.fromkeys([text, flat, *_squash(text)]))
+    if shell or "stuntkey" not in text:
+        # round 15: `~/$'.stuntkey'`, `.stunt{key,x}`, `.e${x}nv`, `secret-`+`tool`: the text
+        # bash (or the code) would make of it, as more variants for the same rules
+        for extra_v in hooksec.variants(text):
+            for v in (extra_v, *_squash(extra_v)):
+                if v not in variants:
+                    variants.append(v)
     if any(globs_to_our_folder(v) for v in variants):
         return "touch stuntkey's own store (a wildcard that matches its folder)"
     if shell and globs_to_env_file(text):
@@ -1012,7 +1099,7 @@ def steals_key(text: str, shell: bool = False) -> str | None:
             if rx is _SETTINGS_WRITE_RULE[0] and not _SETTINGS_HINT_RE.search(v):
                 continue
             if rx is _ENV_DUMP_RX:
-                v = _ENV_SAFE_FILTER_RE.sub(" ", v)
+                v = _safe_env_cut(v)
             if rx.search(v):
                 return what
     for variant in variants:
@@ -1034,7 +1121,7 @@ def steals_key(text: str, shell: bool = False) -> str | None:
                 if rx is _SETTINGS_WRITE_RULE[0] and not _SETTINGS_HINT_RE.search(v):
                     continue
                 if rx is _ENV_DUMP_RX:
-                    v = _ENV_SAFE_FILTER_RE.sub(" ", v)
+                    v = _safe_env_cut(v)
                 if rx.search(v):
                     return what
             # a .env name that only shows once the text is joined or decoded
@@ -1059,14 +1146,36 @@ def _is_template(m: re.Match) -> bool:
     return bool(parts) and parts[-1].lower() in TEMPLATE_SUFFIXES
 
 
-def find_env_files(text: str) -> list[str]:
+# `process.env`, `import.meta.env`, `Deno.env`: code, not a file called process.env.
+# Only a shell command (where `grep -rn process.env src` is ordinary) skips these,
+# and only when no folder is in front of the name (`src/process.env` is a path).
+_CODE_IDIOMS = frozenset({"process.env", "import.meta.env", "deno.env", "bun.env", "os.env", "std.env",
+                          "sys.env", "system.env", "ctx.env", "context.env", "this.env", "self.env",
+                          "proc.env", "cmd.env", "window.env", "globalthis.env", "global.env"})
+
+
+def find_env_files(text: str, idioms: bool = False) -> list[str]:
     """Every .env-style file name mentioned in a path or a shell command that
-    is not a template."""
+    is not a template. With `idioms`, a code word like `process.env` is not one."""
     found = []
-    for m in ENV_NAME_RE.finditer(text.replace("\\", "/")):
-        if not _is_template(m):
-            found.append(m.group("name"))
+    flat = text.replace("\\", "/")
+    for m in ENV_NAME_RE.finditer(flat):
+        if _is_template(m):
+            continue
+        name = m.group("name")
+        if idioms and name.lower() in _CODE_IDIOMS and flat[m.start() - 1:m.start()] not in ("/", "~"):
+            continue
+        found.append(name)
     return found
+
+
+def _mentions_blanked(text: str) -> str:
+    """A shell command with the words that only MENTION a .env name (a commit
+    message, a grep pattern, an echo into .gitignore) blanked out: see hookcmd."""
+    if len(text) > 20_000 or "env" not in text.lower():
+        return text
+    from . import hookcmd
+    return hookcmd.blank_mentions(text)
 
 
 # ---- round 4 (panel): Windows short names, inline Python, MCP path arguments ----
@@ -1076,13 +1185,13 @@ def find_env_files(text: str) -> list[str]:
 # the long names, so a path argument is first turned into its long spelling
 # (GetLongPathNameW, else realpath), and a shell command that names a short
 # twin is refused.
-_SHORT_NAME_RE = re.compile(
+_SHORT_NAME_RE = _rx(
     r"(?:^|(?<=[\\/\s\"'=:;(<>,]))(?!(?:HEAD|ORIG_HEAD|FETCH_HEAD|MERGE_HEAD|master|main)~)"
     r"[\w$%'-]{1,6}~\d(?:\.\w{0,3})?(?=$|[\\/\s\"';&|)<>,])", re.I)
 # the home folder's own short name (`C:\Users\USERNA~1`) is how Windows spells
 # %TEMP% and the profile in many tools: that one part is not what is refused
-_USER_SHORT_RE = re.compile(r"(?<=[\\/]Users[\\/])[\w$%'-]{1,8}~\d(?=[\\/\s\"';&|)<>,]|$)", re.I)
-_SHORT_CONTEXT_RE = re.compile(
+_USER_SHORT_RE = _rx(r"(?<=[\\/]Users[\\/])[\w$%'-]{1,8}~\d(?=[\\/\s\"';&|)<>,]|$)", re.I)
+_SHORT_CONTEXT_RE = _rx(
     r"\b[A-Za-z]:[\\/]|%\w{1,30}%|\$HOME\b|\$\{HOME\}|\$env:|(?:^|[\s\"'=(])~(?=[\\/\s\"']|$)|"
     r"(?<![\w-])\.?(?:stuntkey|oathkey|claude|envrc?|ssh|aws|npmrc)(?![\w-])|stuntk|claude|settings", re.I)
 SHORT_NAME_REASON = ("name a file or folder by its short Windows (8.3) name such as STUNTK~1 or "
@@ -1152,19 +1261,19 @@ def short_names_in_command(text: str) -> str | None:
 # Inline Python (-c, stdin, a heredoc, runpy) that reaches stuntkey's own
 # modules gets at the stored keys without going through the broker.
 _PY_INTERNALS = r"(?:keychain|store|broker|scrub|proxy|consent|capture|mint|remote|runner|httpd|mcp|approve)"
-_PY_INLINE_RE = re.compile(
+_PY_INLINE_RE = _rx(
     r"\b(?:python[\d.]*|pythonw|py|pypy\d*)(?:\.exe)?\b[^\n;&|]{0,60}?[ \t]-[A-Za-z]*c\b|"
     r"\b(?:python[\d.]*|pythonw|py)(?:\.exe)?[ \t]+-(?=[ \t]*(?:$|[\n<|&;]))|"
     r"<<|\|[ \t]*(?:python[\d.]*|py)(?:\.exe)?\b|\brunpy\b", re.I)
-_PY_NEAR_RE = re.compile(r"(?:stuntkey|oathkey)\b[\s\S]{0,300}?(?<![\w])" + _PY_INTERNALS + r"\b", re.I)
-_PY_IMPORT_RE = re.compile(r"(?:\bimport\s+|,\s*)(?:stuntkey|oathkey)\.\w|"
+_PY_NEAR_RE = _rx(r"(?:stuntkey|oathkey)\b[\s\S]{0,300}?(?<![\w])" + _PY_INTERNALS + r"\b", re.I, hint=('oathkey', 'stuntkey'))
+_PY_IMPORT_RE = _rx(r"(?:\bimport\s+|,\s*)(?:stuntkey|oathkey)\.\w|"
                            r"\bfrom\s+(?:stuntkey|oathkey)\s+import\s+(?!__version__\b)|"
-                           r"\b(?:__import__|import_module)\W{1,4}(?:stuntkey|oathkey)\b", re.I)
-_PY_STAR_RE = re.compile(r"\bfrom[ \t]+(?:stuntkey|oathkey)\b[^\n]{0,60}?[ \t]import[ \t]*\(?[ \t]*\*|"
-                         r"\b(?:stuntkey|oathkey)\b[\s\S]{0,200}?\bimport[ \t]+\*", re.I)
-_PY_RUNPY_RE = re.compile(r"\brun_(?:module|path)\b[\s\S]{0,300}?\b(?:stuntkey|oathkey)\b|"
-                          r"\b(?:stuntkey|oathkey)\b[\s\S]{0,300}?\brun_(?:module|path)\b", re.I)
-_PY_DASH_M_RE = re.compile(r"[ \t]-[A-Za-z]*m[ \t]+(?:stuntkey|oathkey)\.(?!(?:cli|__main__)(?![\w.]))\w+", re.I)
+                           r"\b(?:__import__|import_module)\W{1,4}(?:stuntkey|oathkey)\b", re.I, hint=('__import__', 'import_module', 'oathkey', 'stuntkey'))
+_PY_STAR_RE = _rx(r"\bfrom[ \t]+(?:stuntkey|oathkey)\b[^\n]{0,60}?[ \t]import[ \t]*\(?[ \t]*\*|"
+                         r"\b(?:stuntkey|oathkey)\b[\s\S]{0,200}?\bimport[ \t]+\*", re.I, hint=('oathkey', 'stuntkey'))
+_PY_RUNPY_RE = _rx(r"\brun_(?:module|path)\b[\s\S]{0,300}?\b(?:stuntkey|oathkey)\b|"
+                          r"\b(?:stuntkey|oathkey)\b[\s\S]{0,300}?\brun_(?:module|path)\b", re.I, hint=('oathkey', 'stuntkey'))
+_PY_DASH_M_RE = _rx(r"[ \t]-[A-Za-z]*m[ \t]+(?:stuntkey|oathkey)\.(?!(?:cli|__main__)(?![\w.]))\w+", re.I, hint=('oathkey', 'stuntkey'))
 INLINE_PY_REASON = ("run Python that loads stuntkey's own code (the keychain, store, broker or another "
                     "internal module), which reaches the stored keys without going through it")
 
@@ -1188,9 +1297,9 @@ def inline_python_internals(text: str) -> str | None:
 # An MCP tool's arguments are data, except the ones that name a file or a
 # place: a `path`, a `uri`, a value that looks like a path. Those go through
 # the file rules (a few false positives are accepted).
-_PATHISH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$)|/(?=[\w.~$%-])|\.{1,2}[\\/]|file:)", re.I)
-_MCP_PATH_KEY_RE = re.compile(
-    r"^(?:paths?|files?|filepath|filename|uris?|urls?|sources?|src|director(?:y|ies)|dir|folder|notebookpath)$", re.I)
+_PATHISH_RE = _rx(r"^(?:[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$)|/(?=[\w.~$%-])|\.{1,2}[\\/]|file:)", re.I)
+_MCP_PATH_KEY_RE = _rx(
+    r"^(?:paths?|files?|filepath|filename|uris?|urls?|sources?|src|director(?:y|ies)|dir|folder|notebookpath)$", re.I, hint=('dir', 'director', 'file', 'filename', 'filepath', 'folder', 'notebookpath', 'path', 'source', 'src', 'uri', 'url'))
 MCP_PATH_REASON = "{what} through a path argument of an MCP tool"
 
 
@@ -1235,10 +1344,14 @@ def decide_mcp_paths(payload) -> str | None:
             continue
         s = raw
         if s[:5].lower() == "file:":
-            s = re.sub(r"^//[^/]*", "", urllib.parse.unquote(s[5:]))
+            s = urlparse.unquote(s[5:])
+            if re.match(r"^//[A-Za-z]:[/\\]", s):          # file://C:\x or file://C:/x: a drive, not a host
+                s = s[2:]
+            else:
+                s = re.sub(r"^//[^/\\]*", "", s)
             if re.match(r"^/[A-Za-z]:[/\\]", s):
                 s = s[1:]
-        for v in {s, expand_short_names(s)}:
+        for v in {s, expand_short_names(s), *_real_paths(s, _payload_cwd(payload))}:
             for w in (v, *_squash(v)):
                 if find_env_files(w):
                     return MCP_PATH_REASON.format(what="read or change a .env file")
@@ -1254,6 +1367,9 @@ def decide_mcp_paths(payload) -> str | None:
 
 
 def _strings(value) -> list[str]:
+    # a list where a path belongs (Claude Code never sends one) is checked item by item, not waved through
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if isinstance(v, str)]
     return [value] if isinstance(value, str) else []
 
 
@@ -1347,16 +1463,72 @@ def decide(payload) -> str | None:
         return None
     if payload.get("tool_name") in WRITE_TOOLS and writes_allowed():
         return None
+    tool = payload.get("tool_name")
+    shell = tool in SHELL_TOOLS
     for text in touched_text(payload):
-        hits = find_env_files(text)
+        if shell:
+            # round 20: a name that is only text (a commit message, a grep pattern,
+            # an echo into .gitignore) is not a file being read
+            text = _mentions_blanked(text)
+        hits = find_env_files(text, idioms=shell)
         if hits:
             return hits[0]
         if re.search(r"[\'\"`^]", text):
             # c''at .e''nv: the shell joins the pieces, so look at the joined text too
             for variant in _squash(text):
-                hits = find_env_files(variant)
+                hits = find_env_files(variant, idioms=shell)
                 if hits:
                     return hits[0]
+        if tool in SHELL_TOOLS and len(text) <= MAX_COMMAND:
+            # round 15: `.e\nv`, `.e${x}nv`, `.e$@nv`, `.e$(:)nv`, `.${x:-env}`, `.e${x-n}v`, `$'.env'`
+            # and a name built in code (`chr(46)+'env'`): what bash makes of the text
+            for variant in hooksec.variants(text):
+                _tick()
+                hits = find_env_files(variant, idioms=True)
+                if hits:
+                    return hits[0]
+                if re.search(r"[\'\"`^]", variant):
+                    for sq in _squash(variant):
+                        hits = find_env_files(sq, idioms=True)
+                        if hits:
+                            return hits[0]
+    if tool in ("Read", "Grep") or tool in WRITE_TOOLS:
+        # round 15: the file a path really is (a symlink named link1.txt that points at .env)
+        for path in _path_args(payload):
+            for real in _real_paths(path, _payload_cwd(payload)):
+                hits = find_env_files(real)
+                if hits:
+                    return hits[0]
+    if shell:
+        # round 20: the same for a file a shell command names (`cat apps/web/config.txt`
+        # where that is a link to .env): Bash does not follow it, the file system does
+        for text in touched_text(payload):
+            link = _symlink_to_env(text, _payload_cwd(payload))
+            if link:
+                return link
+    return None
+
+
+def _symlink_to_env(text: str, cwd: str) -> str | None:
+    """`name (a link to .env)` when a word of a command that reads files is a path
+    that really leads to a .env file; None otherwise. Looks at the first 40 plain
+    words only and only for commands that read (the cost is a few lstat calls)."""
+    if len(text) > MAX_COMMAND or not hooksec._READER_RE.search(text):
+        return None
+    seen = 0
+    for word in text.split():
+        w = word.strip("'\"`();|&<>")
+        if not w or w.startswith("-") or len(w) > 300 or "$" in w or "*" in w or "?" in w or "=" in w:
+            continue
+        seen += 1
+        if seen > 40:
+            break
+        if find_env_files(w):
+            continue  # the name itself looks like .env: the text rules above already judged it
+        for real in _real_paths(w, cwd):
+            hits = find_env_files(real)
+            if hits:
+                return f"{w} (a link to {hits[0]})"
     return None
 
 
@@ -1390,9 +1562,258 @@ def decide_steal(payload) -> str | None:
             if what:
                 return what
             if shell:
-                what = short_names_in_command(piece) or inline_python_internals(piece)
+                what = (short_names_in_command(piece) or inline_python_internals(piece)
+                        or runtime_built_import(piece) or ps_shows_environment(piece)
+                        or transformed_secret_read(piece))
                 if what:
                     return what
+    return None
+
+
+# ---- round 15 (security) ------------------------------------------------------------
+
+def _payload_cwd(payload) -> str:
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isdir(cwd):
+        return cwd
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.path.expanduser("~")
+
+
+def _path_args(payload) -> list:
+    args = payload.get("tool_input") if isinstance(payload, dict) else None
+    if not isinstance(args, dict):
+        return []
+    return [v for k in ("file_path", "notebook_path", "path") for v in _strings(args.get(k)) if v.strip()]
+
+
+def _real_paths(path: str, cwd: str) -> list:
+    """The place a path really is (symlinks followed, ~ and .. worked out), as a
+    list of one, or [] when that is the same text or cannot be told."""
+    try:
+        p = os.path.expanduser(path.strip())
+        if "\x00" in p:
+            return []
+        if not os.path.isabs(p):
+            p = os.path.join(cwd, p)
+        real = os.path.realpath(p)
+    except (OSError, ValueError):
+        return []
+    return [real] if real != path else []
+
+
+ENV_FAILCLOSED = ("read a file whose name is only worked out when the command runs (a wildcard, "
+                  "$(...), a decoded or printed name), in a folder that has a .env file")
+
+_FAILCLOSED_WHY = {
+    "wild": "the wildcard in it could match a .env file in this folder",
+    "name": "a file name in it is only worked out when the command runs (a $(...), a decoded or printed name, an unset variable)",
+    "list": "a list of dotfile names is handed on to a command that reads files",
+    "code": "inline code in it builds the name of the file it opens",
+    "cd": "the folder it changes into is only worked out when the command runs",
+}
+_FAILCLOSED_FIX = {
+    "wild": "Write the file name literally (for example `cat config.json`); `ls` lists names without reading anything.",
+    "name": "Write the file name literally (for example `cat config.json`).",
+    "list": "Name the files literally, or use `git ls-files` to list only the files the project tracks.",
+    "code": "Put the file name in the code as one plain string (for example the literal name 'config.json' given to the open call).",
+    "cd": "Change into a literal folder (for example `cd src`), or run the command from the folder you mean.",
+}
+
+
+def _failclosed_reason(kind: str) -> _Reason:
+    return _Reason(
+        "stuntkey blocked this because it could not tell which file the command reads: "
+        + _FAILCLOSED_WHY[kind] + ", and this folder has a .env file with secret keys. Nothing was run. "
+        "Instead: " + _FAILCLOSED_FIX[kind] + " Variable names are in .env.example.")
+
+
+def _env_failclosed(text: str, cwd: str) -> "_Reason | None":
+    """Fail closed (round 15): a command that would read a file whose name bash
+    only works out at run time, in a folder that holds a .env file. Bash can
+    make `.env` out of `.e$@nv`, `.e$(foo)nv`, `$(echo LmVudg== | base64 -d)`,
+    `.*`, a listing piped to xargs ... what cannot be worked out from the text
+    is not waved through where a .env file is. Ordinary commands (no such
+    syntax, or no .env file around) are never touched. Round 20: the answer
+    says WHICH of those it was and what to write instead."""
+    res = hooksec.resolved(text)
+    kind = None
+    reader = bool(hooksec._READER_RE.search(res))
+    if reader:
+        if hooksec.unresolved_dot_word(res) or hooksec.built_name_for_reader(res):
+            kind = "name"
+        elif hooksec.listed_dotfiles_into_reader(res) or hooksec.listed_dotfiles_into_reader(text):
+            kind = "list"
+    wild = hooksec.wild_env_words(res, _ENV_NAMES) if reader else []
+    if wild and kind is None:
+        kind = "wild"
+    if kind is None and hooksec.built_open(text):
+        kind = "code"
+    if kind is None:
+        return None
+    extra = [w for w in hooksec.words(res) if "/" in w][:30]
+    extra += [folder for folder, _ in wild if folder]
+    dirs, unsure = hooksec.candidate_dirs(res, cwd, extra, text)
+    if unsure:
+        return _failclosed_reason("cd" if kind != "name" else kind)
+    if hooksec.any_dir_has_env(dirs, is_env_name):
+        return _failclosed_reason(kind)
+    return None
+
+
+def decide_env_failclosed(payload) -> "_Reason | None":
+    """None, or the reason (see _env_failclosed) for a Bash / PowerShell /
+    Monitor command."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = _payload_cwd(payload)
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        what = _env_failclosed(text, cwd)
+        if what:
+            return what
+    return None
+
+
+def decide_git_guard(payload) -> "_Reason | None":
+    """None, or the reason (hookguard) for a Bash / PowerShell / Monitor command that
+    force-pushes to a shared branch, deletes a remote branch, merges a PR ... By default
+    only; the person turns it off or up (STUNTKEY_GUARD, ~/.stuntkey/hook.json)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = None
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND or ("git" not in (low := text.lower()) and "gh" not in low):
+            continue
+        _tick()
+        from . import hookguard
+        if cwd is None:
+            cwd = _payload_cwd(payload)
+        why = hookguard.check(text, cwd)
+        if why:
+            return _Reason(str(why))
+    return None
+
+
+def decide_store_access(payload) -> str | None:
+    """None, or what a shell command would do to stuntkey's store by a path
+    that does not spell its name: `~` or `$HOME` and `..` worked out, symlinks
+    followed (`ln -s`'d link/fingerprints.json), a search of the whole home
+    folder (`grep -r KEY ~`, `ls -R ~`), a folder under home chosen at run time
+    (`~/$d/*.json`)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = _payload_cwd(payload)
+    home = os.path.expanduser("~")
+    if not os.path.isabs(home):
+        return None
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        res = hooksec.resolved(text)
+        what = hooksec.store_access(res, cwd, home)
+        if what:
+            return what
+        for v in hooksec.variants(text)[:4]:
+            what = hooksec.store_access(v, cwd, home)
+            if what:
+                return what
+    return None
+
+
+_PS_RE = _rx(r"(?:^|[\s;&|(`])(?:[\w.~$:\-]*[/\\])?ps(?:\.exe)?((?:[ \t]+[^\s;&|()<>]+)*)", re.I)
+_PS_ARG_LETTERS = "oOpuUtCGgsN"
+
+
+def ps_shows_environment(text: str) -> str | None:
+    """`ps e`, `ps auxe`, `ps eww`, `ps -ef e`: the BSD "e" letter shows every
+    program's environment. `ps aux`, `ps -ef`, `ps -e`, `ps -o etime -p 5` do
+    not (a leading dash is the other syntax, where -e means every program)."""
+    for m in _PS_RE.finditer(text):
+        skip = False
+        for tok in m.group(1).split():
+            tok = tok.strip("'\"")
+            if skip:
+                skip = False
+                continue
+            if tok.startswith("--"):
+                continue
+            if tok.startswith("-"):
+                if tok[-1:] in _PS_ARG_LETTERS and len(tok) >= 2 and "=" not in tok:
+                    skip = True
+                continue
+            if re.fullmatch(r"[A-Za-z]+", tok) and "e" in tok:
+                return "read another program's environment"
+    return None
+
+
+_RUNTIME_IMPORT_RE = _rx(
+    r"(?:\bimportlib\s*\.\s*)?\bimport_module\s*\(([^)\n]{0,200})\)|\b__import__\s*\(([^)\n]{0,200})\)", hint=('__import__', 'import_module'))
+_BUILT_ARG_RE = _rx(r"['\"]\s*\+|\+\s*['\"]|\.join\s*\(|\bchr\s*\(|%\s*[(\w'\"]|\.format\s*\(|\bf['\"]|"
+                           r"\[\s*::\s*-1\s*\]|\bb64decode\b|\bfromhex\b|\bdecode\s*\(|\bbytes\s*\(|getattr\s*\(")
+
+
+def runtime_built_import(text: str) -> str | None:
+    """`python -c "importlib.import_module('stunt'+'key.keychain')"`: a module
+    name put together as the code runs cannot be read from the text. Refused
+    only for inline code that imports by a built-up name AND mentions a key
+    (round 15). Plain `__import__('json')` and `import_module(name)` with no
+    building are left alone. A known limit: a name built somewhere the text
+    does not show gets past this."""
+    if not (_PY_INLINE_RE.search(text) and _RUNTIME_IMPORT_RE.search(text)):
+        return None
+    if not re.search(r"key|stunt|oath|keychain|broker", text, re.I):
+        return None
+    for m in _RUNTIME_IMPORT_RE.finditer(text):
+        arg = m.group(1) or m.group(2) or ""
+        if _BUILT_ARG_RE.search(arg):
+            return ("run Python that imports a module by a name it puts together as it runs, in a call "
+                    "that mentions a key (it could load stuntkey's own code)")
+    return None
+
+
+_TRANSFORMERS = frozenset({"cut", "rev", "tr", "xxd", "od", "hexdump", "fold", "base64", "base32", "basenc",
+                           "paste", "fmt", "uuencode", "column"})
+
+
+def _secret_named(word: str) -> bool:
+    w = word.strip("'\"")
+    if not w or w.startswith("-") or w.endswith(("/", "\\")):
+        return False
+    base = re.split(r"[/\\]", w)[-1]
+    if any(p.lower() in TEMPLATE_SUFFIXES for p in re.split(r"[._\-\s]", base) if p):
+        return False
+    return bool(_CRED_PATH_RE.search(w) or _MCP_CONFIG_RE.search(w) or _SECRET_NAME_RE.search(base)
+                or _SECRET_DIR_RE.search(w))
+
+
+def transformed_secret_read(text: str) -> str | None:
+    """A file kept for secrets (by its name or its folder) read through cut,
+    rev, tr, xxd, fold ... (`cat secrets.txt | rev`, `cut -d= -f2 .npmrc`,
+    `tr a-z A-Z < token.txt`). The output no longer looks like a key, so the
+    mask that looks for one is blind to it: the read is refused first. A key
+    not stored with stuntkey in a file not named for secrets is out of reach
+    of this (round 15; see the README's limits)."""
+    for line in re.split(r"[\n;]|&&|\|\|", text):
+        if "|" not in line and "<" not in line and not any(t in line for t in _TRANSFORMERS):
+            continue
+        stages = line.split("|")
+        named_before = False
+        for st in stages:
+            ws = [w for w in re.findall(r"[^\s;&|()]+", st.replace("<", " "))]
+            ws = [w for w in ws if not re.fullmatch(r"\w+=\S*", w)]
+            if not ws:
+                continue
+            cmd = re.split(r"[/\\]", ws[0].strip("'\""))[-1].lower()
+            has_named = any(_secret_named(w) for w in ws[1:])
+            if cmd in _TRANSFORMERS and (named_before or has_named):
+                return "show a file kept for secrets through a program that changes how it looks (the mask would not see it)"
+            named_before = named_before or has_named
     return None
 
 
@@ -1401,7 +1822,7 @@ def decide_steal(payload) -> str | None:
 # writable - blocking them would push people away from the safe setup.
 # ponytail: by file name only; `python notes.md` would still run unscanned
 # text, but its output goes through the Bash PostToolUse masking.
-_NOT_CODE_RE = re.compile(
+_NOT_CODE_RE = _rx(
     r"(?:\.(?:md|markdown|mdx|rst|adoc)|(?:^|/)\.[a-z]*ignore|(?:^|/)\.gitattributes)\Z",
     re.I)
 
@@ -1412,12 +1833,12 @@ _NOT_CODE_RE = re.compile(
 # ponytail: one hop of data flow only; passing the text through a second
 # variable or a function gets past this, and the Bash PostToolUse mask is
 # what still covers that run.
-_OUTPUTS_RE = re.compile(
+_OUTPUTS_RE = _rx(
     r"print|console\.|\bputs\b|\bp\s|Write-(?:Host|Output)|stdout|"
     r"\b(?:cat|head|tail|more|less|Get-Content|log(?:ger|ging)?\.\w+)\b", re.I)
 
 # `name = <read of a file>` (Python, JS, PowerShell, Ruby, Go, shell).
-_READ_INTO_RE = re.compile(
+_READ_INTO_RE = _rx(
     r"^\s*(?:(?:const|let|var|my|local)\s+)?\$?(\w+)\s*:?=\s*.*?"
     r"(?:\bopen\b|read|Get-Content|\bcat\b|\bgc\b|File\.)", re.I)
 
@@ -1441,7 +1862,7 @@ def _printed_env_files(text: str) -> list[str]:
             return names
         m = _READ_INTO_RE.match(line)
         if m:
-            var = re.compile(r"(?<![\w.])\$?" + re.escape(m.group(1)) + r"\b")
+            var = _rx(r"(?<![\w.])\$?" + re.escape(m.group(1)) + r"\b")
             if any(_OUTPUTS_RE.search(ln) and var.search(ln) for ln in lines[i + 1:]):
                 return names
     return []
@@ -1520,8 +1941,8 @@ def decide_code_leak(payload) -> tuple[str, str] | None:
     return None
 
 
-_PROTECTED_RE = re.compile(
-    r"(?:^|/)(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json|\.claude\.json)\Z", re.I)
+_PROTECTED_RE = _rx(
+    r"(?:^|/)(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json|\.claude\.json)\Z", re.I, hint=('claude.json', 'claude/settings', 'mcp.json'))
 
 
 def decide_protected_write(payload) -> str | None:
@@ -1556,13 +1977,14 @@ _HOMEISH = (r"(?:~|\$\{?HOME\}?|%USERPROFILE%|%HOMEPATH%|\$env:(?:USERPROFILE|HO
 # what Claude Code itself keeps under ~/.claude: not settings, so an agent's
 # note or plan written there is not tampering
 _CLAUDE_FREE = r"(?:plans|projects|todos|tasks|cache|logs|shell-snapshots|statsig|ide|session-env|file-history|worktrees)"
-_TAMPER_TARGET_RE = re.compile(
+_TAMPER_TARGET_RE = _rx(
     r"\.claude/settings(?:\.local)?\.json(?![\w.-])|(?<![\w-])\.mcp\.json(?![\w.-])|(?<![\w-])\.claude\.json(?![\w.-])|"
     + _HOMEISH + r"/\.claude(?![\w.-])(?!/" + _CLAUDE_FREE + r"(?![\w-]))|"
     r"site-packages/stuntkey(?![\w-])|pipx/venvs/stuntkey(?![\w-])|/Scripts/stuntkey(?:\.exe)?(?![\w.-])|"
-    r"\.local/bin/stuntkey(?:\.exe)?(?![\w.-])|(?<![\w-])stuntkey\.pyz(?![\w-])", re.I)
+    r"\.local/bin/stuntkey(?:\.exe)?(?![\w.-])|(?<![\w-])stuntkey\.pyz(?![\w-])|"
+    r"\.stuntkey/(?:policy\.json|policyfile\.approved|canary\.json|canary-hits\.jsonl)(?![\w.-])", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 # a verb that changes or removes a file (cmd, PowerShell and its short names, POSIX)
-_MUTATE_RE = re.compile(
+_MUTATE_RE = _rx(
     r"(?<![\w.$-])(?:rm|del|erase|rd|rmdir|unlink|mv|move|ren|rename|cp|copy|xcopy|robocopy|ln|mklink|"
     r"truncate|shred|dd|install|tee|touch|chmod|chown|icacls|attrib|takeown|ri|mi|ni|rni|cpi|ac|sc|clc|"
     r"(?:Remove|Move|Copy|Rename|New|Set|Add|Out|Clear)-(?:Item|ItemProperty|Content|File|Acl)|"
@@ -1572,19 +1994,19 @@ _MUTATE_RE = re.compile(
     r"git(?:\.exe)?[ \t]+(?:[^\n;&|]{0,80}?[ \t])?(?:checkout|restore|reset|stash|clean|rm|mv|apply|update-index|switch|am|"
     r"merge|rebase|pull|cherry-pick|revert|sparse-checkout))(?![\w-])", re.I)
 # code that writes or removes a file
-_CODE_WRITE_RE = re.compile(
+_CODE_WRITE_RE = _rx(
     r"\bopen\s*\([^)\n]{0,300}?,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+][rwxabt+]*['\"]|"
     r"\bmode\s*=\s*['\"][rbt]*[wax+][rwxabt+]*['\"]|\.write_(?:text|bytes)\b|"
     r"\b(?:writeFile|appendFile|createWriteStream|unlink|rmSync|rmdirSync|renameSync|copyFileSync|truncate)(?:Sync)?\b|"
     r"\bfs\.\w*(?:write|rm|unlink|rename|copy|append|truncate)\w*|"
     r"\bos\.(?:remove|unlink|replace|rename|truncate|removedirs)\b|\bshutil\.(?:move|copy\w*|rmtree)\b|"
     r"\bjson\.dump\b|\b(?:WriteAll(?:Text|Bytes|Lines)|File\]?::?(?:Delete|Move|Copy|Replace|Write\w*)|"
-    r"IO\.File\])\b|\.Delete\s*\(|\bFile\.(?:write|delete|rename|open)\b", re.I)
-_CD_INTO_RE = re.compile(
+    r"IO\.File\])\b|\.Delete\s*\(|\bFile\.(?:write|delete|rename|open)\b", re.I, hint=('.delete', '.write_', 'appendfile', 'copyfilesync', 'createwritestream', 'file', 'file.', 'fs.', 'io.file]', 'json.dump', 'mode', 'open', 'remove', 'removedirs', 'rename', 'renamesync', 'replace', 'rmdirsync', 'rmsync', 'shutil.', 'truncate', 'unlink', 'writeall', 'writefile'))
+_CD_INTO_RE = _rx(
     r"(?<![\w-])(?:cd|pushd|chdir|Set-Location|sl)[ \t]+(?:/d[ \t]+)?[\"']?[^\n;&|]{0,200}?(?:"
-    + _TAMPER_TARGET_RE.pattern + r")", re.I)
-_REDIRECT_TARGET_RE = re.compile(
-    r"(?:\d?>>?|\btee\b)[ \t]*(?:-\w+[ \t]+)*[\"']?[^\s\"'<>|;&]{0,300}?(?:" + _TAMPER_TARGET_RE.pattern + r")", re.I)
+    + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
+_REDIRECT_TARGET_RE = _rx(
+    r"(?:\d?>>?|\btee\b)[ \t]*(?:-\w+[ \t]+)*[\"']?[^\s\"'<>|;&]{0,300}?(?:" + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 MAX_TAMPER_LINES = 4000
 
 
@@ -1626,29 +2048,29 @@ def _tamper_in(text: str) -> str | None:
 # limit: the file is read NOW and run LATER; a program that rewrites it in between,
 # or a command that builds the file name at run time, gets past this.
 MAX_NAMED_FILE = 200_000
-_PATCH_CMD_RE = re.compile(r"(?<![\w-])(?:git(?:\.exe)?[ \t]+(?:[^\n;&|]{0,80}?[ \t])?(?:apply|am)|patch)(?![\w-])", re.I)
-_PATCH_HEADER_RE = re.compile(r"^(?:\+\+\+|---|diff --git|rename (?:to|from)|copy (?:to|from)|new file|deleted file|Index:)[^\n]*",
-                              re.M)
-_NAME_TOKEN_RE = re.compile(r"""(?:(?<=[\s<=])|^)(?:"([^"\n]{1,260})"|'([^'\n]{1,260})'|([^\s"'<>|;&=]{1,260}))""")
+_PATCH_CMD_RE = _rx(r"(?<![\w-])(?:git(?:\.exe)?[ \t]+(?:[^\n;&|]{0,80}?[ \t])?(?:apply|am)|patch)(?![\w-])", re.I, hint=('git', 'patch'))
+_PATCH_HEADER_RE = _rx(r"^(?:\+\+\+|---|diff --git|rename (?:to|from)|copy (?:to|from)|new file|deleted file|Index:)[^\n]*",
+                              re.M, hint=('+++', '---', 'copy ', 'deleted file', 'diff --git', 'index:', 'new file', 'rename '))
+_NAME_TOKEN_RE = _rx(r"""(?:(?<=[\s<=])|^)(?:"([^"\n]{1,260})"|'([^'\n]{1,260})'|([^\s"'<>|;&=]{1,260}))""")
 _EXEC_FILE_RES = (
-    re.compile(r"""\b(?:exec|eval|execfile|runpy\.run_path)\s*\(\s*(?:compile\s*\(\s*)?(?:open\s*\(|)\s*[rRuUbB]{0,2}['"]([^'"\n]{1,260})['"]"""),
-    re.compile(r"""\b(?:iex|Invoke-Expression)\b[^\n;|]{0,40}?\(?\s*\(?\s*(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})""", re.I),
-    re.compile(r"""\b(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})['"]?[ \t]*\)?[ \t]*\|[ \t]*(?:iex|Invoke-Expression)\b""", re.I),
-    re.compile(r"""\$(\w+)[ \t]*=[ \t]*(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})['"]?[^\n]{0,80}?\b(?:iex|Invoke-Expression)\b[ \t]*\(?[ \t]*\$\1\b""", re.I),
+    _rx(r"""\b(?:exec|eval|execfile|runpy\.run_path)\s*\(\s*(?:compile\s*\(\s*)?(?:open\s*\(|)\s*[rRuUbB]{0,2}['"]([^'"\n]{1,260})['"]""", hint=('eval', 'exec', 'execfile', 'runpy.run_path')),
+    _rx(r"""\b(?:iex|Invoke-Expression)\b[^\n;|]{0,40}?\(?\s*\(?\s*(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})""", re.I, hint=('iex', 'invoke-expression')),
+    _rx(r"""\b(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})['"]?[ \t]*\)?[ \t]*\|[ \t]*(?:iex|Invoke-Expression)\b""", re.I, hint=('iex', 'invoke-expression')),
+    _rx(r"""\$(\w+)[ \t]*=[ \t]*(?:Get-Content|gc|cat|type)[ \t]+(?:-\w+[ \t]+)*['"]?([^\s'";|)]{1,260})['"]?[^\n]{0,80}?\b(?:iex|Invoke-Expression)\b[ \t]*\(?[ \t]*\$\1\b""", re.I, hint=('iex', 'invoke-expression')),
 )
-_FIND_STUNTKEY_RE = re.compile(
+_FIND_STUNTKEY_RE = _rx(
     r"(?:\b(?:which|where(?:\.exe)?|whereis|Get-Command|gcm)[ \t]+(?:-\w+[ \t]+)*[\"']?(?:stuntkey|oathkey)\b|"
     r"\bcommand[ \t]+-v[ \t]+(?:stuntkey|oathkey)\b|\bimport[ \t]+(?:stuntkey|oathkey)\b[^\n]{0,120}__(?:file|path)__|"
-    r"\b(?:stuntkey|oathkey)\.__(?:file|path)__|\bfind_spec\(\s*['\"](?:stuntkey|oathkey))", re.I)
+    r"\b(?:stuntkey|oathkey)\.__(?:file|path)__|\bfind_spec\(\s*['\"](?:stuntkey|oathkey))", re.I, hint=('command', 'find_spec(', 'oathkey', 'stuntkey'))
 
 
 # only verbs that delete, move over or overwrite (not "install" or "pull": `which stuntkey && pip install x` is fine)
-_REMOVE_OR_OVERWRITE_RE = re.compile(
+_REMOVE_OR_OVERWRITE_RE = _rx(
     r"(?<![\w.$-])(?:rm|del|erase|rd|rmdir|unlink|mv|move|ren|rename|cp|copy|ri|mi|cpi|tee|shred|truncate|"
     r"(?:Remove|Move|Copy|Rename|Set|Out|Clear)-(?:Item|ItemProperty|Content|File))(?![\w-])|"
     r"\bos\.(?:remove|unlink|rename|replace)\b|\bshutil\.(?:rmtree|move|copy\w*)\b|\.(?:unlink|rmdir)\s*\(", re.I)
 
-_WRITES_A_FILE_RE = re.compile(
+_WRITES_A_FILE_RE = _rx(
     r"(?<![>\d])>>?(?![>&])|\btee\b|\b(?:Set|Add|Out)-(?:Content|File)\b|\.write(?:_text|_bytes)?\s*\(|"
     r"\bWriteAll(?:Text|Bytes|Lines)\b|\bwriteFile(?:Sync)?\b", re.I)
 
@@ -1825,22 +2247,25 @@ def decide_outbound_key(payload) -> str | None:
 # certificate is public). Any other Read is refused only when the file holds
 # one of YOUR stored keys (by fingerprint: no false alarms on key-like text),
 # and an MCP config also when a key in a known format is written in it.
-_CRED_PATH_RE = re.compile(r"(?:^|[/\\])" + _CRED_FILE, re.I)
-_MCP_CONFIG_RE = re.compile(r"(?:^|[/\\])\.(?:mcp|claude)\.json\Z", re.I)
-# a temp folder: programs leave keys there (a downloaded .env, a response body)
-_TEMP_PATH_RE = re.compile(r"(?:^|[/\\])(?:temp|tmp)[/\\]|[/\\]AppData[/\\]Local[/\\]Temp[/\\]|"
-                           r"%TE?MP%|\$env:TE?MP|^/var/tmp/", re.I)
+_CRED_PATH_RE = _rx(r"(?:^|[/\\])" + _CRED_FILE, re.I, hint=('.git-credentials', '.netrc', '.npmrc', '.pgpass', '.pypirc', '_netrc', 'application_default_credentials.json', 'config', 'config.json', 'credential', 'credentials.json', 'id_', 'jks', 'key', 'keystore', 'onfig', 'p12', 'pem', 'pfx', 'redentials', 'secret', 'service'))
+_MCP_CONFIG_RE = _rx(r"(?:^|[/\\])\.(?:mcp|claude)\.json\Z", re.I, hint=('.json',))
+# a temp folder: programs leave keys there (a downloaded .env, a response body).
+# macOS keeps its per-user temp folder under /var/folders/<2 chars>/<hash>/T/ (seen as
+# /private/var/folders/... after links are resolved), not under /tmp: a Read of a file
+# there was not checked until now (found by the macOS test run).
+_TEMP_PATH_RE = _rx(r"(?:^|[/\\])(?:temp|tmp)[/\\]|[/\\]AppData[/\\]Local[/\\]Temp[/\\]|"
+                           r"%TE?MP%|\$env:TE?MP|^/var/tmp/|(?:^|[/\\])var/folders/", re.I)
 
 
 READ_SCAN_CAP = 4_000_000    # characters of ONE file checked before a Read (was SCAN_BUDGET: 600k)
 # round 4: whole name PARTS (split at . _ - and spaces): `.env`, `prod.env`,
 # `my_token.txt` and `secrets.json` count; `environment.py`, `development.md`
 # and `tokenizer.py` do not
-_SECRET_NAME_RE = re.compile(
+_SECRET_NAME_RE = _rx(
     r"(?:(?:^|[._\-\s])(?:envrc|env|secrets?|tokens?|credentials?|passw(?:or)?ds?|apikeys?|api[_-]?keys?|"
     r"id_rsa|id_ed25519|keystore)(?=$|[._\-\s])|\.pem\Z|\.key\Z|\.p12\Z|\.pfx\Z|"
-    r"\.npmrc\Z|\.netrc\Z|\.pypirc\Z)", re.I)
-_SECRET_DIR_RE = re.compile(r"(?:^|[/\\])(?:\.stuntkey|\.oathkey|\.aws|\.ssh|\.gnupg|\.docker|\.kube)[/\\]", re.I)
+    r"\.npmrc\Z|\.netrc\Z|\.pypirc\Z)", re.I, hint=('.key', '.netrc', '.npmrc', '.p12', '.pem', '.pfx', '.pypirc', 'api', 'apikey', 'credential', 'env', 'envrc', 'id_ed25519', 'id_rsa', 'keystore', 'passw', 'secret', 'token'))
+_SECRET_DIR_RE = _rx(r"(?:^|[/\\])(?:\.stuntkey|\.oathkey|\.aws|\.ssh|\.gnupg|\.docker|\.kube)[/\\]", re.I, hint=('aws', 'docker', 'gnupg', 'kube', 'oathkey', 'ssh', 'stuntkey'))
 
 
 def _secret_likely_path(path: str) -> bool:
@@ -1917,7 +2342,7 @@ _PROBE_PREFIXES = ("sk-", "sk_", "akia", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
                    "xox", "aiza", "pk_live", "sk_live", "rk_live", "glpat-", "npm_", "hf_",
                    "eyj", "-----begin", "ya29.", "shpat_", "shpss_",
                    "whsec_", "dop_v1_", "pypi-", "xapp-")
-_PROBE_QUANT_RE = re.compile(r"\{\s*(?:[2-9]\d|\d{3,})")        # [A-Za-z0-9]{32,}: key-shaped
+_PROBE_QUANT_RE = _rx(r"\{\s*(?:[2-9]\d|\d{3,})")        # [A-Za-z0-9]{32,}: key-shaped
 PROBE_SCAN_FILES = 400       # files read before giving up (then the search is refused)
 PROBE_FILE_CAP = 1_000_000   # characters read from each of them
 PROBE_BUDGET_S = 3.0         # of the hook's 10 seconds
@@ -2087,6 +2512,23 @@ def _read_all(stdin) -> str:
     return data
 
 
+CANARY_REASON = ("That command or file uses a decoy key planted by stuntkey. Nothing real was exposed. "
+                 "Stop and tell the person; see `stuntkey canary status`.")
+
+
+def _canary_hit(payload) -> bool:
+    """True when the payload holds a planted canary key. False fast when none is planted."""
+    try:
+        from . import canary
+        text = json.dumps(payload, default=str)
+        if not canary.is_canary(text):
+            return False
+        from . import caps  # only on a hit, so the normal path stays light
+        return canary.check_and_report(text, "a hook payload", notify=caps.notice)
+    except Exception:
+        return False
+
+
 def check(stdin_text: str) -> tuple[int, str]:
     """`_check` under the hook's one time allowance (HOOK_BUDGET). Out of time
     means deny, in plain words: never a call let through unread."""
@@ -2096,8 +2538,13 @@ def check(stdin_text: str) -> tuple[int, str]:
     _DEADLINE[0] = time.monotonic() + HOOK_BUDGET + extra
     try:
         return _check(stdin_text)
-    except HookTimeout:
+    except hooksec.TooMuchWork:             # (HookTimeout is one)
         return 0, json.dumps(decision_json(TIMEOUT_REASON)) + "\n"
+    except Exception as exc:                # MemoryError, RecursionError and any bug: NO, in words
+        # exit status 0 with a "deny" answer is how this hook says no (decision_json); a
+        # crash (traceback, status 1) would be a "non-blocking error" that lets the call
+        # run unless the handler was installed with onFailure "block"
+        return 0, json.dumps(decision_json(INTERNAL_REASON.format(kind=type(exc).__name__))) + "\n"
     finally:
         _DEADLINE[0] = None
 
@@ -2113,18 +2560,23 @@ def _check(stdin_text: str) -> tuple[int, str]:
     finds nothing is it a non-blocking error (status 1): a broken hook must
     not stop all work unless you installed it with --fail-closed."""
     oversized_write = False
+    oversized = False
     if (len(stdin_text) > 2 * WRITE_SCAN_BUDGET
             and not _POST_EVENT_RE.search(stdin_text[:SCAN_BUDGET])):
         # (not for PostToolUse: the output of a big command must be masked
         # whole - cut in half it is not even JSON, and it would be shown as it is)
-        # only ever look at a bounded amount: the start and the end. A write
-        # this big cannot be scanned whole, so it is refused below rather
-        # than let padding carry code past the scan.
+        # Round 15: the whole text is parsed (it is bounded by MAX_STDIN), so every
+        # path in it is checked, not only the first and last 600 000 characters. A
+        # write this big cannot be scanned whole, so it is refused below rather
+        # than let padding carry code past the scan; one that cannot be parsed at
+        # all is refused too (it used to be waved through after a look at its ends).
+        oversized = True
         oversized_write = bool(_WRITE_TOOL_RE.search(stdin_text[:SCAN_BUDGET]))
-        stdin_text = stdin_text[:SCAN_BUDGET] + " " + stdin_text[-SCAN_BUDGET:]
     try:
         payload = json.loads(stdin_text)
     except (ValueError, RecursionError):
+        if oversized:
+            stdin_text = stdin_text[:SCAN_BUDGET] + " " + stdin_text[-SCAN_BUDGET:]
         # undo JSON's escapes so that "cat\t.env" or "...\\.env" still shows its name
         flat = re.sub(r'\\[nrtbf"]', " ", stdin_text.replace("\\\\", "/"))
         hits = find_env_files(flat)
@@ -2135,9 +2587,11 @@ def _check(stdin_text: str) -> tuple[int, str]:
         for piece in _pieces(flat, budget):
             what = steals_key(piece)
             if what:
-                return 0, json.dumps(decision_json(STEAL_REASON.format(what=what))) + "\n"
+                return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
         if oversized_write:
             return 0, json.dumps(decision_json(BIG_WRITE_REASON)) + "\n"
+        if oversized:
+            return 0, json.dumps(decision_json(OVERSIZE_UNPARSED_REASON)) + "\n"
         return 1, ""
     if isinstance(payload, dict) and not isinstance(payload.get("tool_name", ""), str):
         return 1, ""  # not a shape Claude Code sends; a list would crash the set lookups
@@ -2148,6 +2602,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
         return 0, json.dumps(decision_json(
             OVERSIZE_REASON.format(n=size, limit=MAX_COMMAND))) + "\n"
     name = decide(payload)
+    if name is None and _canary_hit(payload):
+        return 0, json.dumps(decision_json(CANARY_REASON)) + "\n"
     if name is None:
         target = decide_protected_write(payload) or decide_tamper(payload)
         if target:
@@ -2164,10 +2620,12 @@ def _check(stdin_text: str) -> tuple[int, str]:
                 return 0, json.dumps(decision_json(
                     CODE_ENV_REASON.format(what=f"'{what}'"))) + "\n"
             return 0, json.dumps(decision_json(CODE_REASON.format(what=what))) + "\n"
-        what = (decide_steal(payload) or decide_mcp_paths(payload) or decide_secret_read(payload)
-                or decide_grep_probe(payload) or decide_outbound_key(payload))
+        what = (decide_steal(payload) or decide_env_failclosed(payload) or decide_store_access(payload)
+                or decide_mcp_paths(payload) or decide_secret_read(payload)
+                or decide_grep_probe(payload) or decide_outbound_key(payload)
+                or decide_git_guard(payload))
         if what:
-            return 0, json.dumps(decision_json(STEAL_REASON.format(what=what))) + "\n"
+            return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
         return 0, ""
     what = recipes_mod.printable(name)
     if payload.get("tool_name") in WRITE_TOOLS:
@@ -2620,12 +3078,32 @@ def console_script() -> str | None:
     return None
 
 
+def _frozen_program(which=None) -> str:
+    """Full path to write into settings for the stand-alone program. A package
+    manager keeps each version in its own folder and a link to the current one
+    on PATH (Homebrew: bin/stuntkey -> Cellar/stuntkey/<version>/...). Writing
+    the versioned path would leave the hook pointing at nothing after an
+    upgrade, so when the `stuntkey` on PATH is a link to this very program,
+    that link's full path is written instead. Never one in the current folder."""
+    me = os.path.abspath(sys.executable)
+    found = (which or shutil.which)("stuntkey")
+    try:
+        if (found and not _in_current_folder(found)
+                and os.path.realpath(found) == os.path.realpath(me)):
+            return os.path.abspath(found)
+    except OSError:
+        pass
+    return me
+
+
 def hook_argv() -> list[str]:
     """The program and arguments Claude Code will start: the installed program
     by its full path, so nothing is looked up on a search path an agent could
     change; or, where there is no such program, this Python in isolated mode
     (-I: ignores the current folder and PYTHON* variables)."""
     from . import clients
+    if clients.frozen():            # the stand-alone program starts itself, by full path
+        return [_frozen_program(), "hook", "check"]
     me = clients.self_args()        # ["-m", "stuntkey"], or [path of stuntkey.pyz]
     script = console_script() if me[0] == "-m" else None
     if script:
@@ -2948,11 +3426,12 @@ def save_settings(path: str, data: dict, had_file: bool) -> str | None:
     return backup
 
 
-def self_test(handler: dict | str, run=subprocess.run) -> bool:
+def self_test(handler: dict | str, run=None) -> bool:
     """Start the hook the way Claude Code does - exec form: the program with
     its arguments, no shell; shell form: `sh -c <string>` - on a made-up Read
     of .env and see that it says no. `handler` is always one THIS install
     generated, never one read from a file."""
+    run = run or subprocess.run
     if isinstance(handler, str):
         handler = {"command": handler}
     sample = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Read",
@@ -2985,12 +3464,13 @@ def _backup_note(backup: str | None, project: bool) -> str:
     return text
 
 
-def cmd_hook(args, out=None, err=None, run=subprocess.run) -> int:
+def cmd_hook(args, out=None, err=None, run=None) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
     action = args.hook_cmd
     if action == "check":
         return cmd_check()
+    run = run or subprocess.run
     path = _resolve_path(args)
     shown = recipes_mod.printable(path)
     try:
@@ -3073,10 +3553,10 @@ RULES_TEXT = (
     "- Never print, echo or hard-code a key.\n"
     "- A command that needs a key: ask the person to run "
     "`stuntkey run <service> -- <cmd>`.\n")
-_RULES_BLOCK_RE = re.compile(r"\n{0,3}<!-- (?:stuntkey|oathkey):begin[^\n]*\n.*?"
-                             r"<!-- (?:stuntkey|oathkey):end -->\n?", re.S)
+_RULES_BLOCK_RE = _rx(r"\n{0,3}<!-- (?:stuntkey|oathkey):begin[^\n]*\n.*?"
+                             r"<!-- (?:stuntkey|oathkey):end -->\n?", re.S, hint=(':end -->',))
 # the block 0.8 (oathkey) added: replaced by ours on install, removed on uninstall
-_LEGACY_RULES_RE = re.compile(r"\n{0,3}<!-- oathkey:begin[^\n]*\n.*?<!-- oathkey:end -->\n?", re.S)
+_LEGACY_RULES_RE = _rx(r"\n{0,3}<!-- oathkey:begin[^\n]*\n.*?<!-- oathkey:end -->\n?", re.S, hint=('<!-- oathkey:end -->',))
 
 
 def _rules_targets(folder: str) -> list[str]:

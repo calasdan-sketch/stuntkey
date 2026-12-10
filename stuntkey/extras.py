@@ -15,11 +15,15 @@ from . import recipes as recipes_mod
 COMMANDS = {"remote", "trust-server", "deploy", "install", "uninstall", "start",
             "overview", "audit", "call", "serve", "selftest", "scan-git", "doctor",
             "try", "import", "fix", "update-check", "limits", "test", "check", "try-it",
-            "undo", "recipe", "verify", "explain", "age", "clean-env"}
+            "undo", "recipe", "verify", "explain", "age", "clean-env", "log", "config"}
 
 NEEDS_NEWER = ("This needs a newer stuntkey than the one that is installed. "
                "Run `pipx upgrade stuntkey`, then try again.")
 
+
+# said in the help of status, test, doctor, selftest and verify (exitcodes.py)
+EXIT_NOTE = ("Exit code: 0 all good, 1 needs attention (something is red, or a check "
+             "failed), 2 wrong usage.")
 
 PER_FOLDER_NOTE = ("Run this in your project folder. claude-code and vscode are set up for "
                    "this folder only (.mcp.json, .vscode/mcp.json); claude-desktop and "
@@ -50,10 +54,18 @@ def add_parsers(sub) -> None:
                     help="Only what is about to be committed (for the pre-commit hook).")
     sg.add_argument("--install-hook", action="store_true",
                     help="Install a git pre-commit hook that blocks commits containing keys.")
+    sg.add_argument("--pre-push", dest="pre_push", action="store_true",
+                    help="For a git pre-push hook: read the refs git is about to push "
+                         "from standard input and look only at those commits. With "
+                         "--install-hook: install the pre-push hook instead of the "
+                         "pre-commit one.")
     sg.add_argument("--json", action="store_true", help="Machine-readable output.")
 
     dc = sub.add_parser("doctor", help="Check this computer is ready (keychain, ssh, git, "
-                                       "and stuntkey's own self-attack test).")
+                                       "and stuntkey's own self-attack test).",
+                        description="Checks this computer: the keychain, the Claude Code "
+                                    "safety check, your AI apps, git, and stuntkey's own "
+                                    "built-in attack tests. " + EXIT_NOTE)
     dc.add_argument("--json", action="store_true", help="Machine-readable output.")
     dc.add_argument("--fix", action="store_true",
                     help="After the check, offer to repair what stuntkey can repair by "
@@ -88,15 +100,21 @@ def add_parsers(sub) -> None:
     dp.add_argument("--env-file", default=".env",
                     help="Read the key from this .env file if the keychain has none.")
 
+    from . import aiapps
     ins = sub.add_parser("install", help="Plug stuntkey into your AI tools (Claude "
                                          "Desktop, Cursor, VS Code, Claude Code). Shows "
                                          "the change and asks first. Run it in your "
                                          "project folder: Claude Code and VS Code are "
                                          "set up per folder; Claude Desktop and Cursor "
                                          "once for all projects.",
-                         description=PER_FOLDER_NOTE)
-    ins.add_argument("targets", nargs="*", help="claude-desktop, cursor, claude-code, vscode "
-                                                "(default: the ones found)")
+                         description=PER_FOLDER_NOTE + " codex and gemini are set up once "
+                                     "for all projects, and only when you name them. "
+                                     "`stuntkey setup-agent` takes the same app names: it "
+                                     "shows the setting for one app without changing "
+                                     "anything (or writes it with --write). Both commands "
+                                     "stay.")
+    ins.add_argument("targets", nargs="*", metavar="app",
+                     help=f"{aiapps.names()} (default: the ones found)")
     ins.add_argument("--yes", action="store_true", help="Do not ask (for scripts)")
     ins.add_argument("--dry-run", action="store_true",
                      help="Show which files it would change; change nothing.")
@@ -122,24 +140,59 @@ def add_parsers(sub) -> None:
     fx.add_argument("--json", action="store_true",
                     help="Only list what could be repaired, as JSON (changes nothing "
                          "unless --yes is also given).")
-    hp = sub.add_parser("help", help="The commands you use every day; --all lists "
-                                     "every command.")
+    hp = sub.add_parser("help", help="The five commands you use every day; --all lists "
+                                     "about two dozen, --everything lists every one.")
     hp.add_argument("topic", nargs="?", default=None,
                     help="A command name, for more about that one.")
     hp.add_argument("--all", action="store_true",
-                    help="List every command, grouped by what you want to do.")
+                    help="List the commands most people ever need (about two dozen), "
+                         "grouped by what you want to do.")
+    hp.add_argument("--everything", action="store_true",
+                    help="List every command, including older spellings (connect, add, "
+                         "import, mint, init, install) and expert tools.")
     for tname in ("test", "check", "try-it"):       # check and try-it are the same command
-        kw = {"help": "Check that it all works: one line, PASS or FAIL, and the "
+        kw = {"help": "Check that it all works: one row per check, then the "
                       "next step."} if tname == "test" else {}
         tp = sub.add_parser(tname, **kw,
                             description="Sends a pretend AI call through stuntkey to a "
                                         "tiny pretend server on this computer, and "
                                         "checks your safe store, Claude Code's safety "
                                         "check and that your AI app is plugged in. "
-                                        "Prints ONE line: PASS or FAIL, and the one "
-                                        "next step. Nothing real is used.")
+                                        "Shows one row per check (SAFE, REVIEW, BLOCKED) "
+                                        "and the next step. Nothing real is used. "
+                                        + EXIT_NOTE)
         tp.add_argument("--verbose", action="store_true",
                         help="Also list every problem, not just the first.")
+        tp.add_argument("--json", action="store_true",
+                        help="Machine-readable output: the same checks, each with a "
+                             "name, a state (green, yellow, red) and what to do.")
+        tp.add_argument("service", nargs="?", default=None,
+                        help="A service (for example github): ask that service whether "
+                             "the saved key still works. This one makes a real, read-only "
+                             "network call, only when the recipe declares a check.")
+        tp.add_argument("--env-file", default=None, help="Override the .env file.")
+    lg = sub.add_parser("log", help="Summary of the activity log (calls, refusals, top hosts) "
+                                    "or a CSV copy.")
+    lg.add_argument("action", nargs="?", default="summary", choices=["summary", "export", "verify", "checkpoint"],
+                    help="summary (the default): calls by service, refusals, top hosts; "
+                         "export: write a copy (needs --csv); verify: only check the "
+                         "signed chain and print the chain-head hash (with --against "
+                         "FILE: also check a saved checkpoint is still part of the log); "
+                         "checkpoint: write the chain-head hash as JSON, to keep somewhere "
+                         "else (--out FILE, default: print it). The log is checked first.")
+    lg.add_argument("--against", default=None, metavar="FILE",
+                    help="With verify: a file written by `log checkpoint`; says whether "
+                         "the log still contains that point (nothing cut off or rewritten since).")
+    lg.add_argument("--csv", action="store_true", help="With export: a spreadsheet-safe CSV file.")
+    lg.add_argument("--out", default=None, metavar="FILE",
+                    help="With export: where to write it (default ./stuntkey-log.csv, "
+                         "private; `-` prints it).")
+    lg.add_argument("--json", action="store_true", help="With summary: machine-readable.")
+    cf = sub.add_parser("config", help="Check your settings files (policy, recipes, caps) "
+                                       "and say which line is wrong.")
+    cf.add_argument("action", nargs="?", default="validate", choices=["validate"],
+                    help="validate: read every settings file and report errors by line.")
+    cf.add_argument("--json", action="store_true", help="Machine-readable output.")
     ud = sub.add_parser("undo", help="Put back what setup, fix or get changed last.",
                         description="Reverses the last change made by `stuntkey setup`, "
                                     "`fix` or `get`, using the copies it made first: "
@@ -160,7 +213,7 @@ def add_parsers(sub) -> None:
                                               "ask) whether a newer one exists.")
     uc.add_argument("--online", action="store_true",
                     help="Ask pypi.org for the latest version number. Nothing else is sent.")
-    sub.add_parser("limits", help="What StuntKey does NOT protect you from, in plain words.")
+    sub.add_parser("limits", help="What stuntkey does NOT protect you from, in plain words.")
     cp = sub.add_parser("completion", help="Print a script that completes stuntkey "
                                            "commands when you press Tab.")
     cp.add_argument("shell", nargs="?", default=None, choices=["powershell", "bash"])
@@ -241,8 +294,7 @@ def add_parsers(sub) -> None:
                                     "refused; the answer and a program's environment hold "
                                     "no key; with the proxy off a call fails and there is "
                                     "no key to fall back on. Nothing real is used and "
-                                    "nothing leaves this computer. Exit status 0 all "
-                                    "passed, 1 one failed.")
+                                    "nothing leaves this computer. " + EXIT_NOTE)
     vf.add_argument("--json", action="store_true", help="Machine-readable output.")
     xp = sub.add_parser("explain", help="What happened lately, in a few plain sentences.",
                         description="Reads your activity log and says, in a few sentences: "
@@ -272,7 +324,11 @@ def add_parsers(sub) -> None:
     ce.add_argument("--yes", action="store_true", help="Do not ask first (for scripts).")
     ce.add_argument("--dry-run", action="store_true", help="Say what would change; change nothing.")
     stp = sub.add_parser("selftest", help="Attack stuntkey with a made-up key and a pretend "
-                                          "server; shows how many attacks it stopped.")
+                                          "server; shows how many of its built-in attack "
+                                          "tests passed.",
+                         description="Runs stuntkey's built-in attack tests against its own "
+                                     "rules, with a made-up key and a pretend server. No "
+                                     "network, no real key. " + EXIT_NOTE)
     stp.add_argument("--json", action="store_true")
     stp.add_argument("--verbose", action="store_true",
                      help="list every attack, not just the groups")
@@ -511,6 +567,12 @@ def dispatch(args, catalog: dict):
     if cmd in ("test", "check", "try-it"):
         from . import setupcmd
         return setupcmd.cmd_test(args, catalog)
+    if cmd == "log":
+        from . import logreport
+        return logreport.cmd_log(args)
+    if cmd == "config":
+        from . import configcheck
+        return configcheck.cmd_config(args)
     if cmd == "undo":
         from . import undo
         return undo.cmd_undo(args)
@@ -561,11 +623,22 @@ def dispatch(args, catalog: dict):
         from . import gitscan
         if args.install_hook:
             try:
-                print("hook installed:", gitscan.install_hook(args.path))
+                kind = "pre-push" if getattr(args, "pre_push", False) else "pre-commit"
+                print("hook installed:", gitscan.install_hook(args.path, kind))
                 return 0
             except OSError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 1
+        if getattr(args, "pre_push", False):
+            g = gitscan.scan_push(args.path, sys.stdin.read(1 << 20))
+            if g.get("error"):
+                print(f"error: {g['error']}", file=sys.stderr)
+                return 2
+            if g["findings"]:
+                print("stuntkey: a commit you are about to push adds what looks like a key:\n"
+                      + gitscan.format_git(g), file=sys.stderr)
+                return 1
+            return 0
         g = gitscan.scan_git(args.path, staged=args.staged)
         if g.get("error"):
             print(f"error: {g['error']}", file=sys.stderr)
@@ -593,19 +666,34 @@ def dispatch(args, catalog: dict):
         # the same state `status`, `overview` and `test` use (read only)
         from . import fixcmd as _fix       # (a local `fixcmd` import below makes that name local here)
         try:
-            overall, words = _fix.state(_fix.collect(catalog))
+            doctor_items = _fix.collect(catalog)
+            overall, words = _fix.state(doctor_items)
         except Exception:       # noqa: BLE001 - an extra line must never break doctor
-            overall, words = None, ""
+            doctor_items, overall, words = [], None, ""
         if overall:
             res["overall"] = {"state": overall, "summary": words}
+        try:                    # new rows: the per-agent coverage matrix and the canary state
+            from . import adapters as _adapters, canary as _canary
+            res["coverage"] = _adapters.coverage()
+            res["canary"] = _canary.status()
+        except Exception:       # noqa: BLE001 - extra rows must never break doctor
+            pass
+        from . import views as _views
+        from . import exitcodes as _codes
+        named = _views.doctor_named_rows(res, doctor_items)
+        level = _views.doctor_level([r[1:] for r in named])
+        # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+        code = max(_codes.from_level(level), _codes.OK if res["ok"] else _codes.ATTENTION)
         if args.json:
+            nxt = _views.doctor_next([r[1:] for r in named], level, doctor_items)
+            doc = _views.report_doc("doctor", level, named, nxt[0] if nxt else "", code=code)
+            # `checks` is doctor's older detail list (check, ok, detail, fix), kept as it
+            # was; the shared list (name, state, text, what_to_do) is `rows` here.
+            doc["rows"] = doc.pop("checks")
+            res.update(doc)
             print(_json.dumps(res, indent=2))
         else:
-            print(gitscan.format_doctor(res))
-            if overall:
-                print(f"  Overall: {_fix.STATE_WORDS[overall]} ({words}). "
-                      "`stuntkey status` lists each part.")
-        code = 0 if res["ok"] else 1
+            sys.stdout.write(_views.render_doctor(res, doctor_items, stream=sys.stdout))
         if getattr(args, "fix", False) and not args.json:
             from . import fixcmd
             code = max(code, fixcmd.cmd_fix(args, catalog))

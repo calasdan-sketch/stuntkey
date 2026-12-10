@@ -28,8 +28,12 @@ class Install(unittest.TestCase):
         clients.apply(p)
         text = open(p["path"]).read()
         self.assertIn("stuntkey", text)
+        # the file holds the path of the python that runs stuntkey, and that path can
+        # contain anything ("C:\\work\\sk-venv\\python.exe"): look at the rest of it
+        entry = json.loads(text)["servers"]["stuntkey"]
+        rest = json.dumps({k: v for k, v in entry.items() if k != "command"}).lower()
         for bad in ("token", "secret", "api_key", "sk-"):
-            self.assertNotIn(bad, text.lower())
+            self.assertNotIn(bad, rest)
 
     def test_uses_absolute_python(self):
         self.assertTrue(os.path.isabs(clients.server_entry()["command"]))

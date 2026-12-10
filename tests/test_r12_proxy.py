@@ -403,8 +403,11 @@ class ApproveGuards(_Base):
     def test_too_many_windows_in_a_minute_are_refused_unseen(self):
         calls, run = self.fake_run_ok()
         err = io.StringIO()
+        # launch review: on Linux a window is only tried where a display is named
+        # (no display = "no window can open here"), so this test names one
         with mock.patch.object(approve.subprocess, "run", run), \
                 mock.patch.object(approve, "_tool", lambda *p: "/fake/tool"), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
                 mock.patch.object(sys, "stderr", err):
             results = [approve.dialog(f"ask {i}") for i in range(approve.MAX_WINDOWS_PER_MINUTE + 3)]
         self.assertEqual(len(calls), approve.MAX_WINDOWS_PER_MINUTE)

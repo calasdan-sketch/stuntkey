@@ -1,0 +1,30 @@
+{
+  "display": "SerpApi",
+  "docs": "https://serpapi.com/account-api",
+  "env_var": "SERPAPI_KEY",
+  "key_url": "https://serpapi.com/manage-api-key",
+  "scopes": [],
+  "service": "serpapi",
+  "steps": [
+    "Sign in to SerpApi and open 'Api Key' (serpapi.com/manage-api-key)",
+    "Copy your private API key",
+    "The check asks the Account API about your account. SerpApi says that call is free and is not counted toward your monthly searches"
+  ],
+  "validate": {
+    "auth": {
+      "param": "api_key",
+      "type": "query"
+    },
+    "expect": [
+      200
+    ],
+    "method": "GET",
+    "reject": [
+      401
+    ],
+    "url": "https://serpapi.com/account.json"
+  },
+  "least_privilege": {
+    "summary": "SerpApi has one private key per account: keep it only in stuntkey, and make a new one on the key page if it ever leaks."
+  }
+}

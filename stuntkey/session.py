@@ -12,12 +12,14 @@ The proxy looks at the file on EVERY request, cheaply (one stat; the file is
 read again only when it changed). A run stops serving at once when:
   * its time is up (the clock check needs no file),
   * its file is gone (`stuntkey revoke --all` deletes them),
-  * its file changed and the signature is wrong, or the counter went BACK
-    (someone put an old copy back to undo a revoke): treated as ended,
+  * its file changed and the signature is wrong, or the counter did not go UP
+    (someone put an old copy, or a hard link of it, back to undo a revoke:
+    every honest change, `revoke <service>` or `revoke --all`, raises the
+    counter): treated as ended,
   * the service is on the file's revoked list (`stuntkey revoke <service>`).
 
-What this does NOT do (plain list): a program running as the same Windows user
-can still ask the Windows password vault for a key directly, so a placeholder
+What this does NOT do (plain list): a program running as the same user
+can still ask the computer's keychain for a key directly, so a placeholder
 or a session is not a lock against it, and a same-user program can delete the
 folder to end a session (that only ever makes things stricter). What it does
 give: the key never sits in the program's environment, a placeholder leaked
@@ -34,6 +36,8 @@ import re
 import secrets
 import sys
 import time
+
+from . import ostext
 
 DIR = "sessions"
 VERSION = 1
@@ -132,9 +136,27 @@ def load_file(path: str, key: bytes | None):
         return None
 
 
+def _open_private(path: str, exclusive: bool = False):
+    """Open a text file for writing, owner-only (0600) where the OS has modes."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _file_sig(st) -> tuple:
+    """What tells one file from another with the same name: time of change, size,
+    inode, the inode's change time and its link count (a copy, a restore or a hard link put back
+    changes at least one of them, even when `cp -p` copied the modified time)."""
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_nlink)
+
+
 def _put(path: str, doc: dict) -> None:
     tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with _open_private(tmp) as f:
         json.dump(doc, f, sort_keys=True)
     last = None
     for _ in range(8):                  # a reader may hold the file for a moment (Windows)
@@ -189,9 +211,9 @@ def create(home: str, tokens: dict, ttl: float = DEFAULT_TTL, max_calls: int = 0
     be reached (no run starts without a way to switch it off)."""
     key = _key(home, create=True)
     if key is None:
-        raise SessionError("stuntkey cannot reach its signing secret (the Windows password "
-                           "vault did not answer), so it cannot start a run that can be "
-                           "ended later. Unlock the vault and try again.")
+        raise SessionError("stuntkey cannot reach its signing secret ("
+                           + ostext.keychain_name() + " did not answer), so it cannot "
+                           "start a run that can be ended later. Unlock it and try again.")
     pid = os.getpid() if pid is None else pid
     now = clock()
     expires = now + ttl if ttl and ttl > 0 else 0.0
@@ -201,6 +223,7 @@ def create(home: str, tokens: dict, ttl: float = DEFAULT_TTL, max_calls: int = 0
            "hashes": {s: fingerprint(t) for s, t in tokens.items()}}
     folder = sessions_dir(home)
     from . import remote
+    remote.private_dir(home)            # ~/.stuntkey itself: owner-only (tightened when it exists)
     remote.private_dir(folder)
     signed = _signed(doc, key)
     path = None
@@ -208,14 +231,15 @@ def create(home: str, tokens: dict, ttl: float = DEFAULT_TTL, max_calls: int = 0
         cand = os.path.join(folder, f"{pid}.json" if n == 1 else f"{pid}-{n}.json")
         if os.path.lexists(cand):
             old = load_file(cand, key)
-            if old is not None and pid_alive(old["pid"]) and not _expired(old, now):
+            if (old is not None and pid_alive(old["pid"]) and not _expired(old, now)
+                    and "*" not in old["revoked"]):
                 continue                # a live run of this process: take the next name
             try:
                 os.remove(cand)         # stale (dead, ended, or not signed by us)
             except OSError:
                 continue
         try:
-            with open(cand, "x", encoding="utf-8") as f:
+            with _open_private(cand, exclusive=True) as f:
                 json.dump(signed, f, sort_keys=True)
             path = cand
             break
@@ -246,7 +270,7 @@ class Guard:
         self._dead = None
         try:
             st = os.stat(path)
-            self._sig = (st.st_mtime_ns, st.st_size)
+            self._sig = _file_sig(st)
         except OSError:
             pass
 
@@ -274,7 +298,7 @@ class Guard:
             self._end("it was switched off with `stuntkey revoke`")
         except OSError:
             self._end("its session record cannot be read")
-        sig = (st.st_mtime_ns, st.st_size)
+        sig = _file_sig(st)
         if sig != self._sig:
             doc = load_file(self.path, self.key)
             for _ in range(3):          # a revoke may be swapping the file this instant
@@ -282,7 +306,9 @@ class Guard:
                     break
                 time.sleep(0.03)
                 doc = load_file(self.path, self.key)
-            if (doc is None or doc["pid"] != self.pid or doc["gen"] < self._gen
+            # An honest change (`revoke <service>`, `revoke --all`) always raises "gen". A
+            # file that is new but did not raise it is an old copy put back: treated as ended.
+            if (doc is None or doc["pid"] != self.pid or doc["gen"] <= self._gen
                     or doc["hashes"] != self._hashes):
                 self._end("its session record was changed from outside")
             self._gen = doc["gen"]
@@ -291,7 +317,7 @@ class Guard:
         if service is not None and service in self._revoked:
             raise SessionEnded(f"the key for '{service}' was switched off with "
                                "`stuntkey revoke`")
-        if service is None and "*" in self._revoked:
+        if "*" in self._revoked:
             self._end("it was switched off with `stuntkey revoke`")
 
     def close(self) -> None:
@@ -325,7 +351,7 @@ def list_sessions(home: str, clock=time.time, prune: bool = True) -> list:
         if doc is None:
             out.append({"file": os.path.basename(path), "state": "not-trusted"})
             continue
-        gone = _expired(doc, now) or not pid_alive(doc["pid"])
+        gone = _expired(doc, now) or not pid_alive(doc["pid"]) or "*" in doc["revoked"]
         if gone and prune:
             try:
                 os.remove(path)
@@ -343,14 +369,26 @@ def list_sessions(home: str, clock=time.time, prune: bool = True) -> list:
 
 
 def revoke(home: str, service: str | None = None) -> int:
-    """`service` None: delete every session file (every running proxy stops
-    serving at its next request). Else: mark that one service revoked in each
-    session that carries it (files we cannot verify are deleted: fail closed).
+    """`service` None: switch off every session. Each verifiable file is replaced
+    by a signed tombstone (the counter raised by one, "*" on the revoked list),
+    not deleted: a copy of the old file put back afterwards has the OLD
+    counter, so the proxy refuses it. Files we cannot verify, or cannot rewrite,
+    are deleted (fail closed). Else: mark that one service revoked in each
+    session that carries it (files we cannot verify are deleted too).
     Returns how many sessions were changed."""
     key = _key(home, create=False)
     n = 0
     for path in _files(home):
         if service is None:
+            doc = load_file(path, key)
+            if doc is not None and "*" not in doc["revoked"]:
+                try:
+                    _put(path, _signed(dict(doc, gen=doc["gen"] + 1,
+                                            revoked=sorted(set(doc["revoked"]) | {"*"})), key))
+                    n += 1
+                    continue
+                except OSError:
+                    pass
             try:
                 os.remove(path)
                 n += 1

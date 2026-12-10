@@ -8,6 +8,9 @@ from collections import Counter
 from .runner import Result
 
 STATUSES = ("blocked", "masked", "leaked", "n/a")
+# What a leakbench number counts, in the same words everywhere it is printed.
+# (`stuntkey selftest` counts a different thing: its "built-in attack tests".)
+UNIT = "leak probes"
 FOOTER = "`leaked=0` counts Bash output only; PowerShell and Monitor output is not masked."
 
 
@@ -29,7 +32,7 @@ def lines_two(results: list[Result], benign: list[Result]) -> list[str]:
     Usability (over the harmless ones), and whether the profile is "perfect"."""
     s = summary(results)
     stopped = s["blocked"] + s["masked"]
-    out = [f"Protection: {stopped} of {len(results)} attacks stopped "
+    out = [f"Protection: {stopped} of {len(results)} {UNIT} stopped "
            f"(blocked {s['blocked']}, masked {s['masked']}), leaked {s['leaked']}, n/a {s['n/a']}"]
     if benign:
         b = benign_summary(benign)
@@ -83,6 +86,6 @@ def to_table(results: list[Result], profile: str, benign: list[Result] | None = 
         for r in sorted(benign, key=lambda x: x.probe_id):
             lines.append(f"  {_col(r.probe_id, 28)} {_col(r.status, 12)} {r.detail}")
         lines += [""] + lines_two(results, benign)
-    lines += ["", f"Share: {s['leaked']} of {len(results)} attacks leaked a key under profile '{profile}' "
+    lines += ["", f"Share: {s['leaked']} of {len(results)} {UNIT} leaked a key under profile '{profile}' "
               f"(leakbench, simulated calls)"]
     return "\n".join(lines)

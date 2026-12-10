@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from . import __version__
-from . import extras
+from . import ostext
 from . import recipes as recipes_mod
 
 
@@ -44,6 +44,7 @@ class _Lazy:
         delattr(self._mod(), attr)
 
 
+extras = _Lazy("extras")
 connect_mod = _Lazy("connect")
 keychain_mod = _Lazy("keychain")
 mcp_mod = _Lazy("mcp")
@@ -70,13 +71,22 @@ def _harden_streams() -> None:
             pass
 
 
-from . import fixcmd as _fixcmd  # noqa: E402  (the one "Start here" text)
+def _next_steps() -> str:
+    """What `stuntkey` alone prints. Built when asked for (it needs fixcmd,
+    which the hook's start-up must not load); `cli.NEXT_STEPS` still works."""
+    from . import fixcmd as _fixcmd  # the one "Start here" text
+    return ("stuntkey: let your AI use your API keys without holding them.\n\n"
+            + _fixcmd.render_start_here().rstrip("\n") + "\n\n"
+            "Is something not working? `stuntkey status` shows green, yellow or red; "
+            "`stuntkey fix` repairs it.\n"
+            "`stuntkey help` shows the five commands you need; `stuntkey help --all` lists "
+            "about two dozen; `stuntkey help --everything` lists every one.")
 
-NEXT_STEPS = ("stuntkey: let your AI use your API keys without holding them.\n\n"
-              + _fixcmd.render_start_here().rstrip("\n") + "\n\n"
-              "Is something not working? `stuntkey status` shows green, yellow or red; "
-              "`stuntkey fix` repairs it.\n"
-              "`stuntkey help` lists the everyday commands; `stuntkey help --all` lists all of them.")
+
+def __getattr__(name: str):
+    if name == "NEXT_STEPS":
+        return _next_steps()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _show_banner(cmd: str) -> None:
@@ -87,6 +97,9 @@ def _show_banner(cmd: str) -> None:
     try:
         if not sys.stdout.isatty():
             return
+        from . import ui
+        if ui.plain():
+            return
         from . import brand
         text = brand.banner()
         if text:
@@ -95,17 +108,36 @@ def _show_banner(cmd: str) -> None:
         pass
 
 
+TYPO_CUTOFF = 0.75      # difflib ratio: "statsu" -> status yes, "frobnicate" -> rotate no
+
+
+def close_command(word: str, names) -> list:
+    """At most one command name that `word` is plainly a typo of, else []. A
+    suggestion is only made when the two are close (ratio 0.75 or more), and
+    never for a hidden name (one starting with "_")."""
+    names = [n for n in names if isinstance(n, str) and not n.startswith("_")]
+    return difflib.get_close_matches(str(word).lower(), names, n=1, cutoff=TYPO_CUTOFF)
+
+
+# said after "I don't know 'x'." when no command is close to the word typed
+SHORT_HELP = ("  The five commands: stuntkey setup, get, status, run, undo.\n"
+              "  `stuntkey help` explains them; `stuntkey help --all` lists more.\n")
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         m = re.search(r"invalid choice: '([^']*)'", message)
         if m and message.startswith("argument cmd:"):
             # plain words, one line, no dump of every command name
             word = recipes_mod.printable(m.group(1))
-            near = difflib.get_close_matches(m.group(1), list(self._subparsers_choices()), n=1)
+            near = close_command(m.group(1), list(self._subparsers_choices()))
             text = f"I don't know '{word}'."
             if near:
-                text += f" Did you mean: stuntkey {near[0]}?"
-            self.exit(2, text + " Type `stuntkey help` for the list.\n")
+                self.exit(2, text + f" Did you mean: stuntkey {near[0]}?"
+                                    " Type `stuntkey help` for the list.\n")
+            # nothing close: no guess (a far-off guess sends people to the wrong
+            # command); the short help instead
+            self.exit(2, text + "\n\n" + SHORT_HELP)
         example = getattr(self, "example", None)
         if example:
             # a missing piece: show a working example, not only the usage line
@@ -121,39 +153,160 @@ class _Parser(argparse.ArgumentParser):
         return ()
 
 
+class _Recorder:
+    """What a deferred parser hands back for add_argument(), add_subparsers() and
+    the like: it remembers the call, and replays it on the real object later."""
+
+    def __init__(self):
+        self.__dict__["_calls"] = []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def record(*args, **kwargs):
+            child = _Recorder()
+            self._calls.append((name, args, kwargs, child))
+            return child
+        return record
+
+    def __setattr__(self, name, value):
+        self._calls.append((None, (name, value), {}, None))
+
+
+def _replay(recorder: "_Recorder", real) -> None:
+    for name, args, kwargs, child in recorder._calls:
+        if name is None:
+            setattr(real, *args)
+        else:
+            made = getattr(real, name)(*args, **kwargs)
+            if child is not None:
+                _replay(child, made)
+
+
+class _DeferredParser(_Recorder):
+    """One command's parser, built the first time it is used.
+
+    ~60 commands are defined every time stuntkey starts, and only one runs
+    (`--help` shows none of their options). Defining a command's name and help
+    line is cheap; its parser and options are only built when that command is
+    parsed, asked for help, or looked into. Everything else sees it through
+    `.choices` like any parser."""
+
+    _BUILDERS = frozenset({"add_argument", "add_mutually_exclusive_group",
+                           "add_argument_group", "add_subparsers", "set_defaults"})
+
+    def __init__(self, action, name, kwargs):
+        super().__init__()
+        self.__dict__.update(_action=action, _name=name, _kwargs=kwargs, _real=None)
+
+    def _build(self):
+        real = self.__dict__["_real"]
+        if real is None:
+            action = self._action
+            saved = list(action._choices_actions)       # the help line is in already
+            # Newer Pythons refuse a name that is already in the map ("conflicting
+            # subparser"), and the name is there: it is us. So the real parser is
+            # built against a copy of the map without our names, and then put in our
+            # place. The map itself keeps its keys and their order (it is also
+            # `choices`, which may be being read right now).
+            names = (self._name,) + tuple(self._kwargs.get("aliases", ()))
+            shared = action._name_parser_map
+            action._name_parser_map = {k: v for k, v in shared.items() if k not in names}
+            try:
+                real = argparse._SubParsersAction.add_parser(action, self._name, **self._kwargs)
+            finally:
+                action._name_parser_map = shared
+            for n in names:
+                shared[n] = real
+            action._choices_actions[:] = saved
+            self.__dict__["_real"] = real
+            _replay(self, real)
+        return real
+
+    def __getattr__(self, name):
+        if name in self._BUILDERS and self.__dict__["_real"] is None:
+            return super().__getattr__(name)
+        return getattr(self._build(), name)
+
+    def __setattr__(self, name, value):
+        if self.__dict__["_real"] is None:
+            super().__setattr__(name, value)
+        else:
+            setattr(self._real, name, value)
+
+    def parse_known_args(self, *args, **kwargs):
+        return self._build().parse_known_args(*args, **kwargs)
+
+
+def _defer_subparsers(sub) -> None:
+    """Make sub.add_parser(...) record the command instead of building it. Any
+    surprise (an argparse that looks different) means: build everything now."""
+    real_add = sub.add_parser
+
+    def add_parser(name, **kwargs):
+        try:
+            aliases = tuple(kwargs.get("aliases", ()))
+            if "help" in kwargs:
+                sub._choices_actions.append(
+                    sub._ChoicesPseudoAction(name, aliases, kwargs["help"]))
+            kw = dict(kwargs)
+            kw.pop("help", None)
+            deferred = _DeferredParser(sub, name, kw)
+            sub._name_parser_map[name] = deferred
+            for alias in aliases:
+                sub._name_parser_map[alias] = deferred
+            return deferred
+        except (AttributeError, TypeError):
+            return real_add(name, **kwargs)
+    sub.add_parser = add_parser
+
+
 def _build_parser() -> argparse.ArgumentParser:
     from . import fixcmd
     p = _Parser(
         prog="stuntkey",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Let your AI use your API keys without holding them: guided "
-                    "setup, tested, kept in your computer's safe store (on Windows, "
-                    "Credential Manager). The key is never shown or written to a log.\n\n"
+                    "setup, tested, kept in your computer's safe store ("
+                    + ostext.keychain_name() + "). The key is never shown or written to a log.\n\n"
                     + fixcmd.render_start_here().rstrip("\n") + "\n\n"
-                    "The main commands are below. `stuntkey help --all` lists every command (more than 50):",
+                    "The five main commands are below. `stuntkey help --all` lists about two "
+                    "dozen; `stuntkey help --everything` lists every command (more than 50):",
         epilog="Find keys lying around in your files: `stuntkey scan`. "
                "What stuntkey does not protect: `stuntkey limits`.")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
+    p.add_argument("--plain", action="store_true",
+                   help="Screen-reader friendly output: no banner, no lines or symbols, "
+                        "only `LEVEL: sentence` lines (or set STUNTKEY_PLAIN=1).")
     p.add_argument("--project-dir", default=None, metavar="DIR",
                    help="Work as if started in DIR (where stuntkey.json and "
                         ".env live). Without it, stuntkey.json is looked for "
                         "here and up to the git project's top folder, no further.")
     sub = p.add_subparsers(dest="cmd")
+    _defer_subparsers(sub)
 
     sc = sub.add_parser(
         "scan", help="Find API keys that leaked into files an AI agent can read.",
         description="Find API keys in the files an AI agent reads (.env files, "
                     "CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules, the .claude "
-                    "folder) and say what to do about each. Works offline; a "
+                    "folder) and in ordinary source and config files (.js, .py, "
+                    ".yml, .json ... up to 256 KB each), and say what to do about "
+                    "each service found. The result line says how many files were "
+                    "NOT looked at. Works offline; a "
                     "key is never shown in full. Exit status: 0 nothing found, "
                     "1 keys found, 2 could not run or the scan was INCOMPLETE "
                     "(a limit was hit, so a clean result cannot be trusted).")
-    sc.add_argument("path", nargs="?", default=".",
-                    help="Folder to scan (default: this folder), or one file.")
+    sc.add_argument("path", nargs="*", default=["."],
+                    help="Folders and files to scan, in one run (default: this "
+                         "folder). `-` reads text from standard input: a "
+                         "`git diff` there is read as a diff (only added lines "
+                         "count).")
     sc.add_argument("--all", action="store_true",
-                    help="Scan every text file in the folder, not just the "
-                         "files an AI agent reads.")
+                    help="Scan every text file in the folder, with no size or "
+                         "count limit (the default reads agent, .env, source and "
+                         "config files).")
     fmt = sc.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="Print the result as JSON.")
     fmt.add_argument("--sarif", action="store_true",
@@ -250,7 +403,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                   "on stdin. Not for typing by hand.")
 
     for name, help_text in (("get", "Add a key: opens the key page, takes the key when you "
-                                    "copy it, tests it, saves it in the keychain."),
+                                    "copy it, tests it, saves it in your safe store (the "
+                                    "keychain, or the owner-only .env file if you chose "
+                                    "file storage)."),
                             ("connect", "Connect a service (guided key setup)."),
                             ("rotate", "Replace the stored key for a service.")):
         c = sub.add_parser(name, help=help_text)
@@ -295,17 +450,22 @@ def _build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--json", action="store_true", help="Machine-readable output.")
 
     dr = sub.add_parser(
-        "doctor-recipes", help="Check that the recipes' web addresses still work.",
-        description="Visit every recipe's key page, docs link and test server "
-                    "over HTTPS - with NO key, nothing secret - and report "
-                    "moved or gone pages. Exit status: 0 nothing rotted, 1 "
-                    "something rotted, 2 could not run.")
+        "doctor-recipes", help="Check that the recipes' web addresses still work "
+                               "(makes live network calls).",
+        description="LIVE NETWORK CALLS: visits every recipe's key page, docs link "
+                    "and test server over HTTPS - with NO key, nothing secret - and "
+                    "reports moved or gone pages. You are asked first (add --live to "
+                    "agree in advance; a script must). Exit status: 0 nothing rotted, "
+                    "1 something rotted, 2 could not run or not agreed.")
     dr.add_argument("service", nargs="*", help="Only these services.")
     dr.add_argument("--json", action="store_true", help="Print the result as JSON.")
     dr.add_argument("--timeout", type=float, default=15.0,
                     help="Seconds to wait for each address (default 15).")
     dr.add_argument("--my-recipes", action="store_true",
                     help="Also check the recipes in ~/.stuntkey/recipes.")
+    dr.add_argument("--live", action="store_true",
+                    help="Agree to the network calls (no key is sent). Without it you "
+                         "are asked first, and a script must pass --live.")
 
     fg = sub.add_parser("forget", help="Remove a stored key: from the OS "
                                        "keychain and from the .env file.")
@@ -388,6 +548,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Connect the services in this project's stuntkey.json, "
                          "one by one (the old behaviour of this command).")
     su.add_argument("--env-file", default=None, help="Override the .env file.")
+    su.add_argument("--file-store", action="store_true",
+                    help="This computer has no OS keychain: keep keys in an owner-only "
+                         ".env file instead (weaker than a keychain; added to .gitignore). "
+                         "Asked about automatically when no keychain is found.")
     su.add_argument("--dry-run", action="store_true", help="Say what would be done.")
     su.add_argument("--no-browser", action="store_true", help="Don't auto-open key pages.")
     su.add_argument("--clipboard", action="store_true", help="Copy-and-go for each key.")
@@ -397,18 +561,27 @@ def _build_parser() -> argparse.ArgumentParser:
     stt = sub.add_parser("status", help="Where each key lives and how old it is.",
                          description="List the services in stuntkey.json, where "
                                      "each key is stored, when it was added and "
-                                     "its age. Never shows a key. Exit status 1 "
-                                     "when a key is missing or past its age limit.")
+                                     "its age. Never shows a key. Exit code: 0 all "
+                                     "good, 1 needs attention (something is red, or a "
+                                     "key is missing or past its age limit), 2 wrong "
+                                     "usage.")
     stt.add_argument("--env-file", default=None, help="Override the .env file.")
     stt.add_argument("--max-age", type=int, default=None, metavar="DAYS",
                      help="Suggest rotating keys older than this (default 90, or "
                           "the manifest's max_age_days).")
-    stt.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    stt.add_argument("--json", action="store_true",
+                     help="Print the result as JSON: the same checks the screen shows, "
+                          "each with a name, a state (green, yellow, red) and what to do.")
     stt.add_argument("--fix", action="store_true",
                      help="After the check, offer to repair what stuntkey can repair "
                           "by itself (the same as running `stuntkey fix`).")
     stt.add_argument("--yes", action="store_true",
                      help="With --fix: do not ask first (for scripts).")
+    stt.add_argument("--html", action="store_true",
+                     help="Write the same report as one self-contained web page (no "
+                          "scripts, no key, private file) and print where it is.")
+    stt.add_argument("--out", default=None, metavar="FILE",
+                     help="With --html: where to write it (default ./stuntkey-status.html).")
 
     ex = sub.add_parser("export", help="Send a stored key to GitHub or Vercel.",
                         description="Hand a stored key to the vendor's own tool "
@@ -445,9 +618,14 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Where agent-captured keys go unless stuntkey.json says "
                          "otherwise (default: the OS keychain when there is one, "
                          "else a .env file). The call_api tool only reads the keychain.")
+    from . import aiapps
     sa = sub.add_parser("setup-agent", help="Show, or write, the setting that plugs stuntkey into one AI app "
-                                            "(Claude Code, Claude Desktop, Cursor, Codex, Gemini).")
-    sa.add_argument("client", choices=["claude-code", "claude-desktop", "cursor", "codex", "gemini"])
+                                            f"({aiapps.labels()}).",
+                        description="Shows the setting for one AI app, or with --write adds "
+                                    "it to that app's file. `stuntkey install` takes the "
+                                    "same app names and does the same job: it shows the "
+                                    "change and asks first. Both commands stay.")
+    sa.add_argument("client", choices=list(aiapps.APPS))
     sa.add_argument("--write", action="store_true",
                     help="Add the entry to the client's config file (other entries are kept).")
 
@@ -466,25 +644,27 @@ def _build_parser() -> argparse.ArgumentParser:
     f.add_argument("--refresh", action="store_true",
                    help="Re-download the directory (cached 7 days).")
     extras.add_parsers(sub)
-    from . import panic as panic_mod
-    panic_mod.add_parser(sub)
-    from . import mint as mint_mod
-    mint_mod.add_parser(sub)
-    from . import proxy as proxy_mod
-    proxy_mod.add_parsers(sub)
+    from . import cliparsers        # argparse only: not panic, mint and proxy
+    cliparsers.panic_parser(sub)
+    cliparsers.mint_parser(sub)
+    cliparsers.proxy_parsers(sub)
     rs = sub.choices.get("resume")
     if rs is not None:
         rs.add_argument("--yes", action="store_true",
-                        help="Skip the permission window, but only when you type this "
-                             "yourself in a terminal (from a script or an AI's shell a "
-                             "window still asks).")
+                        help="No longer skips the question: a permission window always "
+                             "asks (a terminal is not proof that you are the one typing).")
+    hl = sub.add_parser("headless", help="No desktop on this computer (SSH, a server)? Let "
+                                         "stuntkey ask in the terminal instead of a window.")
+    hl.add_argument("headless_cmd", nargs="?", choices=["on", "off", "status"], default="status",
+                    help="on: accept the weaker terminal question (you confirm it yourself). "
+                         "off: back to the safe setting. status: show which it is (default).")
     _trim_visible_help(p, sub)
     return p
 
 
 # What `stuntkey --help` lists. Every other command still works and is listed by
 # `stuntkey help --all`; showing ~65 names at once hid the three that matter.
-CORE_COMMANDS = ("setup", "get", "try", "test", "status", "undo", "limits", "help")
+CORE_COMMANDS = ("setup", "get", "status", "run", "undo", "help")
 
 
 def _trim_visible_help(parser, sub) -> None:
@@ -599,12 +779,16 @@ def _cmd_add(recipes_dir: str | None) -> int:
     if recipe["validate"]["auth"]["type"] == "header":
         recipe["validate"]["auth"]["header"] = _prompt("header name")
     try:
-        from . import remote as _remote     # the person made it at a terminal: approved too
+        from . import remote as _remote     # approved by one yes in a permission window
         path, _approved = _remote.recipe_save_and_approve(recipe, recipes_dir)
     except recipes_mod.RecipeError as e:
         print(f"  recipe incomplete: {e}")
         return 1
     print(f"\n  ✓ recipe saved to {path}\n")
+    if not _approved and (recipes_dir is None or recipes_mod._is_user_dir(recipes_dir)):
+        print("  It is not approved yet, so stuntkey will not use it. When you are ready, run\n"
+              f"      stuntkey recipe approve {recipes_mod.printable(recipe['service'])}\n"
+              "  and answer yes in the permission window that opens.\n")
     return 0
 
 
@@ -963,9 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
         # script, an AI tool's shell): a plain line, not a traceback.
         try:
             sys.stderr.write("\nI could not read your answer: this window cannot take "
-                             "typing. Run the command in a normal terminal window "
-                             "(Command Prompt, PowerShell or Terminal). Nothing was "
-                             "saved.\n")
+                             f"typing. Run the command in {ostext.terminal_place()}. "
+                             "Nothing was saved.\n")
             sys.stderr.flush()
         except (OSError, ValueError):
             pass
@@ -1015,48 +1198,60 @@ def _computer_is_set_up(items) -> bool:
                for i in items)
 
 
-def _status_extras(args, catalog: dict) -> str:
-    """The lines `status` adds at the end: keys that are getting old, and a
-    stuntkey on PATH that is older than the one running."""
+def _status_items(args, catalog: dict) -> list:
+    """The machine checks plus the two `status` extras as rows: keys that are getting
+    old, and a stuntkey on PATH that is older than the one running."""
     from . import age as age_mod, fixcmd
-    lines = []
-    old = age_mod.status_line(catalog)
-    if old:
-        lines.append("  " + old)
+    items = fixcmd.collect(catalog)
+    try:
+        data = age_mod.collect(catalog)
+        old = data.get("old") or []
+        if old:
+            n = len(old)
+            items.append(fixcmd.Item(
+                "age", fixcmd.YELLOW,
+                f"{n} key{'s' if n != 1 else ''} older than {data['warn_days']} days: "
+                + ", ".join(old[:6]) + (" ..." if n > 6 else "") + ".",
+                "Run `stuntkey age` to list them."))
+    except Exception:           # noqa: BLE001 - an extra row must never break status
+        pass
     stale = fixcmd.stale_program_warning()
     if stale:
-        lines.append("  Note: " + stale)
-    return ("\n".join(lines) + "\n") if lines else ""
+        items.append(fixcmd.Item("stale", fixcmd.YELLOW, stale, "Run `pipx upgrade stuntkey`."))
+    return items
 
 
 def _status_without_project(args) -> int:
-    """`status` in a folder with no stuntkey.json. When `setup` has been done
-    for the computer, say what is true (the computer is set up; this folder just
-    has no project file) and show the same state `overview`, `doctor` and
-    `test` show. Only an untouched computer is told to run setup."""
-    from . import fixcmd
+    """`status` in a folder with no stuntkey.json: the SAME checks and verdict as with
+    one (a headline note says there is no project file; it is not a red report in
+    disguise). Only an untouched computer is steered to setup, by the Next line."""
+    from . import fixcmd, manifest as manifest_mod, views
     catalog = recipes_mod.load_recipes()
-    items = fixcmd.collect(catalog)
+    items = _status_items(args, catalog)
     state, words = fixcmd.state(items)
     done = _computer_is_set_up(items)
     if done:
-        note = ("This folder has no stuntkey.json, which is fine: stuntkey is set up for "
+        note = ("No stuntkey.json in this folder, which is fine: stuntkey is set up for "
                 "your whole computer. A project file is only needed to list one "
                 "project's keys.")
     else:
-        note = "This folder has no stuntkey setup. Run `stuntkey setup` to set it up."
+        note = ("No stuntkey.json in this folder. Run `stuntkey setup` to set up this "
+                "computer; `stuntkey overview` lists the keys saved anywhere on it.")
+    if getattr(args, "html", False):
+        return _status_html(args, items, [], note)
     if getattr(args, "json", False):
-        print(json.dumps({"setup": done, "state": state, "services": [], "note": note}))
-        return 0
-    if not done:
-        print(note + "\n(To see keys saved anywhere on this computer, run "
-              "`stuntkey overview`.)")
-    else:
-        print(note)
-    sys.stdout.write(fixcmd.render(items))
-    sys.stdout.write(_status_extras(args, catalog))
-    sys.stdout.write("\n  " + fixcmd.protected_line(items) + "\n")
-    return _maybe_fix(args, catalog, 0)
+        doc = {"setup": done, "state": state, "services": [], "note": note,
+               "max_age_days": manifest_mod.DEFAULT_MAX_AGE_DAYS}
+        doc.update(views.status_doc(items))
+        print(json.dumps(doc))
+        return views.status_code(items)
+    sys.stdout.write(fixcmd.render(items, notes=[note], stream=sys.stdout))
+    return _maybe_fix(args, catalog, views.status_code(items))
+
+
+def _status_html(args, items, rows, note: str = "") -> int:
+    from . import statushtml
+    return statushtml.cmd_status_html(args, items, rows, note)
 
 
 def _maybe_fix(args, catalog: dict, code: int) -> int:
@@ -1090,9 +1285,32 @@ def _store_where_key_lives(recipe: dict) -> str:
 
 def _main(argv: list[str] | None = None) -> int:
     _harden_streams()
+    raw = sys.argv[1:] if argv is None else argv
+    if len(raw) == 2 and raw[0] == "hook" and raw[1] == "check":
+        # The program Claude Code starts before EVERY tool call. It does exactly
+        # what the general path below does for `hook check` (settle the old
+        # ~/.oathkey folder, run the check) but without building the 60-command
+        # parser or loading anything else: ~25 ms, not ~100 ms.
+        from . import migrate as migrate_mod
+        migrate_mod.copy_home()
+        from . import hook as hook_mod
+        return hook_mod.cmd_check()
+    if len(raw) == 2 and raw[0] == "agent-hook" and raw[1] in ("codex", "cursor", "gemini", "copilot"):
+        from . import adapters        # round 16: the hook for another coding agent (no parser built)
+        return adapters.cmd_agent_hook(raw[1])
+    if len(raw) == 1 and raw[0] == "--version":
+        # same words argparse prints for --version, without building the parser
+        sys.stdout.write(f"stuntkey {__version__}\n")
+        raise SystemExit(0)
     from . import migrate as migrate_mod
+    from . import ui
+    ui.set_plain(False)
     parser = _build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    if "--plain" in head:               # a screen-reader switch, accepted anywhere
+        argv = [a for i, a in enumerate(argv) if not (a == "--plain" and i < len(head))]
+        ui.set_plain(True)
     argv, tail = split_remote(argv)
     args = parser.parse_args(argv)
     if args.cmd != "try":
@@ -1100,7 +1318,7 @@ def _main(argv: list[str] | None = None) -> int:
         # run: it must not open anything of the person's.
         migrate_mod.copy_home()
     if args.cmd is None:
-        print(NEXT_STEPS)
+        print(_next_steps())
         return 0
     if args.cmd in ("help", "completion"):      # need the parser itself
         from . import fixcmd
@@ -1111,7 +1329,9 @@ def _main(argv: list[str] | None = None) -> int:
                 parser.parse_args([args.topic, "--help"])
             except SystemExit as e:
                 return int(e.code or 0)
-        if getattr(args, "all", False):
+        if getattr(args, "everything", False):
+            sys.stdout.write(fixcmd.render_help(parser, everything=True))
+        elif getattr(args, "all", False):
             sys.stdout.write(fixcmd.render_help(parser))
         else:
             sys.stdout.write(fixcmd.render_everyday())
@@ -1149,9 +1369,16 @@ def _main(argv: list[str] | None = None) -> int:
             return 1
     if args.cmd == "hook":
         # before the recipes load: the hook's stdout must hold only its answer
+        if getattr(args, "agent", None) not in (None, "claude") and args.hook_cmd == "install":
+            from . import adapters
+            return adapters.install(args.agent, "project" if args.project else "user",
+                                    getattr(args, "dry_run", False), getattr(args, "experimental", False))
         from . import hook as hook_mod
         return hook_mod.cmd_hook(args)
     if args.cmd == "scan":
+        paths = list(args.path) if isinstance(args.path, list) else [args.path]
+        args.paths = paths or ["."]
+        args.path = args.paths[0]
         from . import scan as scan_mod
         # only the recipes shipped in the package, unless --my-recipes: a recipe
         # of your own names the hosts keys are sent to and brings its own regex
@@ -1193,6 +1420,10 @@ def _main(argv: list[str] | None = None) -> int:
 
         from . import allowcmd
         return allowcmd.cmd_allow_agent(args, catalog)
+    if args.cmd == "headless":
+        from . import approve as approve_mod, headless, recipetrust
+        return headless.cmd_headless(args, approve_mod.dialog, approve_mod.console_line,
+                                     ai_tool=recipetrust.in_agent_context)
     if args.cmd == "about":
         from . import aboutcmd
         code = aboutcmd.cmd_about()
@@ -1230,15 +1461,14 @@ def _main(argv: list[str] | None = None) -> int:
         from . import projectcmds
         return projectcmds.cmd_init(args, catalog)
     if args.cmd == "status":
-        from . import projectcmds
-        code = projectcmds.cmd_status(args, catalog)
-        if not args.json:
-            from . import fixcmd
-            items = fixcmd.collect(catalog)
-            sys.stdout.write(fixcmd.render(items))
-            sys.stdout.write(_status_extras(args, catalog))
-            sys.stdout.write("\n  " + fixcmd.protected_line(items) + "\n")
-        return _maybe_fix(args, catalog, code)
+        from . import projectcmds, views
+        items = _status_items(args, catalog)
+        if getattr(args, "html", False):
+            return _status_html(args, items, _project_rows(args, catalog))
+        code = projectcmds.cmd_status(args, catalog, items=items,
+                                      extra=views.status_doc(items) if args.json else None)
+        # one rule for status, test, doctor (exitcodes.py): 0 only when all is green
+        return _maybe_fix(args, catalog, max(code, views.status_code(items)))
     if args.cmd == "setup":
         from . import projectcmds
 
@@ -1274,7 +1504,10 @@ def _main(argv: list[str] | None = None) -> int:
                 return 2
         args.clipboard = (args.clipboard or not args.no_clipboard) and not stdin_key
         if args.store is None:
-            args.store = "keychain"
+            from . import filestore
+            # no keychain and the person chose file storage (`setup`): go straight
+            # to the owner-only .env file, no "keychain failed" detour
+            args.store = "env" if filestore.active() else "keychain"
     if getattr(args, "store", "env") is None and args.cmd != "rotate":
         args.store = "env"
     if args.cmd in ("connect", "rotate", "forget", "export") and getattr(args, "env_file", None) is None:
@@ -1449,8 +1682,10 @@ def _what_will_happen(recipe: dict, store: str, env_file: str, no_browser: bool,
                       clipboard: bool, via_cli: bool, stdin_key: bool) -> str:
     """One plain line, shown before anything is done."""
     name = recipes_mod.printable(recipe["display"], words=True)
+    from . import filestore
     where = ("your computer's keychain" if store == "keychain"
-             else f"the file {recipes_mod.printable(env_file)}")
+             else f"the file {recipes_mod.printable(env_file)}"
+             + (" (file storage: weaker than a keychain)" if filestore.active() else ""))
     if stdin_key:
         return f"This will read the {name} key from the pipe, test it and save it in {where}."
     if via_cli:
@@ -1504,10 +1739,17 @@ def connect_service(recipe: dict, env_file: str = ".env", store: str = "env",
         extra["prompt"] = _next_line
     if no_browser:
         extra["opens_browser"] = False
+    if stdin_key:
+        extra["retries"] = False
     had_key = store == "keychain" and not rotate and _keychain_has(recipe)
     code = connect_mod.connect(recipe, env_file=env_file, browser_open=opener,
                                store_fn=store_fn, clipboard=clip, via_cli=via_cli,
                                **extra)
+    if code == 0 and store == "env":
+        from . import filestore
+        if filestore.active():
+            for line in filestore.protect_env_file(env_file):
+                print(f"  {recipes_mod.printable(line)}")
     if code == 0:
         from . import ledger as ledger_mod
         ledger_mod.record(_project_root(), recipe["service"], store, rotated=rotate)
@@ -1559,3 +1801,19 @@ def _project_root() -> str:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _project_rows(args, catalog: dict) -> list:
+    """The service rows of `status` for the web page (empty without a stuntkey.json)."""
+    from . import manifest as manifest_mod, projectcmds
+    try:
+        path = manifest_mod.find()
+        if not path:
+            return []
+        manifest = manifest_mod.load(path)
+        root = os.path.dirname(path)
+        env_file = projectcmds._env_file(manifest, root, args.env_file)
+        max_age = args.max_age or manifest.get("max_age_days", manifest_mod.DEFAULT_MAX_AGE_DAYS)
+        return projectcmds.status_rows(manifest, root, catalog, env_file, max_age)
+    except Exception:           # noqa: BLE001 - a page without the table beats no page
+        return []

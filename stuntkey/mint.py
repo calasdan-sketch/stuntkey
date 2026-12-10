@@ -33,9 +33,8 @@ class MintFailed(Exception):
 
 
 def add_parser(sub) -> None:
-    mp = sub.add_parser("mint", help="Make a fresh key at the vendor by API and save it "
-                                     "(no copy, no paste). Cloudflare only.")
-    mp.add_argument("service", help="A service whose recipe has a \"mint\" block.")
+    from . import cliparsers
+    cliparsers.mint_parser(sub)
 
 
 def _state_path() -> str:

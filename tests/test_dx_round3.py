@@ -109,10 +109,11 @@ class OneStartHerePath(unittest.TestCase):
         parser = cli._build_parser()
         texts = fixcmd._help_texts(parser)
         self.assertGreater(len(texts), 50)
-        self.assertIn(f"{len(texts)} commands in all", fixcmd.render_help(parser))
+        self.assertIn(f"{len(texts)} commands in all", fixcmd.render_help(parser, everything=True))
         everyday = fixcmd.render_everyday()
         self.assertNotIn("about 50", everyday)
-        self.assertIn("more than 50", everyday)
+        self.assertIn("help --everything", everyday)
+        self.assertIn(f"the {sum(len(n) for _t, n in fixcmd.GROUPS)} commands", everyday)
         for rel in (("README.md",), ("docs", "guide.md")):
             self.assertNotIn("about 50", _read(*rel))
 
@@ -396,8 +397,8 @@ class PlainStatusLines(unittest.TestCase):
                  fixcmd.Item("c", fixcmd.YELLOW, "three", "s"),
                  fixcmd.Item("d", fixcmd.GREEN, "four", "", fixer=fix, fix_text="h")]
         text = fixcmd.render(items)
-        self.assertIn("1 problem, 2 to look at", text)
-        self.assertIn("I can repair 2 of the 3 items marked above", text)
+        self.assertIn("1 thing to fix, 2 to look at, 1 fine.", text)
+        self.assertIn("repairs 2 of the 3 marked above", text)
 
     def test_a_fresh_machine_fails_with_a_friendly_summary(self):
         res = setupcmd.Result(False, "FAIL: x is not set up. Next: run `stuntkey setup`.",
@@ -407,9 +408,11 @@ class PlainStatusLines(unittest.TestCase):
             code = setupcmd.cmd_test(None, None, out=out)
         text = out.getvalue()
         self.assertEqual(code, 1)
-        self.assertTrue(text.startswith("FAIL:"))
-        self.assertIn("Summary: 2 things still to switch on", text)
+        self.assertIn("NOT PROTECTED", text.splitlines()[1])      # round 16: one verdict line first
+        self.assertEqual(text.count("[xx]"), 3)                   # the verdict line + one row per problem
+        self.assertIn("2 things to fix", text)
         self.assertIn("normal", text)
+        self.assertIn("Next:", text)
 
     def test_a_real_fault_is_not_called_normal(self):
         res = setupcmd.Result(False, "FAIL: the pretend call was refused. Next: doctor.", ["a"], fault=True)
@@ -478,7 +481,9 @@ class SelftestProgressAndCache(unittest.TestCase):
     def test_says_one_line_with_the_count_before_it_runs(self):
         said = []
         selftest.checked(say=said.append)
-        self.assertEqual(said, ["Checking 77 attack tests (about 6 seconds)..."])
+        self.assertEqual(said[0], "Running 77 built-in attack tests...")
+        self.assertRegex(said[1], r"^3 built-in attack tests took \d+\.\d s\.$")   # the real time, not a guess
+        self.assertNotIn("about 6 seconds", " ".join(said))
 
     def test_a_clean_result_is_reused_for_a_few_minutes(self):
         said, clock = [], [1000.0]
@@ -486,7 +491,7 @@ class SelftestProgressAndCache(unittest.TestCase):
         clock[0] += 120
         self.assertEqual(selftest.checked(say=said.append, now=lambda: clock[0]), (3, 3, True))
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(len(said), 1)                  # no message when nothing runs
+        self.assertEqual(len(said), 2)                  # one run: start and end; none when cached
         clock[0] += selftest.CACHE_SECONDS + 1
         self.assertEqual(selftest.checked(now=lambda: clock[0])[2], False)
         self.assertEqual(len(self.calls), 2)

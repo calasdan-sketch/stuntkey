@@ -13,6 +13,7 @@
   ],
   "key_url": "https://openrouter.ai/keys",
   "scopes": [],
+  "llm": true,
   "service": "openrouter",
   "steps": [
     "Sign in to OpenRouter",

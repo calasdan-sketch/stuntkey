@@ -106,7 +106,10 @@ def clean_source_copy(src: str | None = None, use_git: bool = True) -> str:
 
 
 def _cleanup() -> None:
-    for d in _TEMP_DIRS + [FAKE_HOME]:
+    # Only the process that MADE the shared home removes it. A helper process (a
+    # multiprocessing worker, a child `python`) imports this module too and was handed the
+    # home in STUNTKEY_TEST_HOME: it must leave it for the parent, which is still using it.
+    for d in _TEMP_DIRS + ([FAKE_HOME] if _MADE_THE_HOME else []):
         try:
             rmtree(d)
         except OSError:
@@ -160,6 +163,58 @@ def restore_env(snap: dict) -> None:
     os.environ.update(snap)
 
 
+def _drop_orphaned_state() -> None:
+    """Signed records with no signing key are leftovers: an earlier test signed them with a test
+    keychain (STUNTKEY_KEYCHAIN=memory) and the variable went back afterwards, so the shared test
+    home holds files that nothing can check any more. Whether that happens depends on the order
+    tests ran in (set order changes from run to run), and it showed on the first GitHub runs as
+    "cannot reach the secret that signs its spending records". Every test starts from a home
+    that has either a key or no records."""
+    import shutil
+    home = os.environ.get("STUNTKEY_TEST_HOME")
+    if not home:
+        return
+    folder = os.path.join(home, ".stuntkey")
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    if not any(n.startswith("integrity-") and n.endswith(".key") for n in names):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+_BROKEN_BY: list = []
+
+
+def _name_the_test_that_broke_the_shared_home(test) -> None:
+    """Say once, on stderr, which test left the shared test home with a signing secret but
+    no signed state that checks. Every later test that makes a call from that home is then
+    refused ("treating itself as stopped"), which showed on GitHub's Windows runners on
+    2026-12-10 without saying where it began. Looks only; never raises."""
+    if _BROKEN_BY or "stuntkey.caps" not in sys.modules or "stuntkey.remote" not in sys.modules:
+        return
+    try:
+        caps = sys.modules["stuntkey.caps"]
+        folder = sys.modules["stuntkey.remote"].home_dir()
+        if not os.path.realpath(folder).startswith(os.path.realpath(FAKE_HOME)):
+            return
+        signer, where = caps._key_info(folder)
+        if signer is None:
+            return
+        state = caps._read_state(folder, signer)
+        if isinstance(state, dict):
+            return
+        _BROKEN_BY.append(test.id())
+        sys.stderr.write(
+            "\n[isolation] shared test home broken after %s: signer from %s, length %d, state %s, "
+            "state file %s\n" % (test.id(), where, len(signer),
+                                 "missing" if state is None else "does not check",
+                                 "there" if os.path.exists(caps.state_path(folder)) else "not there"))
+    except Exception as e:
+        sys.stderr.write("\n[isolation] could not check the shared test home: %r\n" % (e,))
+        _BROKEN_BY.append("unknown")
+
+
 def _restore_after_each_test() -> None:
     """tests/conftest.py does this per test under pytest. Under `python -m unittest discover`
     (the CI way) there is no conftest, so one test's `STUNTKEY_KEYCHAIN=memory` would reach
@@ -170,11 +225,13 @@ def _restore_after_each_test() -> None:
     original = unittest.TestCase.run
 
     def run(self, result=None):
+        _drop_orphaned_state()
         snap = snapshot_env()
         try:
             return original(self, result)
         finally:
             restore_env(snap)
+            _name_the_test_that_broke_the_shared_home(self)
     run._stuntkey_env_guard = True
     unittest.TestCase.run = run
 
@@ -183,6 +240,7 @@ _restore_after_each_test()
 scrub_env()
 
 _TEMP_DIRS: list = []
+_MADE_THE_HOME = not os.environ.get("STUNTKEY_TEST_HOME")
 FAKE_HOME = os.environ.get("STUNTKEY_TEST_HOME") or tempfile.mkdtemp(prefix="seh")
 for _var in ENV_VARS:
     os.environ[_var] = FAKE_HOME

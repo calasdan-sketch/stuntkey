@@ -259,12 +259,41 @@ def exit_code(rows: list[dict]) -> int:
     return 1 if any(r["verdict"] == ROT for r in rows) else 0
 
 
-def cmd_doctor(args, catalog: dict, out=None, fetch_fn=None) -> int:
+LIVE_NOTICE = ("doctor-recipes makes LIVE network calls: it visits each recipe's key page, "
+               "docs link and test server over HTTPS (no key is sent, nothing secret).")
+
+
+def _agreed(args, ask=None, err=None) -> bool:
+    """True when the person agreed to the live calls: --live, or a typed y at a
+    terminal. A script without --live is told how, and nothing is visited."""
+    err = err or sys.stderr
+    if getattr(args, "live", True):
+        return True
+    err.write("  " + LIVE_NOTICE + "\n")
+    if ask is None:
+        try:
+            tty = bool(sys.stdin and sys.stdin.isatty())
+        except (AttributeError, ValueError, OSError):
+            tty = False
+        if not tty:
+            err.write("  Nothing was visited. Add --live to agree: "
+                      "stuntkey doctor-recipes --live\n")
+            return False
+        ask = input
+    try:
+        return (ask("  Go ahead? [y/N] ") or "").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+
+
+def cmd_doctor(args, catalog: dict, out=None, fetch_fn=None, ask=None) -> int:
     out = out or sys.stdout
     fetch_fn = fetch_fn or fetch
     unknown = [s for s in (args.service or []) if s not in catalog]
     if unknown:
         out.write(f"unknown service: {', '.join(recipes_mod.printable(u) for u in unknown)}\n")
+        return 2
+    if not _agreed(args, ask):
         return 2
     rows = run(catalog, fetch_fn, args.service or None, args.timeout)
     try:

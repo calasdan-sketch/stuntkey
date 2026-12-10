@@ -74,10 +74,20 @@ class PlainErrors(unittest.TestCase):
     def test_status_outside_a_project(self):
         with in_empty_dir():
             code, out, _e = run(["status"])
-            self.assertEqual(code, 0)
-            self.assertIn("This folder has no stuntkey setup. Run `stuntkey setup` to set it up.", out)
+            # one table of exit codes: NOT PROTECTED is 1, anything else 0 (it used to be
+            # 0 even under a red headline)
+            self.assertEqual(code, 1 if "NOT PROTECTED" in out else 0)
+            # round 16: a headline (verdict + note), not a note followed by a red report
+            self.assertIn("No stuntkey.json in this folder. Run `stuntkey setup`", out)
+            self.assertNotIn("This folder has no stuntkey setup", out)
             code, out, _e = run(["status", "--json"])
-            self.assertEqual(json.loads(out)["services"], [])
+            doc = json.loads(out)
+            self.assertEqual(doc["services"], [])
+            # the same stable keys with or without a project file
+            for key in ("schema_version", "level", "headline", "checks", "next", "setup", "state", "note"):
+                self.assertIn(key, doc)
+            self.assertEqual(doc["schema_version"], 1)
+            self.assertTrue(all({"level", "text", "fix"} <= set(c) for c in doc["checks"]))
 
     def test_project_dir_names_folder_and_reason(self):
         with in_empty_dir() as d:
@@ -123,12 +133,16 @@ class PlainErrors(unittest.TestCase):
 
 class GetForSitesWithoutARecipe(unittest.TestCase):
     def test_get_run_forget_example_com(self):
-        # round 14: a recipe the person makes at a terminal is approved on the spot; this
-        # test plays that person (no real terminal here)
+        # round 15: a recipe the person makes at a terminal is approved after ONE yes/no;
+        # this test plays that person (no real terminal here) and answers y
         with memory_keychain(), in_empty_dir(), \
-                mock.patch("stuntkey.recipetrust._refusal", return_value=None):
+                mock.patch("stuntkey.recipetrust._refusal", return_value=None), \
+                mock.patch("stuntkey.approve.ask_person", lambda q: True), \
+                mock.patch("builtins.input", return_value="y"):
             code, out, err = run(["get", "example.com", "--key-from-stdin"], stdin=FAKE + "\n")
             self.assertEqual(code, 0, out + err)
+            self.assertIn("One yes/no", out)
+            self.assertIn("Approved.", out)
             self.assertIn("keychain", out)
             self.assertNotIn(FAKE, out + err)
             self.assertNotIn("opens in your browser", out)
@@ -154,9 +168,14 @@ class GetForSitesWithoutARecipe(unittest.TestCase):
         self.assertIn("for scripts and tests", err)
 
     def test_get_default_store_is_keychain(self):
+        # `setup --file-store` in another test of the same process leaves the file-storage
+        # marker in the shared fake HOME, and `get` then (correctly) defaults to the .env
+        # file. This test is about the default when file storage was NOT chosen.
+        from stuntkey import filestore
         seen = {}
-        with mock.patch.object(cli, "connect_service",
-                               lambda recipe, **kw: seen.update(kw) or 0):
+        with mock.patch.object(filestore, "active", lambda: False), \
+                mock.patch.object(cli, "connect_service",
+                                  lambda recipe, **kw: seen.update(kw) or 0):
             run(["get", "github"])
         self.assertEqual(seen["store"], "keychain")
         with mock.patch.object(cli, "connect_service",

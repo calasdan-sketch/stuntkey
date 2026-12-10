@@ -94,18 +94,21 @@ def _unicode_ok(file=None) -> bool:
         return False
 
 
+# Sixteen-colour codes only, chosen to read on a light AND a dark background: the old
+# blue (34 / #155F87) vanished on dark terminals and the gold on white. The brand name is
+# bold in the terminal's own colour, the rest dim; status words get green / yellow / red.
+_SGR = {BLUE: "1", GOLD: "2", "green": "32", "yellow": "33", "red": "31"}
+
+
 def _paint(text: str, hexcolor: str, file=None, bold: bool = False) -> str:
     if not color_enabled(file):
         return text
-    env = os.environ
-    if env.get("COLORTERM", "").lower() in ("truecolor", "24bit") or env.get("WT_SESSION"):
-        r, g, b = _rgb(hexcolor)
-        code = "\x1b[38;2;%d;%d;%dm" % (r, g, b)
-    elif "256" in env.get("TERM", ""):
-        code = "\x1b[38;5;%dm" % (24 if hexcolor == BLUE else 222)
-    else:
-        code = "\x1b[%dm" % (34 if hexcolor == BLUE else 33)
-    return (_BOLD if bold else "") + code + text + _RESET
+    code = _SGR.get(hexcolor, "")
+    if bold and not code.startswith("1"):
+        code = "1;" + code if code else "1"
+    if not code:
+        return text
+    return "\x1b[" + code + "m" + text + _RESET
 
 
 def _out(text: str, file) -> str:
@@ -123,7 +126,7 @@ def banner(file=None) -> str:
     lines = [
         "  " + _paint(NAME, BLUE, file, bold=True),
         "  " + _paint(rule, GOLD, file),
-        "  " + _paint(TAGLINE, BLUE, file),
+        "  " + _paint(TAGLINE, GOLD, file),
     ]
     return _out("\n".join(lines), file)
 
@@ -135,22 +138,22 @@ def _tag(label: str, hexcolor: str, glyph: str, file) -> str:
 
 def ok(text: str, file=None) -> str:
     """A friendly success line."""
-    return _out("%s %s" % (_tag("[ok]", BLUE, "✓", file), text), file)
+    return _out("%s %s" % (_tag("[ok]", "green", "✓", file), text), file)
 
 
 def note(text: str, file=None) -> str:
     """A line that is only information: nothing is right or wrong (no [ok])."""
-    return _out("%s %s" % (_tag("[i]", BLUE, "i", file), text), file)
+    return _out("%s %s" % (_tag("[i]", GOLD, "i", file), text), file)
 
 
 def warn(text: str, file=None) -> str:
     """A friendly heads-up line."""
-    return _out("%s %s" % (_tag("[!]", GOLD, "!", file), text), file)
+    return _out("%s %s" % (_tag("[!]", "yellow", "!", file), text), file)
 
 
 def fail(text: str, file=None) -> str:
     """A friendly problem line. Say what happened and what to do next."""
-    return _out("%s %s" % (_tag("[x]", GOLD, "✗", file), text), file)
+    return _out("%s %s" % (_tag("[x]", "red", "✗", file), text), file)
 
 
 def step(n: int, total: int, text: str, file=None) -> str:

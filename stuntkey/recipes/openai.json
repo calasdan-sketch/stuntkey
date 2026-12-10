@@ -13,6 +13,7 @@
   ],
   "key_url": "https://platform.openai.com/api-keys",
   "scopes": [],
+  "llm": true,
   "service": "openai",
   "steps": [
     "Sign in to the OpenAI platform (platform.openai.com)",
