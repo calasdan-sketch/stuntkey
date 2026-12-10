@@ -282,7 +282,7 @@ class HomebrewAndScoopAreFilledFromTheRelease(unittest.TestCase):
         flows = os.path.join(REPO, ".github", "workflows")
         if not os.path.exists(os.path.join(flows, "binaries.yml")):
             self.skipTest("the sdist does not carry .github")
-        wants = {"binaries.yml": ("packaging/binary/build.py", "workflow_call", "macos-14",
+        wants = {"binaries.yml": ("packaging/binary/build.py", "workflow_call", "macos-15,",
                                   "macos-15-intel", "ubuntu-22.04-arm", "windows-latest"),
                  "release.yml": ("uses: ./.github/workflows/binaries.yml",
                                  "needs: [test, build, binaries]", "pattern: binary-*"),
