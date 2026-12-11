@@ -34,8 +34,9 @@ import time
 
 def run(cmd, cwd, env, stdin=None):
     t = time.perf_counter()
-    subprocess.run(cmd, cwd=cwd, env=env, input=stdin, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
+    # no keyboard: a command that would ask a question must not wait for one
+    subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
     return (time.perf_counter() - t) * 1000
 
 
