@@ -41,7 +41,8 @@ class Behaviour(unittest.TestCase):
     def test_never_raises_on_a_broken_file_or_home(self):
         with open(os.path.join(self.home, behaviour.FILE), "w") as f:
             f.write("{not json")
-        self.assertEqual(behaviour.observe(self.home, "x", "GET", "/", self.t0), [])
+        self.assertEqual(behaviour.observe(self.home, "x", "GET", "/", self.t0), [behaviour.TAMPERED])
+        self.assertEqual(behaviour.observe(self.home, "x", "GET", "/", self.t0), [])   # rewritten clean
         self.assertEqual(behaviour.observe("/nonexistent/\0bad", "x", "GET", "/", self.t0), [])
 
     def test_report_writes_a_notice(self):
@@ -50,6 +51,46 @@ class Behaviour(unittest.TestCase):
         behaviour.report(self.home, "github", "PUT", "/orgs/x", notify=caps.notice)
         with open(os.path.join(self.home, caps.NOTICES_FILE)) as f:
             self.assertIn("unusual use", f.read())
+
+
+class Signed(unittest.TestCase):
+    KEY = b"k" * 32
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="behs")
+        self.t0 = 1_800_000_000
+
+    def learn(self):
+        for i in range(behaviour.MIN_CALLS):
+            self.assertEqual(behaviour.observe(self.home, "github", "GET", f"/r/{i}", self.t0, key=self.KEY), [])
+
+    def test_signed_file_round_trips(self):
+        self.learn()
+        self.assertEqual(behaviour.observe(self.home, "github", "GET", "/r/1", self.t0, key=self.KEY), [])
+
+    def test_an_edited_file_is_thrown_away_and_said(self):
+        self.learn()
+        import json
+        p = os.path.join(self.home, behaviour.FILE)
+        doc = json.load(open(p))
+        doc["services"]["github"]["shapes"]["DELETE /r/{id}"] = 5      # teach it that deleting is normal
+        json.dump(doc, open(p, "w"))
+        out = behaviour.observe(self.home, "github", "DELETE", "/r/1", self.t0, key=self.KEY)
+        self.assertEqual(out, [behaviour.TAMPERED])
+        self.assertEqual(json.load(open(p))["services"]["github"]["calls"], 1)   # learning again
+
+    def test_signature_taken_off_counts_as_tampered(self):
+        self.learn()
+        import json
+        p = os.path.join(self.home, behaviour.FILE)
+        doc = json.load(open(p)); doc.pop("sig")
+        json.dump(doc, open(p, "w"))
+        self.assertIn(behaviour.TAMPERED, behaviour.observe(self.home, "github", "GET", "/r/1", self.t0, key=self.KEY))
+
+    def test_without_a_key_it_still_works_unsigned(self):
+        for i in range(behaviour.MIN_CALLS):
+            behaviour.observe(self.home, "x", "GET", f"/r/{i}", self.t0)
+        self.assertTrue(behaviour.observe(self.home, "x", "POST", "/new", self.t0))
 
 
 if __name__ == "__main__":

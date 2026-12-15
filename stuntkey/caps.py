@@ -159,6 +159,11 @@ def _key_info(home: str, create: bool = False):
     return key, where
 
 
+def signing_key(home: str) -> bytes | None:
+    """The spending records' signing secret, or None (never raises, never makes one)."""
+    return _key_info(home)[0]
+
+
 def _forget_miss(home: str) -> None:
     _no_key.pop(os.path.realpath(home), None)
 

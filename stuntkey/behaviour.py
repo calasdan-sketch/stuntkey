@@ -8,12 +8,16 @@ hours of the day they happen in. Once a service has been used enough to have a n
 `stuntkey status` shows, once per new shape. It never blocks a call and never raises: it is
 a smoke alarm, not a lock. The signed spending caps and the permission windows are the locks.
 
-Limits, stated plainly: it only knows what went through stuntkey; it learns from whoever uses
-the key first (a misused key from day one looks normal); and the file is plain JSON in
-stuntkey's own folder, which the hook keeps agents out of, but it is not signed.
+Limits, stated plainly: it only knows what went through stuntkey, and it learns from whoever
+uses the key first (a misused key from day one looks normal). The file is signed with the
+same secret as the spending records when that secret exists; a file changed by anything
+else is thrown away and learning starts again, with a notice saying so. Where there is no
+such secret (no keychain), the file is plain JSON in stuntkey's own folder.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -33,30 +37,50 @@ def shape(method: str, path: str) -> str:
     return f"{str(method or 'GET').upper()[:8]} /" + "/".join(parts[:6])
 
 
-def _load(home: str) -> dict:
+TAMPERED = "the record of normal use was changed by something other than stuntkey; it was thrown away and learning starts again"
+
+
+def _sig(key: bytes, services: dict) -> str:
+    return hmac.new(key, json.dumps(services, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def _load(home: str, key: bytes | None) -> tuple[dict, bool]:
+    """(services, tampered). A signed file whose signature does not match, or an unsigned
+    file where a key exists (the signature was taken off), counts as tampered."""
     try:
         with open(os.path.join(home, FILE), encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
+            doc = json.load(f)
+    except FileNotFoundError:
+        return {}, False
     except (OSError, ValueError):
-        return {}
+        return {}, True
+    if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+        return {}, True
+    services = doc["services"]
+    if key is not None and not hmac.compare_digest(str(doc.get("sig", "")), _sig(key, services)):
+        return {}, True
+    return services, False
 
 
-def _save(home: str, data: dict) -> None:
+def _save(home: str, services: dict, key: bytes | None) -> None:
     from .store import write_private
-    write_private(os.path.join(home, FILE), json.dumps(data, sort_keys=True))
+    doc = {"services": services}
+    if key is not None:
+        doc["sig"] = _sig(key, services)
+    write_private(os.path.join(home, FILE), json.dumps(doc, sort_keys=True))
 
 
-def observe(home: str, service: str, method: str, path: str, now: float | None = None) -> list:
+def observe(home: str, service: str, method: str, path: str, now: float | None = None,
+            key: bytes | None = None) -> list:
     """Record one call; return plain-words reasons it is unusual (empty when normal or still
-    learning). Never raises."""
+    learning). `key`: the signing secret, or None where there is none. Never raises."""
     try:
         now = time.time() if now is None else now
         hour = time.gmtime(now).tm_hour
         sh = shape(method, path)
-        data = _load(home)
+        data, tampered = _load(home, key)
         svc = data.setdefault(str(service)[:60], {"calls": 0, "shapes": {}, "hours": [0] * 24})
-        reasons = []
+        reasons = [TAMPERED] if tampered else []
         if svc["calls"] >= MIN_CALLS and len(svc["shapes"]) <= MAX_SHAPES:
             if sh not in svc["shapes"]:
                 reasons.append(f"{service}: a kind of call not seen before in {svc['calls']} calls ({sh})")
@@ -68,16 +92,17 @@ def observe(home: str, service: str, method: str, path: str, now: float | None =
         svc["hours"][hour] += 1
         if len(data) > MAX_SERVICES:
             data = dict(list(data.items())[-MAX_SERVICES:])
-        _save(home, data)
+        _save(home, data, key)
         return reasons
     except Exception:
         return []
 
 
-def report(home: str, service: str, method: str, path: str, notify=None) -> list:
+def report(home: str, service: str, method: str, path: str, notify=None, key=None) -> list:
     """observe(), and hand each reason to `notify(home, text)` (caps.notice: the notices file
-    `stuntkey status` shows). It is passed in so this module imports nothing from the rest."""
-    reasons = observe(home, service, method, path)
+    `stuntkey status` shows). The notice function and the key are passed in so this module
+    imports nothing from the rest of stuntkey."""
+    reasons = observe(home, service, method, path, key=key)
     if reasons and notify:
         for r in reasons:
             try:
