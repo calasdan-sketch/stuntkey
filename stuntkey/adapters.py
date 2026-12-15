@@ -7,7 +7,18 @@ Write / mcp__x__y, tool_input). Each adapter does three small things:
   3. answer in the agent's own "no" format; and `install` writes the agent's config
      with a diff preview, a backup and no duplicates when run twice.
 
-WHAT IS VERIFIED (fetched 2026-11-30 from the vendor pages named in STATUS) AND WHAT IS NOT:
+WHAT IS VERIFIED AND WHAT IS NOT (first checked 2026-11-30, checked again 2026-12-15):
+  2026-12-15: Gemini CLI's file path (.gemini/settings.json, project and ~ user) and its tool
+  names (run_shell_command, read_file, read_many_files, write_file, replace, glob, grep_search,
+  list_directory, web_fetch; MCP mcp_<server>_<tool>) were confirmed from geminicli.com and the
+  gemini-cli source (packages/core/src/tools/tool-names.ts). Codex: unchanged. Copilot: the page
+  now gives the tool names (bash, powershell, view, create, edit, str_replace_editor,
+  apply_patch, grep, rg, glob, ...), that a non-zero exit or crash DENIES and a time-out lets
+  the call through, and that `bash` / `powershell` pick the command per system; the keys inside
+  toolArgs are still not documented. Cursor: every docs address redirected to another
+  company's site; Cursor staff on forum.cursor.com describe the payloads used below, a
+  byte-order mark at the start of stdin on Windows, and that a hook that cannot start blocks.
+  `failClosed` is NOT documented anywhere we could read, so it is no longer written.
   codex   (learn.chatgpt.com/docs/hooks)  VERIFIED: hooks.json locations, PreToolUse payload
           (tool_name, tool_input, cwd), deny JSON (hookSpecificOutput.permissionDecision),
           matcher = regex on tool_name, exit 2 blocks. Codex has no read-file tool in the
@@ -46,10 +57,10 @@ MARK = "stuntkey agent-hook"
 MAX_CONFIG = 4_000_000
 STATUS = {
     "codex": "verified: https://learn.chatgpt.com/docs/hooks",
-    "gemini": "verified (config path and built-in tool names are not on the page): "
-              "https://geminicli.com/docs/hooks/reference/",
-    "cursor": "UNVERIFIED (the docs link redirected off cursor.com; best effort)",
-    "copilot": "partly verified (payload and answer fields were not readable): "
+    "gemini": "verified: https://geminicli.com/docs/hooks/reference/ and the gemini-cli tool names",
+    "cursor": "UNVERIFIED (Cursor's docs redirect off cursor.com; payloads from Cursor staff "
+              "on forum.cursor.com)",
+    "copilot": "partly verified (tool names and answer fields yes, the keys inside toolArgs no): "
                "https://docs.github.com/en/copilot/reference/hooks-reference",
     "claude": "stuntkey's own hook (stuntkey hook install)",
 }
@@ -130,6 +141,9 @@ def to_core(agent: str, p: dict) -> list:
             out.append({"tool_name": "Edit", "tool_input": {"file_path": path,
                         "old_string": ti.get("old_string", ""), "new_string": ti.get("new_string", "")},
                         "cwd": base["cwd"]})
+        elif tn == "glob":
+            out.append({"tool_name": "Glob", "tool_input": {"pattern": ti.get("pattern", ""),
+                        "path": ti.get("dir_path") or ti.get("path") or "."}, "cwd": base["cwd"]})
         elif tn in ("search_file_content", "grep_search"):
             out.append({"tool_name": "Grep", "tool_input": {"pattern": ti.get("pattern", ""),
                         "path": ti.get("dir_path") or ti.get("path") or "."}, "cwd": base["cwd"]})
@@ -158,9 +172,23 @@ def to_core(agent: str, p: dict) -> list:
             out.append(_bash(ti.get("command"), base["cwd"]))
         elif tn in ("view", "read"):
             out.append({"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": base["cwd"]})
-        elif tn in ("edit", "create", "write"):
+        elif tn == "str_replace_editor" and str(ti.get("command") or "") == "view":
+            out.append({"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": base["cwd"]})
+        elif tn in ("edit", "create", "write", "str_replace_editor"):
             out.append({"tool_name": "Write", "tool_input": {"file_path": path, "content":
-                        str(ti.get("file_text") or ti.get("new_str") or "")}, "cwd": base["cwd"]})
+                        str(ti.get("file_text") or ti.get("new_str") or ti.get("content") or "")},
+                        "cwd": base["cwd"]})
+        elif tn == "apply_patch":
+            body = ti.get("patch") or ti.get("input") or ti.get("command") or ""
+            for f, text in _patch_files(body) or [("", str(body))]:
+                out.append({"tool_name": "Write", "tool_input": {"file_path": f, "content": text},
+                            "cwd": base["cwd"]})
+        elif tn in ("grep", "rg"):
+            out.append({"tool_name": "Grep", "tool_input": {"pattern": str(ti.get("pattern") or ""),
+                        "path": path or "."}, "cwd": base["cwd"]})
+        elif tn == "glob":
+            out.append({"tool_name": "Glob", "tool_input": {"pattern": str(ti.get("pattern") or ""),
+                        "path": path or "."}, "cwd": base["cwd"]})
         else:
             out.append({"tool_name": tn, "tool_input": ti, "cwd": base["cwd"]})
     return out or [{"tool_name": "", "tool_input": {}}]
@@ -222,7 +250,8 @@ def run(agent: str, stdin_text: str, check=None) -> tuple[str, str, int]:
     unexpected is a refusal in the agent's own format (a crashed hook would otherwise
     let the call through on Codex and Gemini)."""
     try:
-        p = json.loads(stdin_text)
+        # Cursor on Windows can start stdin with a byte-order mark (Cursor staff, forum.cursor.com)
+        p = json.loads(stdin_text.lstrip("\ufeff"))
         if not isinstance(p, dict):
             raise ValueError
         deny, why = core_decision(to_core(agent, p), check)
@@ -278,11 +307,11 @@ def entry(agent: str, command: str) -> dict:
             {"type": "command", "name": MARK, "command": command, "timeout": 10000,
              "description": "stuntkey: refuse .env reads, stored keys and key leaks"}]}]}}
     if agent == "cursor":
-        return {"version": 1, "hooks": {ev: [{"command": command, "failClosed": True}]
+        return {"version": 1, "hooks": {ev: [{"command": command, "timeout": 15}]
                 for ev in ("beforeShellExecution", "beforeReadFile", "beforeMCPExecution")}}
     if agent == "copilot":
         return {"version": 1, "hooks": {"preToolUse": [{"type": "command", "bash": command,
-                "comment": MARK, "timeoutSec": 10}]}}
+                "powershell": command, "comment": MARK, "timeoutSec": 10}]}}
     raise ValueError(agent)
 
 
@@ -416,9 +445,14 @@ NOTES = {
               "proxy (`stuntkey proxy`) stays the backstop for keys.",),
     "gemini": ("Only exit code 2 blocks in Gemini CLI; the adapter turns any internal error "
                "into exit 2. A hook that is killed or cannot start only warns (fail-open).",),
-    "cursor": ("UNVERIFIED adapter. failClosed is set to true so a broken hook blocks.",),
-    "copilot": ("UNVERIFIED adapter. Copilot CLI also reads .claude/settings.json, so if you "
-                "ran `stuntkey hook install` it may already call the Claude-shaped hook.",),
+    "cursor": ("UNVERIFIED adapter (Cursor's docs could not be read; built from Cursor staff "
+               "answers). Cursor blocks a call when the hook cannot start: if every shell "
+               "command is refused, open .cursor/hooks.json and delete the entries that run "
+               "`stuntkey agent-hook cursor`.",),
+    "copilot": ("Partly verified adapter. Copilot refuses a call when a hook crashes or exits "
+                "non-zero, and lets it through on a time-out. It also reads "
+                ".claude/settings.json, so if you ran `stuntkey hook install` it may already "
+                "call the Claude-shaped hook.",),
 }
 
 
@@ -441,21 +475,22 @@ def coverage() -> list:
          "fail_mode": "open by default: a hook error or time-out lets the call run; the adapter "
                       "itself refuses on any internal error",
          "backstop": proxy + "; Codex has no separate Read tool in the hook docs"},
-        {"agent": "gemini", "status": "verified (tool names from memory)",
+        {"agent": "gemini", "status": "verified",
          "installer": "stuntkey hook install --agent gemini",
          "tools": ["run_shell_command", "read_file / read_many_files", "write_file", "replace",
-                   "search_file_content", "MCP tools (mcp_server_tool)"],
+                   "grep_search / search_file_content", "glob", "MCP tools (mcp_server_tool)"],
          "fail_mode": "only exit code 2 blocks; a crash that is not exit 2 only warns (open). "
                       "The adapter turns its own errors into exit 2",
          "backstop": proxy},
         {"agent": "cursor", "status": "UNVERIFIED (experimental)",
          "installer": "stuntkey hook install --agent cursor --experimental",
          "tools": ["beforeShellExecution", "beforeReadFile", "beforeMCPExecution"],
-         "fail_mode": "closed (failClosed: true is written)",
+         "fail_mode": "closed when the hook cannot start (Cursor staff); a time-out is not documented",
          "backstop": proxy},
         {"agent": "copilot", "status": "partly verified (experimental)",
          "installer": "stuntkey hook install --agent copilot --experimental",
-         "tools": ["preToolUse: bash / powershell, view, edit / create (names unverified)"],
-         "fail_mode": "unknown (not readable in the docs fetched)",
+         "tools": ["preToolUse: bash / powershell, view, create, edit, str_replace_editor, "
+                   "apply_patch, grep / rg, glob (names verified; argument keys guessed)"],
+         "fail_mode": "a crash or non-zero exit refuses the call; a time-out lets it through",
          "backstop": proxy},
     ]

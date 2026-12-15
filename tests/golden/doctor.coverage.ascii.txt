@@ -7,8 +7,8 @@
        agent (proxy and MCP broker)
        Fix: Hook: `stuntkey hook install --agent codex`. Either way the proxy
        keeps keys out of the agent.
-  [??] agent hook gemini: verified (tool names from memory); fails open;
-       backstop: keys stay outside the agent (proxy and MCP broker)
+  [??] agent hook gemini: verified; fails open; backstop: keys stay outside the
+       agent (proxy and MCP broker)
        Fix: Hook: `stuntkey hook install --agent gemini`. Either way the proxy
        keeps keys out of the agent.
   [??] agent hook cursor: UNVERIFIED (experimental); fails closed; backstop:

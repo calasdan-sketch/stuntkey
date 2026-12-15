@@ -158,7 +158,8 @@ class Install(unittest.TestCase):
             self.assertIn("--experimental", text)
         code, _ = self.run_install("cursor", experimental=True)
         doc = json.load(open(adapters.config_path("cursor", "project", self.home, self.cwd)))
-        self.assertTrue(all(v[0]["failClosed"] is True for v in doc["hooks"].values()))
+        # failClosed is not documented by Cursor, so it is not written; a time-out is
+        self.assertTrue(all("failClosed" not in v[0] and v[0]["timeout"] == 15 for v in doc["hooks"].values()))
         self.assertEqual(set(doc["hooks"]), {"beforeShellExecution", "beforeReadFile", "beforeMCPExecution"})
         self.run_install("copilot", experimental=True)
         p = adapters.config_path("copilot", "project", self.home, self.cwd)

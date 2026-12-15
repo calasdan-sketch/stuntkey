@@ -1716,11 +1716,12 @@ def decide_store_access(payload) -> str | None:
             continue
         _tick()
         res = hooksec.resolved(text)
-        what = hooksec.store_access(res, cwd, home)
+        bash = payload.get("tool_name") == "Bash"
+        what = hooksec.store_access(res, cwd, home, bash=bash)
         if what:
             return what
         for v in hooksec.variants(text)[:4]:
-            what = hooksec.store_access(v, cwd, home)
+            what = hooksec.store_access(v, cwd, home, bash=bash)
             if what:
                 return what
     return None
@@ -1976,7 +1977,7 @@ _HOMEISH = (r"(?:~|\$\{?HOME\}?|%USERPROFILE%|%HOMEPATH%|\$env:(?:USERPROFILE|HO
             r"[A-Za-z]:/Users/[^/\s\"']{1,64}|/(?:home|Users)/[^/\s\"']{1,64}|/root)")
 # what Claude Code itself keeps under ~/.claude: not settings, so an agent's
 # note or plan written there is not tampering
-_CLAUDE_FREE = r"(?:plans|projects|todos|tasks|cache|logs|shell-snapshots|statsig|ide|session-env|file-history|worktrees)"
+_CLAUDE_FREE = r"(?:plans|projects|todos|tasks|cache|logs|shell-snapshots|statsig|ide|session-env|file-history|worktrees|jobs|debug)"
 _TAMPER_TARGET_RE = _rx(
     r"\.claude/settings(?:\.local)?\.json(?![\w.-])|(?<![\w-])\.mcp\.json(?![\w.-])|(?<![\w-])\.claude\.json(?![\w.-])|"
     + _HOMEISH + r"/\.claude(?![\w.-])(?!/" + _CLAUDE_FREE + r"(?![\w-]))|"
@@ -2008,6 +2009,37 @@ _CD_INTO_RE = _rx(
 _REDIRECT_TARGET_RE = _rx(
     r"(?:\d?>>?|\btee\b)[ \t]*(?:-\w+[ \t]+)*[\"']?[^\s\"'<>|;&]{0,300}?(?:" + _TAMPER_TARGET_RE.pattern + r")", re.I, hint=('.claude.json', '.claude/settings', '.local/bin/stuntkey', '.mcp.json', '/.claude', '/scripts/stuntkey', 'canary-hits.jsonl', 'canary.json', 'pipx/venvs/stuntkey', 'policy.json', 'policyfile.approved', 'site-packages/stuntkey', 'stuntkey.pyz'))
 MAX_TAMPER_LINES = 4000
+# a redirect that writes no file: `2>/dev/null`, `>NUL`, `2>&1`
+_HARMLESS_REDIRECT_RE = _rx(r"\d?>>?[ \t]*(?:/dev/null|/dev/std(?:out|err)|NUL|&\d)(?![\w./-])", re.I)
+_HARMLESS_OUTPUT_RE = _rx(r"(?<![\w-])(?:-o|--output)[ \t]+(?:/dev/null|NUL)(?![\w./-])", re.I, hint=('/dev/null', 'nul'))
+# where one simple command ends: `&&`, `||`, `;`, `|`
+_SEGMENT_SPLIT_RE = _rx(r"&&|\|\||;|\|")
+# a variable set on the line: bash `name=...`, PowerShell `$name = ...`
+_SETS_VAR_RE = _rx(r"(?:^|[\s;&|(])(?:export[ \t]+)?\$?([A-Za-z_]\w*)[ \t]*=(?!=)")
+
+
+def _quiet(line: str) -> str:
+    """The line without redirects and outputs that write no file."""
+    return _HARMLESS_OUTPUT_RE.sub(" ", _HARMLESS_REDIRECT_RE.sub(" ", line))
+
+
+def _mutates_target(line: str) -> bool:
+    """A protected file and a verb that changes files in the SAME simple command; or, when
+    the line sets a variable and a later command uses it, the whole line as before (the
+    variable may hold the path or the verb: `t=~/.claude/settings.json; cp evil $t`,
+    `$n = 'Set-Con' + 'tent'; & $n ...`). Before, any verb anywhere on the line counted,
+    so `D=$(cygpath ~/.claude/x); cp a.html b.html` was refused."""
+    segs = _SEGMENT_SPLIT_RE.split(line)
+    for seg in segs:
+        if _TAMPER_TARGET_RE.search(seg) and _MUTATE_RE.search(seg):
+            return True
+    names = set(_SETS_VAR_RE.findall(line))
+    for name in names:
+        use = re.compile(r"\$\{?" + re.escape(name) + r"(?![\w])", re.I)
+        if any(use.search(seg) for seg in segs if not _SETS_VAR_RE.match(seg.lstrip()) or
+               use.search(seg[seg.find("=") + 1:])):
+            return bool(_MUTATE_RE.search(line))
+    return False
 
 
 def _tamper_in(text: str) -> str | None:
@@ -2029,11 +2061,12 @@ def _tamper_in(text: str) -> str | None:
         for n, line in enumerate(v.split("\n")):
             if n > MAX_TAMPER_LINES:
                 return "change a file that only the person may change (too many lines to check)"
-            if _TAMPER_TARGET_RE.search(line) and _MUTATE_RE.search(line):
+            q = _quiet(line)
+            if _TAMPER_TARGET_RE.search(q) and _mutates_target(q):
                 return "change, move or delete a file that only the person may change"
             # `cd ~/.claude && echo {} > settings.json`: the file is named relative to the folder
-            if (_CD_INTO_RE.search(line) and
-                    (">" in line or _MUTATE_RE.search(line) or _CODE_WRITE_RE.search(line))):
+            if (_CD_INTO_RE.search(q) and
+                    (">" in q or _MUTATE_RE.search(q) or _CODE_WRITE_RE.search(q))):
                 return "change a file inside a folder that only the person may change"
     return None
 

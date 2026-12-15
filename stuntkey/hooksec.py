@@ -681,7 +681,22 @@ def _is_ancestor_or_same(a: str, b: str) -> bool:
     return b == a or b.startswith(a + os.sep) or a == os.sep
 
 
-def store_access(res: str, cwd: str, home: str) -> str | None:
+def _bases_for(res: str, at: int, cds: list, bases: list) -> list:
+    """The folders a search at position `at` may run in. When the last `cd` before it is
+    joined to it only by `&&` (no `(`, `|`, `||` or `;` in between) and goes to a folder that
+    exists, the search runs there and nowhere else: `cd ~/app && grep -r x .` searches ~/app,
+    not the home folder. Otherwise every folder named is checked, as before."""
+    before = [c for c in cds if c[0] < at]
+    if before:
+        start, to = before[-1]
+        between = res[start:at]
+        if (to and os.path.isdir(to) and "&&" in between
+                and not re.search(r"[()\n;]|\|", between)):
+            return [to]
+    return bases
+
+
+def store_access(res: str, cwd: str, home: str, bash: bool = False) -> str | None:
     """What a shell command does to the store: a short description, or None.
     Looks at the words as paths (`~`, `$HOME`, `..`, symlinks resolved) and at
     commands that search a folder from the top (grep -r, rg, ls -R, find).
@@ -722,18 +737,27 @@ def store_access(res: str, cwd: str, home: str) -> str | None:
                 tail = w[len(c):]
                 base = os.path.dirname(real) if not c.endswith("/") else real
                 try:
-                    pat = tail.split("/")[0]
+                    # the whole first part of the name: `lab*/x` is the pattern `lab*`, not `*`
+                    # (before, `lab*/*imeout*` from the home folder was read as `*` and refused)
+                    pat = ("" if c.endswith("/") else c.rsplit("/", 1)[-1]) + tail.split("/")[0]
+                    # bash leaves names that start with a dot out of `*` and `?` (no dotglob),
+                    # so only a pattern that itself starts with `.` can reach `.stuntkey`
+                    if bash and not pat.startswith("."):
+                        pat = ""
                     if pat and base == realhome and any(fnmatch.fnmatchcase(os.path.basename(s), pat) for s in stores):
                         return "reach stuntkey's own store (a wildcard that matches its folder)"
                 except re.error:
                     pass
     bases = [cwd or os.getcwd()]
+    cds = []                                # (where the cd starts, the folder it goes to)
     for m in _CD_RE.finditer(res):
         tick()
         cap(len(bases))
         target = m.group(1).strip("'\"")
         if UNKNOWN not in target and BUILT not in target:
-            bases.append(_real(target, bases[0]) or bases[0])
+            to = _real(target, bases[0]) or bases[0]
+            bases.append(to)
+            cds.append((m.end(1), to))
     runs_something = bool(_EXEC_RE.search(res))     # once for the whole command, not once per `find`
     seen_cmds = 0
     for m in _RECURSIVE_RE.finditer(res):
@@ -752,7 +776,7 @@ def store_access(res: str, cwd: str, home: str) -> str | None:
         if cmd in ("find", "fd"):
             args = args[:1]
         targets = [a for a in args if a and UNKNOWN not in a and BUILT not in a] or ["."]
-        for base in bases:                  # the working folder, and where each `cd` goes
+        for base in _bases_for(res, m.start(), cds, bases):
             for t in targets:
                 real = _real(t, base)
                 if real is None:
