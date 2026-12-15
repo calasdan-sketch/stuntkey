@@ -19,6 +19,7 @@ Round 22, before-launch fixes (same 0.9.8), 2026-12-04. Local only, not yet publ
 - Connections are built with fixed TLS settings: `SSLKEYLOGFILE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` from the environment are not obeyed. If your company uses its own root certificate, add it to the system store.
 
 **New**
+- A smoke alarm for odd use (`behaviour.py`): after a service has had 30 calls, a kind of call or an hour of the day it has never had is written to the notices that `stuntkey status` shows. It only warns; the caps and permission windows still decide. It learns from whoever uses the key first, and its file is not signed.
 - Streamed OpenAI-style replies are now counted toward a token cap, and a token cap lowers the size limit of each answer when the request already carries one.
 - Google Gemini works through `stuntkey proxy` with Google's own SDK (`GOOGLE_GEMINI_BASE_URL`).
 - Four more services: xAI, DeepSeek, GitLab, SerpApi (41 built in). Their check addresses come from the vendors' own pages; they have not been tried with a live key.

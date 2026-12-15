@@ -128,6 +128,8 @@ class Policy:
         with self.lock:
             caps.begin(home, service, self.service_calls.get(service, 0))
             self.service_calls[service] = self.service_calls.get(service, 0) + 1
+        from . import behaviour
+        behaviour.report(home, service, method, path, notify=caps.notice)      # a smoke alarm: notices only, never blocks
 
     def _project_policy(self):
         from . import policyfile
