@@ -623,7 +623,14 @@ def _lock_once(path: str, lock_path: str, deadline: float, attempt: int = 0):
         if _windows():
             import msvcrt
             if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
+                try:
+                    os.write(fd, b"\0")
+                except OSError:
+                    # Another waiter wrote the byte and locked it first:
+                    # Windows refuses writes into a locked range (EACCES).
+                    # The byte is there either way, and locking works past
+                    # the end of a file, so carry on and wait for the lock.
+                    pass
             while True:
                 try:
                     os.lseek(fd, 0, 0)
