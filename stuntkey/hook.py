@@ -2831,7 +2831,28 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     new, n = scrub_mod.mask_secrets(value, prints, deadline)
     if secrets and new != scrub_mod.WITHHELD_NOTICE and scrub_mod.loosely_contains(new, secrets, deadline):
         return scrub_mod.WITHHELD_NOTICE, n + 1
+    if _PROJECT_VALUES and new != scrub_mod.WITHHELD_NOTICE:
+        scrubber = scrub_mod.Scrubber(_PROJECT_VALUES)
+        new = scrubber.text(new)
+        n += scrubber.hits
     return new, n
+
+
+# The secret-looking values of the project's own keys files (projectmask.py),
+# for the one tool call being checked. Set by post_check, read by _mask_text.
+_PROJECT_VALUES: list = []
+
+
+def _load_project_values(payload) -> None:
+    """Never raises: masking more is a bonus, never a blocker."""
+    _PROJECT_VALUES[:] = []
+    try:
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            from . import projectmask
+            _PROJECT_VALUES[:] = projectmask.values(cwd)
+    except Exception:                          # noqa: BLE001
+        pass
 
 
 def _post_note(total: int) -> str:
@@ -2847,6 +2868,7 @@ def post_check(payload: dict, err=None) -> str:
     are known to exist but the key that unlocks their fingerprints could not
     be read: then the output is withheld."""
     from . import scrub as scrub_mod
+    _load_project_values(payload)
     try:
         if _is_mcp(payload):
             return _post_mcp(payload.get("tool_response"))

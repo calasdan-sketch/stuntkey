@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.9 - 2026-12-17
+
+Fixes asked for on r/SideProject after the 0.9.8 launch post. Tested on Windows 11 with Python 3.12 only (the full suite); not re-run on Linux or macOS.
+
+**Fixed**
+- **Setting a project up no longer trips the hook.** `cp -n <template> <file>` and `test -f <file> || cp <template> <file>` are let through when that is the whole command: copying a template onto a missing file shows nothing and overwrites nothing. Anything added to it (a second command, a pipe, a variable, a wildcard) is refused as before, and PowerShell is not included, because its `cp` replaces the file.
+- A plain `cp <template> <file>` is still refused, and now says why in its own words: it would replace a file that may hold your keys, and names the two allowed forms. Before, it gave the "anything you read goes into the chat log" reason, which did not fit a copy.
+- A sed or grep pattern with a dot and a star (for example reading variable names out of a template) is no longer taken for a wildcard into StuntKey's own folder. It was refused in any project kept directly under the home folder.
+- **A key your own program prints is now hidden too.** A test runner or dev server loads the project's `.env` by itself and can print a value in its output or in an error, without the agent ever opening the file. Values stored in the keychain or in a known key format were already masked; a value that lived only in the project's `.env` in no known format (a database password, say) was not. Now the output of a command is also checked against the values in the `.env` and `.env.<name>` files of the folder it ran in. Limits: that one folder only, and only variables whose name says key, token, secret, password, credential, auth or DSN, or a URL with a password in it, at least 8 characters long, so ordinary words are not blanked out.
+
 ## 0.9.8 - 2026-12-16
 
 Round 22, before-launch fixes (same 0.9.8), 2026-12-04 to 2026-12-16; first published 2026-12-16. Tested: the full suite on Linux with Python 3.10, 3.11, 3.12, 3.13 and 3.14 (no failures), and on Windows 11 with Python 3.10, 3.11, 3.12 and 3.14 (no failures; 154 POSIX-only tests are skipped there, and 8 symlink tests skip unless Windows Developer Mode is on). Also a clean install of the built wheel, the one-file `.pyz` (including a tampered unpacked copy), the Windows Credential Manager with real entries, the Windows permission window (opens in front, No is the default, times out to No) and a real zenity window on Linux (Enter answers No). macOS: the automated tests ran once on GitHub's Mac machines (commit a4117b3): Python 3.12 and 3.14 passed in full; 3.10 had errors that the later fixes aim at and that have NOT been re-run (GitHub's free minutes ran out). No person has tried the Mac permission window or keychain by hand.
@@ -44,12 +54,6 @@ Round 22, before-launch fixes (same 0.9.8), 2026-12-04 to 2026-12-16; first publ
 - Mistral and OpenRouter have no `proxy` route of their own (their SDKs read no address setting); use `--generic` or `--map`.
 - Not added, because no check address could be confirmed from the vendor's page: Slack, Exa, HubSpot, Shopify, Firebase, Supabase service-role key.
 - Still to check on a real machine: macOS (the keychain with quotes and backslashes, the permission window, `headless on`); a real kdialog window; Windows certificate store loading with a company root certificate; the whole `headless on` flow with a person clicking Yes. Checked and no longer open: the Windows Credential Manager with real entries, the Windows window (default No, closes itself to No), and real zenity (Enter answers No).
-
-**Since 0.9.8, not yet released (asked about on r/SideProject):**
-
-- **Setting a project up no longer trips the hook.** `cp -n <template> <file>` and `test -f <file> || cp <template> <file>` are let through when that is the whole command: copying a template onto a missing file shows nothing and overwrites nothing. Anything added to it (a second command, a pipe, a variable, a wildcard) is refused as before, and PowerShell is not included, because its `cp` replaces the file.
-- A plain `cp <template> <file>` is still refused, and now says why in its own words: it would replace a file that may hold your keys, and names the two allowed forms. Before, it gave the "anything you read goes into the chat log" reason, which did not fit a copy.
-- A sed or grep pattern with a dot and a star (for example reading variable names out of a template) is no longer taken for a wildcard into StuntKey's own folder. It was refused in any project kept directly under the home folder.
 
 Round 21 (same 0.9.8), 2026-12-01.
 
