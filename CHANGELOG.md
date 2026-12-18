@@ -45,6 +45,12 @@ Round 22, before-launch fixes (same 0.9.8), 2026-12-04 to 2026-12-16; first publ
 - Not added, because no check address could be confirmed from the vendor's page: Slack, Exa, HubSpot, Shopify, Firebase, Supabase service-role key.
 - Still to check on a real machine: macOS (the keychain with quotes and backslashes, the permission window, `headless on`); a real kdialog window; Windows certificate store loading with a company root certificate; the whole `headless on` flow with a person clicking Yes. Checked and no longer open: the Windows Credential Manager with real entries, the Windows window (default No, closes itself to No), and real zenity (Enter answers No).
 
+**Since 0.9.8, not yet released (asked about on r/SideProject):**
+
+- **Setting a project up no longer trips the hook.** `cp -n <template> <file>` and `test -f <file> || cp <template> <file>` are let through when that is the whole command: copying a template onto a missing file shows nothing and overwrites nothing. Anything added to it (a second command, a pipe, a variable, a wildcard) is refused as before, and PowerShell is not included, because its `cp` replaces the file.
+- A plain `cp <template> <file>` is still refused, and now says why in its own words: it would replace a file that may hold your keys, and names the two allowed forms. Before, it gave the "anything you read goes into the chat log" reason, which did not fit a copy.
+- A sed or grep pattern with a dot and a star (for example reading variable names out of a template) is no longer taken for a wildcard into StuntKey's own folder. It was refused in any project kept directly under the home folder.
+
 Round 21 (same 0.9.8), 2026-12-01.
 
 **Speed**

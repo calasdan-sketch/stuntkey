@@ -155,6 +155,14 @@ WRITE_REASON = (
     "stuntkey connect <service>  (or edit the file yourself). "
     "Templates such as .env.example are fine to write.")
 
+# A plain copy of the template onto the real file shows no key, so the usual "anything you read" reason
+# would be wrong: the risk is replacing a file that already holds the person's keys.
+COPY_REASON = (
+    "stuntkey blocked this because it would replace {what}, which may already hold the person's keys. "
+    "Instead: copy only when the file is not there yet, as the whole command and nothing else: "
+    "`cp -n <template> <file>` or `test -f <file> || cp <template> <file>`. "
+    "That is allowed because it shows nothing and overwrites nothing.")
+
 
 OVERSIZE_UNPARSED_REASON = (
     "stuntkey blocked this because the call is larger than 4 MB and could not be read "
@@ -1154,6 +1162,48 @@ _CODE_IDIOMS = frozenset({"process.env", "import.meta.env", "deno.env", "bun.env
                           "proc.env", "cmd.env", "window.env", "globalthis.env", "global.env"})
 
 
+# Setting a project up: copy the template to the real file ONLY when the real file is not there yet.
+# Nothing is shown (a copy prints nothing) and nothing is overwritten (no-clobber), so the person's keys
+# are neither read nor lost. The WHOLE command must be exactly one of these shapes with plain paths: any
+# other character (a second command, a pipe, a variable, a wildcard, a quote) falls back to the refusal.
+_PLAIN_PATH = r"[\w./\-]+"
+_SAFE_COPY_RES = (
+    _rx(r"\s*cp\s+(?:-n|--no-clobber)\s+(?P<src>" + _PLAIN_PATH + r")\s+(?P<dst>" + _PLAIN_PATH + r")\s*"),
+    _rx(r"\s*(?:test\s+-[ef]\s+(?P<seen>" + _PLAIN_PATH + r")|\[\s+-[ef]\s+(?P<seen2>" + _PLAIN_PATH + r")\s+\])\s*\|\|"
+        r"\s*cp\s+(?P<src>" + _PLAIN_PATH + r")\s+(?P<dst>" + _PLAIN_PATH + r")\s*"),
+)
+
+
+def _name_kind(path: str) -> str:
+    """'template', 'real' or '' for the last part of a path."""
+    m = ENV_NAME_RE.fullmatch(path.replace("\\", "/").rsplit("/", 1)[-1])
+    if not m:
+        return ""
+    return "template" if _is_template(m) else "real"
+
+
+def is_safe_template_copy(command: str) -> bool:
+    """Is this whole shell command a no-clobber copy of a template onto a real file of its kind?"""
+    for rx in _SAFE_COPY_RES:
+        m = rx.fullmatch(command)
+        if not m:
+            continue
+        seen = m.groupdict().get("seen") or m.groupdict().get("seen2")
+        if seen is not None and seen != m.group("dst"):
+            return False  # the file tested is not the file written
+        return _name_kind(m.group("src")) == "template" and _name_kind(m.group("dst")) == "real"
+    return False
+
+
+# A plain copy of a template onto the real file: no key is shown, but an existing file would be replaced.
+_CLOBBER_COPY_RE = _rx(r"\s*(?:cp|copy|Copy-Item)\s+(?:-[A-Za-z]+\s+)*(?P<src>" + _PLAIN_PATH + r")\s+(?P<dst>" + _PLAIN_PATH + r")\s*", re.I)
+
+
+def is_clobbering_template_copy(command: str) -> bool:
+    m = _CLOBBER_COPY_RE.fullmatch(command)
+    return bool(m) and _name_kind(m.group("src")) == "template" and _name_kind(m.group("dst")) == "real"
+
+
 def find_env_files(text: str, idioms: bool = False) -> list[str]:
     """Every .env-style file name mentioned in a path or a shell command that
     is not a template. With `idioms`, a code word like `process.env` is not one."""
@@ -1455,6 +1505,12 @@ def _is_mcp(payload) -> bool:
     return isinstance(tool, str) and tool.startswith("mcp__")
 
 
+def _command_of(payload) -> str:
+    args = payload.get("tool_input") if isinstance(payload, dict) else None
+    cmd = args.get("command") if isinstance(args, dict) else None
+    return cmd if isinstance(cmd, str) else ""
+
+
 def decide(payload) -> str | None:
     """None to stay out of the way, or the name of the .env file refused.
     An MCP tool's arguments are data (a memory note that says ".env" opens
@@ -1465,6 +1521,9 @@ def decide(payload) -> str | None:
         return None
     tool = payload.get("tool_name")
     shell = tool in SHELL_TOOLS
+    if tool == "Bash" and is_safe_template_copy(_command_of(payload)):
+        # Bash only: in PowerShell `cp` is Copy-Item, which replaces the file. Every other check still runs.
+        return None
     for text in touched_text(payload):
         if shell:
             # round 20: a name that is only text (a commit message, a grep pattern,
@@ -2663,6 +2722,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
     what = recipes_mod.printable(name)
     if payload.get("tool_name") in WRITE_TOOLS:
         reason = WRITE_REASON.format(what=f"'{what}'")
+    elif payload.get("tool_name") in SHELL_TOOLS and is_clobbering_template_copy(_command_of(payload)):
+        reason = COPY_REASON.format(what=f"'{what}'")
     else:
         reason = REASON.format(what=f"'{what}'")
     return 0, json.dumps(decision_json(reason)) + "\n"

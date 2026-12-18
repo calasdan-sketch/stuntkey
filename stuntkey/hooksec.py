@@ -735,7 +735,16 @@ def store_access(res: str, cwd: str, home: str, bash: bool = False) -> str | Non
             # a glob that could match into the store from the home folder
             if c != w and re.search(r"[*?\[]", w):
                 tail = w[len(c):]
-                base = os.path.dirname(real) if not c.endswith("/") else real
+                # The folder a wildcard is expanded in is the folder part of the text before it. A word
+                # that is only a dot before the wildcard (a sed or grep pattern, "any characters") expands
+                # in the CURRENT folder. Taking the parent of the resolved path got that wrong: a lone dot
+                # resolves to the current folder, whose parent is the home folder for every project kept
+                # directly under it, so such a pattern was refused there as if it reached the store.
+                # Only that one case changes: every other word keeps the rule it had.
+                if c.endswith("/") or c == ".":
+                    base = real
+                else:
+                    base = os.path.dirname(real)
                 try:
                     # the whole first part of the name: `lab*/x` is the pattern `lab*`, not `*`
                     # (before, `lab*/*imeout*` from the home folder was read as `*` and refused)

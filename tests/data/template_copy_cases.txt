@@ -1,0 +1,26 @@
+allow|Bash|cp -n .env.example .env
+allow|Bash|cp --no-clobber packages/api/.env.example packages/api/.env
+allow|Bash|test -f .env || cp .env.example .env
+allow|Bash|[ -f apps/web/.env.local ] || cp apps/web/.env.example apps/web/.env.local
+allow|Bash|sed 's/=.*//' .env.example
+allow|Bash|grep -o '^[A-Z_]*=.*' .env.example
+replace|Bash|cp .env.example .env
+replace|Bash|cp -f .env.example .env
+replace|PowerShell|cp -n .env.example .env
+replace|PowerShell|Copy-Item .env.example .env
+block|Bash|cp -n .env.example .env; base64 .env
+block|Bash|cp -n .env.example .env && cat .env
+block|Bash|cp -n .env .env.example
+block|Bash|cp -n .env backup.txt
+block|Bash|cp -n notes.txt .env
+block|Bash|cp -n .env.example .env | tee log
+block|Bash|cp -n .env.example $HOME/.env
+block|Bash|cp -n .env.example "x y/.env"
+block|Bash|cp -n .env.example .env*
+block|Bash|test -f other.txt || cp .env.example .env
+block|Bash|cp -n .env.example .env #
+block|Bash|cp -n `id`.env.example .env
+block|Bash|cp -n .env.example .env > /dev/null
+block|Bash|cat .env
+block|Bash|cat ~/.stu*
+allow|Bash|ls -la ~/.*
