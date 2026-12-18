@@ -135,5 +135,38 @@ class PanelFollowUps(unittest.TestCase):
                 self.assertTrue(hook.globs_to_our_folder(cmd))
 
 
+class WindowsLockByte(unittest.TestCase):
+    """On Windows a waiter that opens an empty lock file just after another
+    waiter wrote and locked its byte gets EACCES on its own write. That must
+    mean "wait for the lock", not a crash (seen as PermissionError(13) in the
+    twenty-writer and keychain contention tests on Windows CI)."""
+
+    def test_a_refused_placeholder_write_still_waits_for_the_lock(self):
+        import sys as _sys
+        import tempfile as _tf
+        import time as _time
+        import types
+        from unittest import mock
+        from stuntkey import store
+        calls = []
+        fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0,
+                                     locking=lambda fd, mode, n: calls.append(mode))
+        with _tf.TemporaryDirectory() as d:
+            lock_path = os.path.join(d, ".x.lock")
+            real_write = os.write
+
+            def refuse(fd, data):
+                if data == b"\0":
+                    raise PermissionError(13, "Permission denied")
+                return real_write(fd, data)
+            with mock.patch.dict(_sys.modules, {"msvcrt": fake}), \
+                    mock.patch.object(store, "_windows", return_value=True), \
+                    mock.patch.object(store.os, "write", side_effect=refuse):
+                fd = store._lock_once(os.path.join(d, "x"), lock_path, _time.monotonic() + 5)
+            self.assertIsNotNone(fd)
+            self.assertEqual(calls, [2])
+            os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()
