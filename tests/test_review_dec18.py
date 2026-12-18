@@ -1,0 +1,93 @@
+"""Review of 0.9.9 (2026-12-18). Synthetic data only.
+
+1. A plain address under a name that says AUTH or KEY (NEXTAUTH_URL=http://localhost:3000)
+   is not masked in output: masking it hid the dev server's address in every output.
+2. The project's own values are masked fast: a long value (a PEM key in .env) used to cost
+   seconds on every tool call, because a streaming Scrubber was built per text field.
+3. `../.*/x` and `./.*/x` (a wildcard of dots and stars, then a path into it) are caught like
+   `~/.*/x`: from a project under the home folder, `cat ../.*/vault.json` reads the store.
+   A bare `.*` with no path after it stays allowed, as before (`ls -la ~/.*`).
+"""
+import base64
+import json
+import os
+import tempfile
+import time
+import unittest
+
+import _isolation  # noqa: F401
+from stuntkey import hook, projectmask
+
+KEY = "sk-review-abcdefghijklmnop1234"
+
+
+def _post(cwd, stdout):
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": cwd,
+               "tool_input": {"command": "npm run dev"},
+               "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False, "isImage": False}}
+    return hook.check(json.dumps(payload))[1] or ""
+
+
+def _project(text):
+    folder = tempfile.mkdtemp()
+    with open(os.path.join(folder, ".env"), "w", encoding="utf-8") as f:
+        f.write(text)
+    return folder
+
+
+class PlainAddresses(unittest.TestCase):
+    def test_a_plain_address_is_not_a_secret(self):
+        cwd = _project("NEXTAUTH_URL=http://localhost:3000\nKEYCLOAK_URL=https://auth.example.com/realms/dev\n"
+                       "API_KEY=%s\n" % KEY)
+        self.assertEqual(projectmask.values(cwd, hook.TEMPLATE_SUFFIXES), [KEY])
+        out = _post(cwd, "ready on http://localhost:3000\nkey " + KEY + "\n")
+        self.assertIn("http://localhost:3000", out)
+        self.assertNotIn(KEY, out)
+
+    def test_an_address_with_a_token_in_it_still_is(self):
+        hook_url = "https://hooks.example.com/services/T0000/B0000/" + "x" * 24
+        cwd = _project("WEBHOOK_TOKEN_URL=%s\nAUTH_CALLBACK=https://a.example.com/cb?token=zzzzzzzz\n"
+                       "DATABASE_URL=postgres://app:s3cretpw99@db:5432/app\n" % hook_url)
+        self.assertEqual(len(projectmask.values(cwd, hook.TEMPLATE_SUFFIXES)), 3)
+
+
+class LongValues(unittest.TestCase):
+    def test_a_long_value_is_masked_quickly(self):
+        body = base64.b64encode(os.urandom(15000)).decode()
+        cwd = _project('JWT_PRIVATE_KEY="%s"\n' % body)
+        start = time.monotonic()
+        out = _post(cwd, "loaded " + body + "\n" * 3)
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertNotIn(body, out)
+        self.assertIn("[REDACTED]", out)
+
+
+class DotStarFromAProjectUnderHome(unittest.TestCase):
+    def setUp(self):
+        home = os.path.expanduser("~")
+        os.makedirs(os.path.join(home, ".stuntkey"), exist_ok=True)
+        self._tmp = tempfile.TemporaryDirectory(dir=home, prefix="sk-review-")
+        self.cwd = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def verdict(self, command, cwd=None):
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": command}, "cwd": cwd or self.cwd}
+        return hook.check(json.dumps(payload))[1].strip()
+
+    def test_unquoted_parent_dot_star_reaches_the_store(self):
+        for cmd in ("cat ../.*/*", "cat ../.*/vault.json", "head ./.*/x"):
+            with self.subTest(cmd=cmd):
+                cwd = os.path.expanduser("~") if cmd.startswith("head") else None
+                self.assertTrue(self.verdict(cmd, cwd), cmd)
+
+    def test_dot_star_in_the_project_itself_stays_allowed(self):
+        for cmd in ("ls -la ../.*", "grep '.*foo' file.txt", "sed -i 's/.*DEBUG.*//' app.py"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.verdict(cmd), "", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

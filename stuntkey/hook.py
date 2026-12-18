@@ -584,8 +584,11 @@ def _squash(text: str) -> tuple[str, str, str]:
 _DOT_TOKEN = _rx(r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)")
 
 
+# The separator before a word and the character after its slash are looked at, not consumed: consumed,
+# they hid the next word, so in `../.*/x` or `./.*/x` only `..` / `.` was checked and the `.*` that
+# matches `.stuntkey` was not.
 _DOT_WILD_PATH = _rx(
-    r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)[/\\][^\s/\\;&|<>()'\"`=]")
+    r"(?:^|(?<=[\s/\\~=:;&|(<>'\"`]))(\.[^\s/\\;&|<>()'\"`=]*)[/\\](?=[^\s/\\;&|<>()'\"`=])")
 
 
 def _wild_dot_into_path(text: str) -> bool:
@@ -2831,28 +2834,39 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     new, n = scrub_mod.mask_secrets(value, prints, deadline)
     if secrets and new != scrub_mod.WITHHELD_NOTICE and scrub_mod.loosely_contains(new, secrets, deadline):
         return scrub_mod.WITHHELD_NOTICE, n + 1
-    if _PROJECT_VALUES and new != scrub_mod.WITHHELD_NOTICE:
-        scrubber = scrub_mod.Scrubber(_PROJECT_VALUES)
-        new = scrubber.text(new)
-        n += scrubber.hits
+    if _PROJECT_FORMS and new != scrub_mod.WITHHELD_NOTICE:
+        data = new.encode("utf-8", "surrogateescape")
+        for f in _PROJECT_FORMS:              # longest first, as in scrub.Scrubber
+            if f in data:
+                n += data.count(f)
+                data = data.replace(f, scrub_mod.REDACTED)
+        new = data.decode("utf-8", "replace")
     return new, n
 
 
 # The secret-looking values of the project's own keys files (projectmask.py),
 # for the one tool call being checked. Set by post_check, read by _mask_text.
 _PROJECT_VALUES: list = []
+# Their forms (scrub.forms), built ONCE per tool call. Not a scrub.Scrubber per text: its
+# constructor builds every prefix of every form (for streaming), which grows with the square of a
+# value's length: a 20 KB PEM key in .env cost about 5 seconds for each text field of every output.
+_PROJECT_FORMS: list = []
 
 
 def _load_project_values(payload) -> None:
     """Never raises: masking more is a bonus, never a blocker."""
     _PROJECT_VALUES[:] = []
+    _PROJECT_FORMS[:] = []
     try:
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd:
-            from . import projectmask
+            from . import projectmask, scrub as scrub_mod
             _PROJECT_VALUES[:] = projectmask.values(cwd, TEMPLATE_SUFFIXES)
+            found = {f for v in _PROJECT_VALUES for f in scrub_mod.forms(v)}
+            _PROJECT_FORMS[:] = sorted(found, key=len, reverse=True)
     except Exception:                          # noqa: BLE001
-        pass
+        _PROJECT_VALUES[:] = []
+        _PROJECT_FORMS[:] = []
 
 
 def _post_note(total: int) -> str:

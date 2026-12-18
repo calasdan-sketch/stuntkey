@@ -24,6 +24,11 @@ VALUE_MIN = 8
 NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|PWD", re.I)
 URL_RE = re.compile(r"://[^/\s:@]*:[^/\s@]+@")
 FILE_RE = re.compile(r"\A\.env(?:\.([\w-]+))?\Z", re.I)
+# An address with no password, no query and no long path piece (NEXTAUTH_URL=http://localhost:3000,
+# KEYCLOAK_URL=https://auth.example.com/realms/dev) is no secret, though its NAME says AUTH or KEY:
+# masking it would hide every dev-server address in the output. A long path piece (a webhook's token)
+# or a query string still counts as secret.
+PLAIN_URL_RE = re.compile(r"\A[a-z][a-z0-9+.-]*://[\w.\-]+(?::\d+)?(?:/[\w.\-]{0,19})*/?\Z", re.I)
 
 
 def values(cwd: str, templates=frozenset()) -> list[str]:
@@ -45,6 +50,8 @@ def values(cwd: str, templates=frozenset()) -> list[str]:
         except Exception:                      # noqa: BLE001
             continue
         for var, value in found.items():
+            if PLAIN_URL_RE.match(value):
+                continue
             if len(value) >= VALUE_MIN and value not in out and (
                     NAME_RE.search(var) or URL_RE.search(value)):
                 out.append(value)
