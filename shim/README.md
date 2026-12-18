@@ -1,6 +1,6 @@
 # safeeasyapi has moved to stuntkey
 
-This package was renamed twice: safeeasyapi, then oathkey, now stuntkey. It only installs `stuntkey` and prints where to go.
+This package was renamed to stuntkey. It only installs `stuntkey` and prints where to go.
 
 ```
 pipx install stuntkey

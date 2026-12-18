@@ -248,7 +248,6 @@ the key is: [REDACTED]
 - The key sits in your computer's own keychain. When your AI needs an API, it asks stuntkey to make the call, and stuntkey adds the key itself.
 - Replies are scrubbed of the key (best effort). In a brokered call, anything other than a read (GET) waits for your click. Every call is logged.
 - Plain Python, no extra packages. No account, no server, no cloud.
-- Formerly OathKey (and before that SafeEasyAPI).
 - Home page and docs: https://calasautomations.com/devtools/stuntkey/
 
 ![Recording of a terminal running stuntkey list, selftest and audit show. The output is real; the demo does not show saving a key.](https://raw.githubusercontent.com/calasdan-sketch/stuntkey/main/docs/demo.svg)
