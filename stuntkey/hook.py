@@ -588,13 +588,24 @@ _DOT_TOKEN = _rx(r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)")
 # they hid the next word, so in `../.*/x` or `./.*/x` only `..` / `.` was checked and the `.*` that
 # matches `.stuntkey` was not.
 _DOT_WILD_PATH = _rx(
-    r"(?:^|(?<=[\s/\\~=:;&|(<>'\"`]))(\.[^\s/\\;&|<>()'\"`=]*)[/\\](?=[^\s/\\;&|<>()'\"`=])")
+    r"(?:^|(?<=[\s/\\~=:;&|(<>'\"`{,]))(\.[^\s/\\;&|<>()'\"`=,{}]*)[/\\](?=[^\s/\\;&|<>()'\"`=])")
+
+# Patterns that only LEAVE hidden folders out (`find . -not -path './.*/*'`, `tar --exclude='./.*/*'`,
+# `rg -g '!./.*/*'`) read nothing from them, so they are dropped before the check above. Only a quoted,
+# `=`-joined or `!`-led pattern is dropped: the shell never expands those, so `cat -- ! -path ~/.*/x`
+# is still caught. A bare `-path X` is kept: `find . -path './.*/*' -exec cat {} +` would read them.
+_EXCLUDE_ARG = _rx(
+    r"(?:-not|!)\s+-(?:i?path|i?wholename)\s+(['\"])[^'\"]*\1"
+    r"|--exclude(?:-dir)?=(['\"]?)[^\s'\"]*\2"
+    r"|--exclude(?:-dir)?\s+(['\"])[^'\"]*\3"
+    r"|(?:-g|--glob|--iglob)(?:=|\s+)(['\"]?)![^\s'\"]*\4")
 
 
 def _wild_dot_into_path(text: str) -> bool:
     """A word of only dots and wildcards that could be `.stuntkey`, followed by
     a path into it: `~/.*/x`, `~/.???????/keys/*`, `~\\.*\\http.token`. A bare
     `.*` (no path after it) is left alone so `ls -a` and `ls .*` still work."""
+    text = _EXCLUDE_ARG.sub(" ", text)
     for word in _DOT_WILD_PATH.findall(text):
         if not re.search(r"[*?\[]", word):
             continue

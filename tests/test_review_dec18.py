@@ -91,3 +91,56 @@ class DotStarFromAProjectUnderHome(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- expert panel follow-ups (Dec 18) ---------------------------------------
+
+import pytest as _pytest
+from stuntkey import hook as _hook, projectmask as _pm
+
+
+def _plain(var, value):
+    return bool(_pm.PLAIN_URL_RE.match(value)) and not _pm.STRONG_NAME_RE.search(var)
+
+
+@_pytest.mark.parametrize("var,value", [
+    ("NEXTAUTH_URL", "http://localhost:3000"),
+    ("KEYCLOAK_URL", "https://auth.example.com/realms/dev"),
+    ("API_KEY_URL", "http://127.0.0.1:8080/api/v1"),
+])
+def test_plain_dev_urls_stay_visible(var, value):
+    assert _plain(var, value)
+
+
+@_pytest.mark.parametrize("var,value", [
+    ("API_KEY", "https://sk-live-abcdefghijklmnop0123456789.example.com"),
+    ("ZAPIER_HOOK_URL", "https://hooks.zapier.com/hooks/catch/1234567/abcde12/"),
+    ("API_KEY_URL", "https://hooks.zapier.com/hooks/catch/1234567/abcde12/"),
+    ("AUTH_URL", "https://x.io/AbCd1234EfGh5678Ij/KlMn9012OpQr3456St/"),
+    ("SLACK_TOKEN_URL", "https://example.com/a"),
+    ("DATABASE_DSN", "postgres://db.local:5432/app"),
+])
+def test_secret_looking_urls_are_still_masked(var, value):
+    assert not _plain(var, value)
+
+
+@_pytest.mark.parametrize("cmd", [
+    "find . -not -path './.*/*'",
+    "find . ! -path \"./.*/*\" -name '*.py'",
+    "tar --exclude='./.*/*' -czf a.tgz .",
+    "tar --exclude './.*/*' -czf a.tgz .",
+    "rg -g '!./.*/*' foo",
+])
+def test_excluding_hidden_folders_is_allowed(cmd):
+    assert not _hook.globs_to_our_folder(cmd)
+
+
+@_pytest.mark.parametrize("cmd", [
+    "find . -path './.*/*' -exec cat {} +",
+    "cat {/dev/null,.*/keys}",
+    "cat -- ! -path ~/.*/keys/x",
+    "cat -- --exclude ~/.*/keys/x",
+    "find . -not -path './.*/*' ; cat ~/.*/keys/x",
+])
+def test_reading_hidden_folders_is_still_caught(cmd):
+    assert _hook.globs_to_our_folder(cmd)
