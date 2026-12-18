@@ -2850,7 +2850,7 @@ def _load_project_values(payload) -> None:
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd:
             from . import projectmask
-            _PROJECT_VALUES[:] = projectmask.values(cwd)
+            _PROJECT_VALUES[:] = projectmask.values(cwd, TEMPLATE_SUFFIXES)
     except Exception:                          # noqa: BLE001
         pass
 

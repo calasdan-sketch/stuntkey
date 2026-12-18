@@ -26,9 +26,10 @@ URL_RE = re.compile(r"://[^/\s:@]*:[^/\s@]+@")
 FILE_RE = re.compile(r"\A\.env(?:\.([\w-]+))?\Z", re.I)
 
 
-def values(cwd: str) -> list[str]:
-    """Never raises: a file that cannot be read adds nothing."""
-    from . import hook, store
+def values(cwd: str, templates=frozenset()) -> list[str]:
+    """Never raises: a file that cannot be read adds nothing. `templates`:
+    the name endings that mark a template (the hook's TEMPLATE_SUFFIXES)."""
+    from . import store
     out: list[str] = []
     try:
         names = sorted(n for n in os.listdir(cwd) if FILE_RE.match(n))
@@ -38,7 +39,7 @@ def values(cwd: str) -> list[str]:
         suffix = (FILE_RE.match(name).group(1) or "").lower()
         path = os.path.join(cwd, name)
         try:
-            if suffix in hook.TEMPLATE_SUFFIXES or os.path.getsize(path) > FILE_BYTES:
+            if suffix in templates or os.path.getsize(path) > FILE_BYTES:
                 continue
             found = store.load_env(path)
         except Exception:                      # noqa: BLE001

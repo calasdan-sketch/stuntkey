@@ -31,11 +31,11 @@ class ProjectValues(unittest.TestCase):
     def test_secret_names_and_password_urls_are_picked(self):
         cwd = _project(["DB_PASSWORD=" + ODD, "DATABASE_URL=" + URL,
                         "NODE_ENV=development", "API_KEY=short", "PORT=3000"])
-        self.assertEqual(sorted(projectmask.values(cwd)), sorted([ODD, URL]))
+        self.assertEqual(sorted(projectmask.values(cwd, hook.TEMPLATE_SUFFIXES)), sorted([ODD, URL]))
 
     def test_templates_and_missing_folders_add_nothing(self):
         cwd = _project(["DB_PASSWORD=" + ODD], name=KEYS_FILE + ".example")
-        self.assertEqual(projectmask.values(cwd), [])
+        self.assertEqual(projectmask.values(cwd, hook.TEMPLATE_SUFFIXES), [])
         self.assertEqual(projectmask.values(os.path.join(cwd, "nope")), [])
 
 
