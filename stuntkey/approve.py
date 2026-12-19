@@ -121,7 +121,7 @@ def _too_long(summary: str) -> bool:
          "so the answer is no. Nothing was done. Ask for a shorter request." % (len(str(summary)), MAX_SHOWN))
     return True
 
-def _window_env(msg: str) -> dict:
+def _window_env(msg: str, seconds: int | None = None) -> dict:
     """The environment the pop-up helper runs with: a fixed, minimal one (the
     same as dialog.py's), never the caller's, so a PATH, LD_PRELOAD or
     PYTHON* variable an AI-tool config set cannot reach the helper."""
@@ -129,11 +129,36 @@ def _window_env(msg: str) -> dict:
         root = _system_root()
         return {"SystemRoot": root, "windir": root,
                 "PATH": os.path.join(root, "System32"), "SEA_MSG": msg,
-                "SEA_LOGO": LOGO, "SEA_SECS": str(timeout_seconds())}
+                "SEA_LOGO": LOGO, "SEA_SECS": str(int(seconds or timeout_seconds()))}
     return dict(safeexec.env(), SEA_MSG=msg)
 
 
+def branded_window(msg: str, seconds: int | None = None) -> bool | None:
+    """Windows: show the Calas-branded window. True for Yes, False for a real No
+    (exit 1 and silence), None when the window could not be shown or broke: that
+    must never look like the person's No. Raises subprocess.TimeoutExpired when
+    nobody answers in `seconds`. dialog.py shows its questions through this too,
+    so every stuntkey window looks the same."""
+    seconds = int(seconds or timeout_seconds())
+    ps = _tool(os.path.join(_system_root(), "System32", "WindowsPowerShell",
+                            "v1.0", "powershell.exe"))
+    if not ps:
+        return None
+    cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", WIN_SCRIPT]
+    # 0x08000000 = CREATE_NO_WINDOW: no black console beside the window when the
+    # caller has no console of its own (an MCP server started by an AI app)
+    done = subprocess.run(cmd, env=_window_env(msg, seconds), timeout=seconds,
+                          capture_output=True, creationflags=0x08000000)
+    if done.returncode not in (0, 1) or (done.returncode == 1 and (done.stderr or b"").strip()):
+        _say("the permission window could not be shown (exit %d), so nothing was "
+             "approved. Nothing was done." % done.returncode)
+        return None
+    return done.returncode == 0
+
+
 # The crescent drawn in the window: stuntkey's own packaged file, never a path a caller gives.
+# One fixed title on every platform, so the person learns one name for the real window.
+TITLE = "StuntKey by Calas Automations - permission needed"
 LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "calas-crescent-white.png")
 
 # The Windows pop-up: a Calas-branded window (blue header, crescent, fixed title) so the person
@@ -148,7 +173,7 @@ WIN_SCRIPT = (
     "[System.Windows.Forms.Application]::EnableVisualStyles(); "
     "$blue=[System.Drawing.Color]::FromArgb(21,95,135); $gold=[System.Drawing.Color]::FromArgb(240,193,113); "
     "$ink=[System.Drawing.Color]::FromArgb(18,33,44); $white=[System.Drawing.Color]::White; "
-    "$f=New-Object System.Windows.Forms.Form; $f.Text='StuntKey by Calas Automations - permission needed'; "
+    "$f=New-Object System.Windows.Forms.Form; $f.Text='" + TITLE + "'; "
     "$f.TopMost=$true; $f.ShowInTaskbar=$true; $f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; "
     "$f.MaximizeBox=$false; $f.MinimizeBox=$false; $f.BackColor=$white; $f.ForeColor=$ink; "
     "$f.Font=New-Object System.Drawing.Font('Segoe UI',10); "
@@ -249,19 +274,7 @@ def dialog(summary: str) -> bool | None:
     env = _window_env(msg)
     try:
         if os.name == "nt":
-            ps = _tool(os.path.join(_system_root(), "System32", "WindowsPowerShell",
-                                    "v1.0", "powershell.exe"))
-            if not ps:
-                return None
-            cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", WIN_SCRIPT]
-            done = subprocess.run(cmd, env=env, timeout=timeout_seconds(), capture_output=True)
-            # A real No is exit 1 and silence. Anything else means the window broke, which
-            # must not look like the person's No: say so and let the caller fall back.
-            if done.returncode not in (0, 1) or (done.returncode == 1 and (done.stderr or b"").strip()):
-                _say("the permission window could not be shown (exit %d), so nothing was "
-                     "approved. Nothing was done." % done.returncode)
-                return None
-            return done.returncode == 0
+            return branded_window(msg)
         if sys.platform == "darwin":
             osa = _tool("/usr/bin/osascript")
             if not osa:
@@ -269,7 +282,7 @@ def dialog(summary: str) -> bool | None:
             r = subprocess.run(
                 [osa, "-e",
                  'display dialog (system attribute "SEA_MSG") with title '
-                 '"stuntkey - permission needed" buttons {"No","Yes"} '
+                 '"' + TITLE + '" buttons {"No","Yes"} '
                  'default button "No" with icon caution'],
                 env=env, timeout=timeout_seconds(), capture_output=True, text=True)
             return r.returncode == 0 and "button returned:Yes" in r.stdout
@@ -299,9 +312,9 @@ def linux_window_commands(msg: str) -> list:
     gets --default-cancel, and kdialog's --warningyesno has No as its default
     button (its plain --yesno has Yes)."""
     return [("zenity", ["--question", "--no-markup", "--default-cancel",
-                        "--title=stuntkey", "--text=" + msg]),
+                        "--title=" + TITLE, "--text=" + msg]),
             ("kdialog", ["--warningyesno", "<qt>" + _no_markup(msg) + "</qt>",
-                         "--title", "stuntkey"])]
+                         "--title", TITLE])]
 
 
 def _no_markup(msg: str) -> str:

@@ -426,6 +426,31 @@ class ApproveSpoofing(unittest.TestCase):
                 self.assertIs(approve.ask_person("ok"), False)     # still never a yes
             self.assertIn("could not be shown", err.getvalue())
 
+    @unittest.skipUnless(os.name == "nt", "the Windows pop-up")
+    def test_capture_and_panic_questions_use_the_same_branded_window(self):
+        from stuntkey import dialog
+        plain_box = []
+
+        def fallback(title, message, seconds=0):
+            plain_box.append(message)
+            return False
+
+        def expired(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        def broke(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 3, b"", b"")
+        with mock.patch.object(dialog, "_message_box", fallback), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            for run, want in ((_Recorder(0), True), (_Recorder(1), False), (expired, None)):
+                with mock.patch.object(approve.subprocess, "run", run):
+                    self.assertIs(dialog._branded_box("t", "m", 5), want)
+            self.assertEqual(plain_box, [])                        # the branded window answered each time
+            with mock.patch.object(approve.subprocess, "run", broke):
+                self.assertIs(dialog._branded_box("t", "m", 5), False)
+            self.assertEqual(plain_box, ["m"])                     # a broken window falls back to the plain box
+        self.assertIs(dialog.confirm.__kwdefaults__ or dialog.confirm.__defaults__[-1], dialog._branded_box)
+
     @unittest.skipUnless(os.name == "nt", "PowerShell parser")
     def test_the_windows_script_is_valid_powershell(self):
         # the parser reads the text; nothing in it is run and no window can open
