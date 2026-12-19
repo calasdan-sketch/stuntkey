@@ -10,6 +10,7 @@ under test.
 import base64
 import codecs
 import gzip
+import io
 import json
 import os
 import subprocess
@@ -389,15 +390,20 @@ class ApproveSpoofing(unittest.TestCase):
         (cmd, kw), = rec.calls
         script = cmd[-1]
         self.assertIn("TopMost=$true", script)
-        self.assertIn("MessageBox]::Show($o,$env:SEA_MSG", script)
-        self.assertIn("'YesNo','Warning','Button2'", script)       # No is the default button
-        self.assertIn("stuntkey - permission needed", script)      # fixed title
+        self.assertIn("$m.Text=$env:SEA_MSG", script)              # the text comes from the environment, as plain text
+        self.assertIn("$f.AcceptButton=$no; $f.CancelButton=$no; $f.ActiveControl=$no", script)   # No is the default
+        self.assertIn("$y.Enabled=$false", script)                 # Yes cannot take a click already on its way
+        self.assertEqual(script.count("UseMnemonic=$false"), script.count("Forms.Label") + script.count("Forms.Button"))
+        self.assertIn("'StuntKey by Calas Automations - permission needed'", script)      # fixed title
         shown = kw["env"]["SEA_MSG"]
         self.assertIn("<U+0456>", shown)
         self.assertIn("<U+202E>", shown)
         self.assertTrue(shown.endswith("\n\nAllow this?"))
         self.assertNotIn(text, shown)                              # not the raw text with its tricks
-        self.assertEqual(set(kw["env"]), {"SystemRoot", "windir", "PATH", "SEA_MSG"})
+        self.assertEqual(set(kw["env"]), {"SystemRoot", "windir", "PATH", "SEA_MSG", "SEA_LOGO", "SEA_SECS"})
+        self.assertTrue(os.path.isfile(kw["env"]["SEA_LOGO"]))     # stuntkey's own packaged crescent
+        self.assertEqual(os.path.dirname(os.path.dirname(kw["env"]["SEA_LOGO"])), os.path.dirname(approve.__file__))
+        self.assertTrue(kw["env"]["SEA_SECS"].isdigit())
 
     @unittest.skipUnless(os.name == "nt", "the Windows pop-up")
     def test_yes_is_only_an_exit_status_of_zero(self):
@@ -406,6 +412,19 @@ class ApproveSpoofing(unittest.TestCase):
         approve._shown.clear()
         with mock.patch.object(approve, "subprocess", _fake_subprocess(_Recorder(1))):
             self.assertIs(approve.dialog("ok"), False)
+
+    @unittest.skipUnless(os.name == "nt", "the Windows pop-up")
+    def test_a_window_that_broke_is_not_taken_for_the_persons_no(self):
+        def broke(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Exception calling ShowDialog")
+        for run in (broke, _Recorder(3)):
+            approve._shown.clear()
+            with mock.patch.object(approve, "subprocess", _fake_subprocess(run)), \
+                    mock.patch.object(approve, "console", lambda s: False), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertIsNone(approve.dialog("ok"))
+                self.assertIs(approve.ask_person("ok"), False)     # still never a yes
+            self.assertIn("could not be shown", err.getvalue())
 
     @unittest.skipUnless(os.name == "nt", "PowerShell parser")
     def test_the_windows_script_is_valid_powershell(self):

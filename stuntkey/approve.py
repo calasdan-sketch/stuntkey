@@ -128,21 +128,77 @@ def _window_env(msg: str) -> dict:
     if os.name == "nt":
         root = _system_root()
         return {"SystemRoot": root, "windir": root,
-                "PATH": os.path.join(root, "System32"), "SEA_MSG": msg}
+                "PATH": os.path.join(root, "System32"), "SEA_MSG": msg,
+                "SEA_LOGO": LOGO, "SEA_SECS": str(timeout_seconds())}
     return dict(safeexec.env(), SEA_MSG=msg)
 
 
-# The Windows pop-up. The message box is OWNED by an invisible always-on-top form, so it
-# opens in front of every other window (a program cannot hide it behind its own window and
-# wait for a stray click), "No" is the default button, and the title is fixed text.
+# The crescent drawn in the window: stuntkey's own packaged file, never a path a caller gives.
+LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "calas-crescent-white.png")
+
+# The Windows pop-up: a Calas-branded window (blue header, crescent, fixed title) so the person
+# can tell at a glance who is asking. The look is NOT proof: any program can draw a blue window.
+# What protects the person is unchanged: always on top (a program cannot hide it behind its own
+# window and wait for a stray click), "No" is the default for Enter, Esc and the close button,
+# no key press means Yes, the text is shown as plain text, and the title is fixed. New: it takes
+# the focus, has a taskbar button and plays the system sound so it is not missed, and Yes cannot
+# be clicked for the first 0.8 seconds (a click already on its way cannot land on it).
 WIN_SCRIPT = (
-    "Add-Type -AssemblyName System.Windows.Forms; "
-    "$o=New-Object System.Windows.Forms.Form; $o.TopMost=$true; $o.ShowInTaskbar=$false; "
-    "$o.Opacity=0; $o.FormBorderStyle='None'; $o.Size=New-Object System.Drawing.Size(1,1); "
-    "$null=$o.Handle; "
-    "$r=[System.Windows.Forms.MessageBox]::Show($o,$env:SEA_MSG,"
-    "'stuntkey - permission needed','YesNo','Warning','Button2'); "
-    "$o.Dispose(); "
+    "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
+    "[System.Windows.Forms.Application]::EnableVisualStyles(); "
+    "$blue=[System.Drawing.Color]::FromArgb(21,95,135); $gold=[System.Drawing.Color]::FromArgb(240,193,113); "
+    "$ink=[System.Drawing.Color]::FromArgb(18,33,44); $white=[System.Drawing.Color]::White; "
+    "$f=New-Object System.Windows.Forms.Form; $f.Text='StuntKey by Calas Automations - permission needed'; "
+    "$f.TopMost=$true; $f.ShowInTaskbar=$true; $f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; "
+    "$f.MaximizeBox=$false; $f.MinimizeBox=$false; $f.BackColor=$white; $f.ForeColor=$ink; "
+    "$f.Font=New-Object System.Drawing.Font('Segoe UI',10); "
+    "$h=New-Object System.Windows.Forms.Panel; $h.Location=New-Object System.Drawing.Point(0,0); "
+    "$h.Size=New-Object System.Drawing.Size(560,64); $h.BackColor=$blue; $f.Controls.Add($h); "
+    "try{ $img=[System.Drawing.Image]::FromFile($env:SEA_LOGO); "
+    "$p=New-Object System.Windows.Forms.PictureBox; $p.Image=$img; $p.SizeMode='Zoom'; "
+    "$p.Location=New-Object System.Drawing.Point(18,10); $p.Size=New-Object System.Drawing.Size(32,44); "
+    "$h.Controls.Add($p); "
+    "$b=New-Object System.Drawing.Bitmap 64,64; $g=[System.Drawing.Graphics]::FromImage($b); $g.Clear($blue); "
+    "$g.InterpolationMode='HighQualityBicubic'; $g.DrawImage($img,17,11,30,42); $g.Dispose(); "
+    "$f.Icon=[System.Drawing.Icon]::FromHandle($b.GetHicon()) }catch{}; "
+    "$n=New-Object System.Windows.Forms.Label; $n.Text='STUNTKEY'; $n.UseMnemonic=$false; $n.AutoSize=$true; "
+    "$n.ForeColor=$white; $n.Font=New-Object System.Drawing.Font('Segoe UI',14,[System.Drawing.FontStyle]::Bold); "
+    "$n.Location=New-Object System.Drawing.Point(62,8); $h.Controls.Add($n); "
+    "$t=New-Object System.Windows.Forms.Label; $t.Text='BY CALAS AUTOMATIONS'; $t.UseMnemonic=$false; "
+    "$t.AutoSize=$true; $t.ForeColor=$gold; "
+    "$t.Font=New-Object System.Drawing.Font('Segoe UI',8,[System.Drawing.FontStyle]::Bold); "
+    "$t.Location=New-Object System.Drawing.Point(64,36); $h.Controls.Add($t); "
+    "$q=New-Object System.Windows.Forms.Label; $q.Text='Permission needed'; $q.UseMnemonic=$false; "
+    "$q.AutoSize=$true; $q.ForeColor=$blue; "
+    "$q.Font=New-Object System.Drawing.Font('Segoe UI',12,[System.Drawing.FontStyle]::Bold); "
+    "$q.Location=New-Object System.Drawing.Point(18,76); $f.Controls.Add($q); "
+    "$m=New-Object System.Windows.Forms.Label; $m.UseMnemonic=$false; $m.AutoSize=$true; "
+    "$m.MaximumSize=New-Object System.Drawing.Size(500,0); $m.Text=$env:SEA_MSG; "
+    "$m.Location=New-Object System.Drawing.Point(0,0); "
+    "$s=New-Object System.Windows.Forms.Panel; $s.AutoScroll=$true; $s.Controls.Add($m); "
+    "$s.Location=New-Object System.Drawing.Point(18,108); $f.Controls.Add($s); "
+    "$top=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height-300; "
+    "$mh=[Math]::Max(40,[Math]::Min($m.PreferredSize.Height,$top)); "
+    "$s.Size=New-Object System.Drawing.Size(524,$mh); "
+    "$w=New-Object System.Windows.Forms.Label; $w.UseMnemonic=$false; $w.AutoSize=$true; "
+    "$w.ForeColor=[System.Drawing.Color]::FromArgb(90,104,114); "
+    "$w.Font=New-Object System.Drawing.Font('Segoe UI',8); "
+    "$w.Text='No answer in '+[int]$env:SEA_SECS+' seconds counts as No.'; "
+    "$w.Location=New-Object System.Drawing.Point(18,(108+$mh+26)); $f.Controls.Add($w); "
+    "$y=New-Object System.Windows.Forms.Button; $y.Text='Yes'; $y.UseMnemonic=$false; $y.DialogResult='Yes'; "
+    "$y.FlatStyle='Flat'; $y.BackColor=$white; $y.ForeColor=$blue; $y.Enabled=$false; "
+    "$y.Size=New-Object System.Drawing.Size(96,32); "
+    "$y.Location=New-Object System.Drawing.Point(338,(108+$mh+18)); $f.Controls.Add($y); "
+    "$no=New-Object System.Windows.Forms.Button; $no.Text='No'; $no.UseMnemonic=$false; $no.DialogResult='No'; "
+    "$no.FlatStyle='Flat'; $no.BackColor=$blue; $no.ForeColor=$white; "
+    "$no.Size=New-Object System.Drawing.Size(96,32); "
+    "$no.Location=New-Object System.Drawing.Point(446,(108+$mh+18)); $f.Controls.Add($no); "
+    "$f.ClientSize=New-Object System.Drawing.Size(560,(108+$mh+66)); "
+    "$f.AcceptButton=$no; $f.CancelButton=$no; $f.ActiveControl=$no; "
+    "$tm=New-Object System.Windows.Forms.Timer; $tm.Interval=800; "
+    "$tm.Add_Tick({$tm.Stop(); $y.Enabled=$true}); "
+    "$f.Add_Shown({$f.Activate(); [System.Media.SystemSounds]::Exclamation.Play(); $tm.Start()}); "
+    "$r=$f.ShowDialog(); $f.Dispose(); "
     "if($r -eq 'Yes'){exit 0}else{exit 1}")
 
 MAX_WINDOWS_PER_MINUTE = 6       # more pop-ups than this in a minute are refused unseen
@@ -198,8 +254,14 @@ def dialog(summary: str) -> bool | None:
             if not ps:
                 return None
             cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", WIN_SCRIPT]
-            return subprocess.run(cmd, env=env, timeout=timeout_seconds(),
-                                  capture_output=True).returncode == 0
+            done = subprocess.run(cmd, env=env, timeout=timeout_seconds(), capture_output=True)
+            # A real No is exit 1 and silence. Anything else means the window broke, which
+            # must not look like the person's No: say so and let the caller fall back.
+            if done.returncode not in (0, 1) or (done.returncode == 1 and (done.stderr or b"").strip()):
+                _say("the permission window could not be shown (exit %d), so nothing was "
+                     "approved. Nothing was done." % done.returncode)
+                return None
+            return done.returncode == 0
         if sys.platform == "darwin":
             osa = _tool("/usr/bin/osascript")
             if not osa:
