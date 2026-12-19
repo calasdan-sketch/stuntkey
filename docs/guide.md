@@ -1122,8 +1122,8 @@ soon as the state changes. `cancel` during `storing` answers `cancel: too_late`.
 
 Rules that make this safe enough to allow:
 
-- **Your yes is asked in a window of the operating system** (a Windows
-  message box that stays open 5 minutes, macOS `osascript`, Linux `zenity`/`kdialog`)
+- **Your yes is asked in a window of the operating system** (a Calas-branded
+  Windows window that stays open 5 minutes, macOS `osascript`, Linux `zenity`/`kdialog`)
   shown by the server itself — not by anything the agent can type into. **When a
   window can be shown, only that window counts**: any permission file on disk is
   ignored, even a well-formed one, so a file an agent wrote cannot start a

@@ -176,7 +176,13 @@ def _drop_orphaned_state() -> None:
         names = os.listdir(folder)
     except OSError:
         return
-    if not any(n.startswith("integrity-") and n.endswith(".key") for n in names):
+    # The other way round is a leftover too: the key that signs the spending records with no
+    # signed "stopped or not" note beside it (a test took the note away in the shared home).
+    # stuntkey then rightly treats itself as stopped, and every later test that makes a call
+    # in the shared home failed with "signed note ... is missing" (seen on GitHub: Windows
+    # 3.10 on 2026-12-16, Ubuntu 3.14 on 2026-12-19; which run shows it depends on test order).
+    half = "integrity-caps.key" in names and "caps.state" not in names
+    if half or not any(n.startswith("integrity-") and n.endswith(".key") for n in names):
         shutil.rmtree(folder, ignore_errors=True)
 
 
