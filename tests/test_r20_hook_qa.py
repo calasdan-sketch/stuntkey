@@ -257,7 +257,18 @@ class FailClosedFalseAlarms(unittest.TestCase):
 
     def test_the_toplevel_cd_with_no_dotenv_above_is_allowed_to_read_dotfiles_by_name_only(self):
         plain = make_contexts()["no .env"]
-        self.assertIsNone(bash("cd \"$(git rev-parse --show-toplevel)\" && cat .e$(foo)nv", plain))
+        # "no .env above" must hold on any computer: the folders above the temp folder are
+        # the person's own (a home folder with a .env file made the hook refuse, rightly),
+        # so only the folders this test made are looked in.
+        base = os.path.dirname(plain)
+        real = hooksec._ancestors
+        inside = lambda p, windows=None: [d for d in real(p, windows) if d.startswith(base)]  # noqa: E731
+        with mock.patch.object(hooksec, "_ancestors", inside):
+            self.assertIsNone(bash("cd \"$(git rev-parse --show-toplevel)\" && cat .e$(foo)nv", plain))
+        with open(os.path.join(base, ".env"), "w") as f:      # one above the working folder: refused
+            f.write("OPENAI_API_KEY=" + CANARY + "\n")
+        with mock.patch.object(hooksec, "_ancestors", inside):
+            self.assertTrue(bash("cd \"$(git rev-parse --show-toplevel)\" && cat .e$(foo)nv", plain))
 
     def test_the_refusal_says_what_was_unclear_and_what_to_write(self):
         why = bash("cat .e$(foo)nv", self.cwd)
