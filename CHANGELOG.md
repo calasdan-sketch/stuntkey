@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.10 - 2026-12-19
+
+One window for every StuntKey question, and the fixes from a review of 0.9.9. Tested: the automated suite on GitHub's Linux, Windows and macOS machines with Python 3.10, 3.12 and 3.14, and in full on Windows 11. The new window was opened and looked at by a person on Windows 11 only. On macOS and Linux only the window title changed, and no person has looked at those windows.
+
+**Changed**
+- **Every question StuntKey asks on Windows opens the same Calas-branded window.** The permission question and the key capture, replace, account, panic and export questions all use it: blue header with the crescent, a taskbar button, the system sound, and it takes focus so it is not missed. No is still the answer for Enter, Esc and closing the window, and Yes cannot be clicked for the first 0.8 seconds.
+- One fixed window title on Windows, macOS and Linux: "StuntKey by Calas Automations - permission needed".
+- The window helper starts without a console window flashing up.
+
+**Fixed**
+- A window that breaks is no longer taken for your No. A helper that exits oddly now reports "could not be shown", and the plain Windows box asks instead.
+- A plain address in a project's `.env` (for example `NEXTAUTH_URL=http://localhost:3000`) is no longer masked in command output. It hid the dev server address everywhere. A URL counts as plain only with a short host, at most two short path pieces, no password and no query, and never under a name that says token, secret, password, hook or DSN, so webhooks and token hosts stay masked.
+- Masking a project's own values is much faster on a large value: a 20 KB PEM value cost about 5 seconds per text field and now costs about 0.07 seconds.
+- Commands that only leave hidden folders out are no longer refused: `find -not -path`, `tar --exclude=` and `rg -g '!...'` read nothing.
+- Windows: a rare crash when two programs opened a new lock file at the same moment (a "permission denied" error on the lock byte) is gone.
+
+**Security**
+- The hook now checks a wildcard for a hidden folder that starts with `../` or `./` the same way as one that starts with `~/`, and a hidden-folder wildcard written inside braces. Both forms were let through before. The hook is still a speed bump, not a lock.
+
 ## 0.9.9 - 2026-12-17
 
 Fixes asked for on r/SideProject after the 0.9.8 launch post. Tested on Windows 11 with Python 3.12 only (the full suite); not re-run on Linux or macOS.
