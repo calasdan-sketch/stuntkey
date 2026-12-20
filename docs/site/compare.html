@@ -43,6 +43,14 @@
   <ul class="tick">
     <li>We have not checked what dotenvx does for AI agents, so we will not guess: check their site.</li>
   </ul>
+  <h2>Key brokers made for AI agents</h2>
+  <p>These are the closest to StuntKey: each keeps the key away from the agent and makes the call for it. We read each project's own GitHub description on 2026-12-11 and quote it. We have not installed or tested them, so we say nothing about how well they work.</p>
+  <ul class="tick">
+    <li><a href="https://github.com/agentcordon/agentcordon">AgentCordon</a>, in its own words: &ldquo;Self-hosted credential broker for AI agents: agents ask for an API call by credential name; a policy engine decides; secrets never reach the agent.&rdquo; It runs as a server with a policy engine. If you need team-wide rules, that is more than StuntKey offers.</li>
+    <li><a href="https://github.com/maximskorohod/agentkeygate">agentkeygate</a>, in its own words: &ldquo;Self-hosted gateway that gives AI agents temporary, owner-approved access to APIs without ever seeing the keys&rdquo;.</li>
+    <li>Everything else about them (platforms, licence, what they block): check their pages.</li>
+  </ul>
+  <p>What a broker alone does not do is check the agent's own file reads and commands. On <a href="index.html#measured">our benchmark</a>, a model of a broker used alone leaked 57 of 64, the same as no protection, because those probes go after keys still on the computer. That row is a model we wrote, not a test of the projects above, and a key whose only copy is inside a broker is out of those probes' reach.</p>
   <h2>Where they are better</h2>
   <div class="note"><p>If you work with a team, need to share secrets between people, sync them between computers, keep audit records for a company, or run in the cloud, the tools above are made for that and StuntKey is not. StuntKey keeps your keys on one computer, for one person.</p></div>
   <h2>Where StuntKey fits</h2>

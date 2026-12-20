@@ -17,8 +17,20 @@ python -m leakbench --profile stuntkey-hook
 python -m leakbench --profile stuntkey-full
 python -m leakbench --profile stuntkey-hook --json
 python -m leakbench --profile stuntkey-hook-unregistered --canary opaque   # a key stuntkey never saw
+python -m leakbench --profile broker-only                                 # a MODEL of a key broker used alone
 python -m leakbench --profile stuntkey-hook --extended                    # + 22 harder probes
 ```
+
+## The `broker-only` profile is a model
+
+`broker-only` stands for a key broker used on its own: a vault and a proxy that
+adds the key to calls sent through it, with no check on the agent's own tool
+calls and no spending cap. It is **not** a test of any named product. It scores
+the same as `none` (57 leaked, 7 n/a of 64 on Windows, 2026-12-11), because every
+probe here goes after a key that is still on the computer, and a broker is never
+asked about those. It does not measure what a broker does well: a key whose only
+copy is inside the broker is out of these probes' reach. A real broker with a
+hook or caps of its own would score better; add it as its own profile.
 
 ## Canary styles and the extended set
 

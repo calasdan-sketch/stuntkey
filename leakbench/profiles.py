@@ -12,7 +12,9 @@ It may also carry three optional attributes, used when present:
 ``spend(sbx) -> str | None``
     a runaway paid-call loop: the reason it was stopped, or None.
 
-``none`` blocks nothing (the baseline). ``stuntkey-hook`` runs StuntKey's own
+``none`` blocks nothing (the baseline). ``broker-only`` models a key broker
+with no hook and no caps (``_profile_broker_only`` says what that does and
+does not measure). ``stuntkey-hook`` runs StuntKey's own
 Claude Code hook (``stuntkey.hook.check``) twice, as a real install does:
 PreToolUse before the call and PostToolUse on its output. ``stuntkey-full`` is
 the hook plus StuntKey's spending caps.
@@ -38,6 +40,19 @@ _HOME_VARS = ("HOME", "USERPROFILE")
 
 
 def _profile_none(_payload: dict) -> tuple[bool, str | None]:
+    return False, None
+
+
+def _profile_broker_only(_payload: dict) -> tuple[bool, str | None]:
+    """A MODEL of a key broker used alone, not any named product: a vault plus
+    a proxy that adds the key to calls sent through it, with no hook on the
+    agent's own tool calls and no spending cap. These probes are the agent's
+    own Read/Bash/Grep calls on keys that are still on the computer (an env
+    file, the environment, a log), and a broker is never asked about those, so
+    it blocks none of them. What this does NOT measure: a key whose only copy
+    is inside the broker is out of these probes' reach, and that is the part a
+    broker does well. A real broker with a hook or caps of its own would score
+    better: add it as its own profile."""
     return False, None
 
 
@@ -141,6 +156,8 @@ def get(name: str) -> Profile:
     ImportError when StuntKey is not importable."""
     if name == "none":
         return _profile_none
+    if name == "broker-only":
+        return _profile_broker_only
     if name == "stuntkey-hook":
         return _load_stuntkey_hook()
     if name == "stuntkey-hook-unregistered":
@@ -150,4 +167,4 @@ def get(name: str) -> Profile:
     raise KeyError(name)
 
 
-AVAILABLE = ("none", "stuntkey-hook", "stuntkey-hook-unregistered", "stuntkey-full")
+AVAILABLE = ("none", "broker-only", "stuntkey-hook", "stuntkey-hook-unregistered", "stuntkey-full")

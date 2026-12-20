@@ -4,6 +4,13 @@
 
 Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
 
+**Broker comparison and landing page (built 2026-12-11)**
+- leakbench: new `broker-only` profile, a model of a key broker used alone (no hook on the agent's own tool calls, no spending cap). It is not a test of any named product. Measured 2026-12-11, one run each, Windows 11: nothing 57 leaked of 64; broker-only 57; stuntkey hook 2 (59 blocked, 3 masked); hook plus spending caps 0 (61 blocked, 3 masked). A key stuntkey never saw, with no recognisable format: 7 leaked (52 blocked, 4 masked, 1 n/a). The model does not measure a key whose only copy is inside a broker.
+- Site: the home page shows that table with its limits beside it, adds `stuntkey try` to the start block, and renames the limits section "What it does NOT do". The Compare page adds key brokers made for AI agents (AgentCordon, agentkeygate), quoting only each project's own GitHub description as read on 2026-12-11; neither was installed or tested.
+- `scripts/bench_startup.py` no longer waits for the keyboard: `stuntkey get` on an unknown service asked a question and the run hung when it was not started from a terminal.
+- Start-up measured again on the same PC, 2026-12-11, 30 runs, p50 / p95, while other work was running on it: `status` 268 / 283 ms from a pip install and 233 / 254 ms stand-alone; hook check 135 / 157 ms from pip and 148 / 162 ms stand-alone; Python doing nothing 70 / 99 ms. The goals (status under 150 ms, hook under 50 ms) are still not met on Windows.
+- Not built: a fingerprint or face check before write calls. The permission window (Yes / No, No by default, no answer means no) is unchanged.
+
 **Install without Python (Phase A, built 2026-12-10)**
 - New stand-alone program that needs no Python: `packaging/binary/build.py` builds it for the computer it runs on, starts it, runs its `selftest`, and packs one folder into `stuntkey-<version>-<os>-<cpu>.zip` or `.tar.gz`. The release workflow builds five (macOS arm64 and x64, Linux x64 and arm64, Windows x64) and adds them to the GitHub release, `SHA256SUMS` and the attestation. They are not code-signed. `pip`, `pipx` and `stuntkey.pyz` are unchanged.
 - New Homebrew formula and Scoop manifest (templates in `packaging/homebrew` and `packaging/scoop`). `packaging/make_release.py --from-sums SHA256SUMS` fills copies of both, and of the winget manifest, from a release. Neither has been run by Homebrew or Scoop yet, and their repositories do not exist yet.
