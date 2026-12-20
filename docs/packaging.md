@@ -99,7 +99,7 @@ the GitHub release, which does not exist yet. The `.exe` is unsigned, so
 winget's automatic scan may hold the submission.
 
 The manifests (schema 1.10.0) are in
-`packaging/winget/manifests/c/Calas/StuntKey/0.9.10/`.
+`packaging/winget/manifests/c/Calas/StuntKey/0.9.11/`.
 
 To submit a release:
 
@@ -110,7 +110,7 @@ To submit a release:
    its placeholder). By hand: replace
    `REPLACE_WITH_THE_SHA256_OF_THE_ZIP_FROM_SHA256SUMS` with the line for
    `stuntkey-<version>-windows-x64.zip` in the release's `SHA256SUMS`. For a new
-   version, also change `0.9.10` in all three files, the folder name and the URL.
+   version, also change `0.9.11` in all three files, the folder name and the URL.
    Before submitting, run the gate on the filled copy:
    `SK_RELEASE_CHECK=1 SK_MANIFEST_DIR=<filled folder> python -m pytest tests/test_r14_release.py`.
 3. Check it on a Windows PC:

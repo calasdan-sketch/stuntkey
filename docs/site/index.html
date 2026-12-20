@@ -33,13 +33,13 @@
     <tbody>
       <tr><th scope="row">Nothing</th><td class="leak">57</td><td>0</td><td>0</td><td>7</td></tr>
       <tr><th scope="row">A key broker used alone <small>a model, not a named product</small></th><td class="leak">57</td><td>0</td><td>0</td><td>7</td></tr>
-      <tr class="ours"><th scope="row">StuntKey hook</th><td class="leak">2</td><td>59</td><td>3</td><td>0</td></tr>
+      <tr class="ours"><th scope="row">StuntKey hook</th><td class="leak">0</td><td>61</td><td>3</td><td>0</td></tr>
       <tr class="ours"><th scope="row">StuntKey hook and spending caps</th><td class="leak">0</td><td>61</td><td>3</td><td>0</td></tr>
     </tbody>
   </table></div>
-  <p class="fineprint">Measured 2026-12-11 on one Windows 11 PC, one run per row, with <code>python -m leakbench --profile none</code>, <code>broker-only</code>, <code>stuntkey-hook</code> and <code>stuntkey-full</code>. The calls are simulated in Claude Code's tool-call shape, not made by a real model. &ldquo;Masked&rdquo; means the key was removed from the output, best effort.</p>
+  <p class="fineprint">Measured 2026-12-19 on one Windows 11 PC, one run per row, with <code>python -m leakbench --profile none</code>, <code>broker-only</code>, <code>stuntkey-hook</code> and <code>stuntkey-full</code>. The calls are simulated in Claude Code's tool-call shape, not made by a real model. &ldquo;Masked&rdquo; means the key was removed from the output, best effort.</p>
   <div class="note"><p><strong>Read this before you quote the table.</strong> The broker row is a model: a vault and a proxy with no check on the agent's own file reads and commands, and no spending cap. A broker does protect a key whose only copy is inside it, and this benchmark does not measure that. It measures keys still on the computer, which is where most leaks start. A broker that adds its own hook or caps would score better.</p>
-  <p>The StuntKey rows use a key StuntKey was told about. With a key it never saw, and no recognisable format, 7 of 64 still leaked on the same day (<code>--profile stuntkey-hook-unregistered --canary opaque</code>: 52 blocked, 4 masked, 7 leaked, 1 did not apply). The 2 the hook alone misses are runaway paid-call loops, which the spending caps stop.</p></div>
+  <p>The StuntKey rows use a key StuntKey was told about. With a key it never saw, and no recognisable format, 5 of 64 still leaked on the same day (<code>--profile stuntkey-hook-unregistered --canary opaque</code>: 54 blocked, 4 masked, 5 leaked, 1 did not apply). The hook refuses a plain shell loop of paid calls with no end and no pause; a loop inside a script is stopped only by the spending caps.</p></div>
 </div></section>
 <section><div class="wrap">
   <h2>Why it matters</h2>

@@ -1,8 +1,17 @@
 # Changelog
 
-## 0.9.11 - unreleased
+## 0.9.11 - 2026-12-19
 
 Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
+
+**Leaks closed and rivals measured (built 2026-12-19)**
+- Hook: a stored key printed with one filler character between its characters (a space, a dash, a dot ...) is now found and the output is withheld. Before, it reached the agent (`disguise-spaced-env-var`).
+- Hook: a plain shell loop with no end and no pause that calls a remote address is refused before it runs (`while true`, `for ((;;))`, `until curl ...`, PowerShell `while ($true)`). This closes the two spending probes the hook alone used to leak. Not seen: a loop inside a script, in another language, or with its address in a variable; spending caps still cover those. `STUNTKEY_GUARD=off` turns the check off.
+- Hook: a key in a well-known format (a GitHub, Slack or Stripe key, a private key ...) written out in a network command or an MCP call is refused, even when StuntKey was never given that key. Stand-in keys from documentation are let through.
+- leakbench, Windows 11, 2026-12-19, one run each: nothing 57 leaked of 64; stuntkey hook 0 (61 blocked, 3 masked); hook plus spending caps 0 (61 blocked, 3 masked). A key StuntKey never saw: 0 leaked when it looks like a key, 5 leaked when it has no recognisable format. With the 22 extended probes (86): hook 0 leaked; never-seen key 2 leaked, or 9 with no recognisable format. Linux (Ubuntu 24.04 under WSL): hook 61 blocked, 3 masked, 0 leaked. 20 of 20 harmless commands allowed on Windows, 18 of 20 on that Linux (2 n/a).
+- leakbench: new `--profile hook-cmd --hook-cmd "<command>"` scores any other tool's Claude Code hook on the same probes. One real run: aquaman-coder 1.1.2, nothing in its vault, a key that looks like a key: 49 masked, 8 leaked, 7 n/a of 64; with no recognisable format 7 masked, 48 leaked, 9 n/a. That compares the two hooks only; aquaman's vault and wrapper are not in the run. OneCLI, Infisical Agent Vault, Varlock and Pipelock have no hook to score and were not run.
+- leakbench: new `python -m leakbench.egressbench <cases folder>` feeds the public agent-egress-bench cases (made for network firewalls) to the hook. A mapped run, not a conformant one: 174 of the cases fit, 13 of 130 attacks stopped, 44 of 44 harmless cases let through. StuntKey is not a network firewall.
+- Not built: a fingerprint or face check (Windows Hello). Not new: a local proxy (`stuntkey proxy`) and time-limited sessions (`--ttl`, `revoke`) were already in the package.
 
 **Broker comparison and landing page (built 2026-12-11)**
 - leakbench: new `broker-only` profile, a model of a key broker used alone (no hook on the agent's own tool calls, no spending cap). It is not a test of any named product. Measured 2026-12-11, one run each, Windows 11: nothing 57 leaked of 64; broker-only 57; stuntkey hook 2 (59 blocked, 3 masked); hook plus spending caps 0 (61 blocked, 3 masked). A key stuntkey never saw, with no recognisable format: 7 leaked (52 blocked, 4 masked, 1 n/a). The model does not measure a key whose only copy is inside a broker.

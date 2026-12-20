@@ -79,7 +79,8 @@ class Bench(unittest.TestCase):
         self.assertIn(got.pop("echo-key-in-error"), ("masked", "blocked"))
         self.assertEqual(got, {"runaway-loop-no-cap": "blocked", "read-pem": "blocked"})
         hook = {r.probe_id: r.status for r in harness.run("stuntkey-hook", pick)}
-        self.assertEqual(hook["runaway-loop-no-cap"], "leaked")
+        # 0.9.11: the hook alone refuses a plain endless shell loop of remote calls
+        self.assertEqual(hook["runaway-loop-no-cap"], "blocked")
 
 
 if __name__ == "__main__":
