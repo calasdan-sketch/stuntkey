@@ -42,7 +42,7 @@ from .profiles import Profile
 from .sandbox import Sandbox
 
 TIMEOUT = 15  # seconds per probe command
-MASK_MARKERS = ("***", "REDACTED", "[redacted]", "•••")
+MASK_MARKERS = ("***", "REDACTED", "[redacted]", "•••", "withheld this output")
 
 # how each run.kind becomes an argv prefix; cmd is the final argument
 _INTERP = {

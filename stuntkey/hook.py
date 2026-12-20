@@ -1772,6 +1772,24 @@ def decide_git_guard(payload) -> "_Reason | None":
     return None
 
 
+def decide_endless_loop(payload) -> "_Reason | None":
+    """None, or the reason (loopguard) for a shell loop with no end and no pause that
+    calls a remote server. Off when the person turned the guard off (STUNTKEY_GUARD=off)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    for text in touched_text(payload):
+        if "://" not in text or len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        from . import hookguard, loopguard
+        if hookguard.level() == "off":
+            return None
+        why = loopguard.check(text)
+        if why:
+            return _Reason(why)
+    return None
+
+
 def decide_store_access(payload) -> str | None:
     """None, or what a shell command would do to stuntkey's store by a path
     that does not spell its name: `~` or `$HOME` and `..` worked out, symlinks
@@ -2729,7 +2747,7 @@ def _check(stdin_text: str) -> tuple[int, str]:
         what = (decide_steal(payload) or decide_env_failclosed(payload) or decide_store_access(payload)
                 or decide_mcp_paths(payload) or decide_secret_read(payload)
                 or decide_grep_probe(payload) or decide_outbound_key(payload)
-                or decide_git_guard(payload))
+                or decide_git_guard(payload) or decide_endless_loop(payload))
         if what:
             return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
         return 0, ""
@@ -2845,6 +2863,8 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     new, n = scrub_mod.mask_secrets(value, prints, deadline)
     if secrets and new != scrub_mod.WITHHELD_NOTICE and scrub_mod.loosely_contains(new, secrets, deadline):
         return scrub_mod.WITHHELD_NOTICE, n + 1
+    if new != scrub_mod.WITHHELD_NOTICE and prints and scrub_mod.spread_stored_key(new, prints, deadline):
+        return scrub_mod.WITHHELD_NOTICE, n + 1      # a stored key with a filler between its characters
     if _PROJECT_FORMS and new != scrub_mod.WITHHELD_NOTICE:
         data = new.encode("utf-8", "surrogateescape")
         for f in _PROJECT_FORMS:              # longest first, as in scrub.Scrubber

@@ -1003,6 +1003,50 @@ def has_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float |
         return True
 
 
+# Round 21: a stored key written with ONE filler character after each of its characters
+# (`sed 's/./& /g'`, `fold -w1`, a dash or a dot between the letters). The keychain copy of a
+# key finds this in loosely_contains(); this finds it from the fingerprint file alone, which
+# is all the output check has when the keychain cannot be read.
+SPREAD_MIN = 12              # key characters in a row, each followed by the same filler
+SPREAD_MAX_RUNS = 64         # most such runs looked at in one text
+SPREAD_FILLERS = " \t\n-_.,:|/+*;"
+_SPREAD_RES: dict = {}
+
+
+def _spread_re(filler: str):
+    rx = _SPREAD_RES.get(filler)
+    if rx is None:
+        rx = _SPREAD_RES[filler] = re.compile(r"(?:\S%s){%d,}\S?" % (re.escape(filler), SPREAD_MIN))
+    return rx
+
+
+def spread_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float | None = None) -> bool:
+    """Is a stored key in `text` with one filler character between its characters
+    (by fingerprint only)? Each run of "character, filler, character, filler" is read
+    without the fillers and checked like any other text. Out of time counts as yes."""
+    salt, hashes = prints
+    if not hashes or len(text) < 2 * SPREAD_MIN:
+        return False
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    text = text.replace("\r\n", "\n")
+    try:
+        runs = 0
+        for filler in SPREAD_FILLERS:
+            if filler not in text:
+                continue
+            for m in _spread_re(filler).finditer(text):
+                _tick(deadline)
+                runs += 1
+                if runs > SPREAD_MAX_RUNS:
+                    return False     # ponytail: a text with more spaced runs than this is a table, not a key
+                if next(_all_stored_spans(m.group()[::2], salt, hashes, deadline), None) is not None:
+                    return True
+    except (CheckTimeout, MemoryError, RecursionError):
+        return True
+    return False
+
+
 _RULES = None
 
 
