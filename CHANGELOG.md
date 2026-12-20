@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.11 - unreleased
+
+Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
+
+**Install without Python (Phase A, built 2026-12-10)**
+- New stand-alone program that needs no Python: `packaging/binary/build.py` builds it for the computer it runs on, starts it, runs its `selftest`, and packs one folder into `stuntkey-<version>-<os>-<cpu>.zip` or `.tar.gz`. The release workflow builds five (macOS arm64 and x64, Linux x64 and arm64, Windows x64) and adds them to the GitHub release, `SHA256SUMS` and the attestation. They are not code-signed. `pip`, `pipx` and `stuntkey.pyz` are unchanged.
+- New Homebrew formula and Scoop manifest (templates in `packaging/homebrew` and `packaging/scoop`). `packaging/make_release.py --from-sums SHA256SUMS` fills copies of both, and of the winget manifest, from a release. Neither has been run by Homebrew or Scoop yet, and their repositories do not exist yet.
+- winget: the manifest now installs the stand-alone Windows zip. The old one pointed at a `.cmd` launcher, which `winget validate` refuses; the new one passes `winget validate`. A real `winget install` is not tried (there is no release to download).
+- The stand-alone program writes itself (not `python -m stuntkey`) into app settings, the Claude Code hook and the git hook. Under Homebrew it writes the link in `bin`, so the hook keeps working after an upgrade.
+- Faster start. `status` asked the other `stuntkey` on PATH for its version on every run; it now asks once a day and again when that program changes. `status` reads the keychain once per run. The network libraries load only when a call is sent. Measured on one Windows 11 PC, 30 runs, p50: `status` 394 ms to 246 ms from a pip install and 180 ms stand-alone; hook check 132 ms from pip, 110 ms stand-alone. The goals of 150 ms and 50 ms are not met on Windows; Python alone takes about 50 ms to start there. Table and method: `docs/packaging.md`.
+- Fixed: a hiccup while stuntkey first made the secret that signs its spending records could leave it "treating itself as stopped" until a person ran `stuntkey resume`. It now looks once more before giving up, and its record files are replaced with a short retry on Windows. A signed state that goes missing later is still refused.
+- `scripts/bench_startup.py` prints p50, p95 and a first-run figure, takes `--exe` and `--json`, and gives the hook a real command to check.
+
 ## 0.9.10 - 2026-12-19
 
 One window for every StuntKey question, and the fixes from a review of 0.9.9. Tested: the automated suite on GitHub's Linux, Windows and macOS machines with Python 3.10, 3.12 and 3.14, and in full on Windows 11. The new window was opened and looked at by a person on Windows 11 only. On macOS and Linux only the window title changed, and no person has looked at those windows.

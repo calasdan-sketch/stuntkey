@@ -361,7 +361,7 @@ class TestRepoHygiene(unittest.TestCase):
             import yaml
         except ImportError:
             self.skipTest("PyYAML is not installed")
-        for name in ("ci.yml", "release.yml"):
+        for name in ("ci.yml", "release.yml", "binaries.yml"):
             path = os.path.join(self.ROOT, ".github", "workflows", name)
             if not os.path.exists(path):
                 self.skipTest("not a source checkout")

@@ -1,0 +1,23 @@
+{
+    "##": "TEMPLATE: REPLACE_VERSION and REPLACE_SHA256_windows-x64 are filled from a release's SHA256SUMS by `python packaging/make_release.py --from-sums SHA256SUMS --out DIR` (writes DIR/scoop-bucket/bucket/stuntkey.json). Never publish this file as is.",
+    "version": "REPLACE_VERSION",
+    "description": "Keeps API keys away from AI coding agents, and proves it with a benchmark",
+    "homepage": "https://github.com/calasdan-sketch/stuntkey",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/calasdan-sketch/stuntkey/releases/download/vREPLACE_VERSION/stuntkey-REPLACE_VERSION-windows-x64.zip",
+            "hash": "REPLACE_SHA256_windows-x64"
+        }
+    },
+    "extract_dir": "stuntkey",
+    "bin": "stuntkey.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/calasdan-sketch/stuntkey/releases/download/v$version/stuntkey-$version-windows-x64.zip"
+            }
+        }
+    }
+}
