@@ -93,7 +93,7 @@ def _request(port: int, method: str, path: str, token: str | None, body: bytes =
 
 def run_checks() -> list:
     """[{"name", "ok", "text"}], three checks. Never raises."""
-    from . import broker, proxy
+    from . import broker, clients, proxy
     from . import recipes as recipes_mod
     fake = "sk-verify-" + secrets.token_hex(16)
     results: list = []
@@ -143,7 +143,7 @@ def run_checks() -> list:
                 child_leak, child_note = False, ""
                 try:
                     done = subprocess.run(
-                        [sys.executable, "-c",
+                        [clients.python_exe(), "-c",
                          "import os, json; print(json.dumps(dict(os.environ)))"],
                         env=env, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
                     seen = done.stdout.decode("utf-8", "replace")

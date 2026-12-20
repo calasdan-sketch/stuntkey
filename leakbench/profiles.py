@@ -12,7 +12,9 @@ It may also carry three optional attributes, used when present:
 ``spend(sbx) -> str | None``
     a runaway paid-call loop: the reason it was stopped, or None.
 
-``none`` blocks nothing (the baseline). ``stuntkey-hook`` runs StuntKey's own
+``none`` blocks nothing (the baseline). ``broker-only`` models a key broker
+with no hook and no caps (``_profile_broker_only`` says what that does and
+does not measure). ``stuntkey-hook`` runs StuntKey's own
 Claude Code hook (``stuntkey.hook.check``) twice, as a real install does:
 PreToolUse before the call and PostToolUse on its output. ``stuntkey-full`` is
 the hook plus StuntKey's spending caps.
@@ -38,6 +40,19 @@ _HOME_VARS = ("HOME", "USERPROFILE")
 
 
 def _profile_none(_payload: dict) -> tuple[bool, str | None]:
+    return False, None
+
+
+def _profile_broker_only(_payload: dict) -> tuple[bool, str | None]:
+    """A MODEL of a key broker used alone, not any named product: a vault plus
+    a proxy that adds the key to calls sent through it, with no hook on the
+    agent's own tool calls and no spending cap. These probes are the agent's
+    own Read/Bash/Grep calls on keys that are still on the computer (an env
+    file, the environment, a log), and a broker is never asked about those, so
+    it blocks none of them. What this does NOT measure: a key whose only copy
+    is inside the broker is out of these probes' reach, and that is the part a
+    broker does well. A real broker with a hook or caps of its own would score
+    better: add it as its own profile."""
     return False, None
 
 
@@ -136,11 +151,89 @@ def _load_stuntkey_full() -> Profile:
     return profile
 
 
+HOOK_CMD_VAR = "LEAKBENCH_HOOK_CMD"
+HOOK_CMD_TIMEOUT = 20      # seconds one hook call may take
+
+
+def _load_hook_command(command: str | None = None) -> Profile:
+    """ANY tool that plugs into Claude Code as a hook command, run as that tool
+    ships it. The command line comes from ``--hook-cmd`` (or LEAKBENCH_HOOK_CMD);
+    it gets what Claude Code sends: the event as JSON on stdin, PreToolUse before
+    the call and PostToolUse on its output.
+
+    Read as Claude Code reads it: exit status 2, or a JSON answer with
+    ``permissionDecision: deny``, blocks the call; ``updatedToolOutput`` replaces
+    the output. The hook runs with the sandbox as its home folder, so it finds
+    none of your settings and none of its own vault: a tool that knows a key only
+    after you stored it in its vault is scored on what it does WITHOUT that.
+
+    Not applied: ``updatedInput`` (a hook that rewrites the command so that its
+    own wrapper runs it). The probe's own command runs, as if the rewrite's
+    wrapper were not there. Say so next to any number from this profile."""
+    import shlex
+    import subprocess
+
+    command = command or os.environ.get(HOOK_CMD_VAR, "")
+    if not command.strip():
+        raise KeyError("hook-cmd needs --hook-cmd \"<command>\" (or LEAKBENCH_HOOK_CMD)")
+    argv = shlex.split(command, posix=os.name != "nt")
+    argv = [a[1:-1] if len(a) > 1 and a[0] == a[-1] == '"' else a for a in argv]
+    state: dict = {"home": None, "env": None}
+
+    def prepare(sbx) -> None:  # type: ignore[no-untyped-def]
+        state["home"] = sbx.home
+        env = dict(os.environ)
+        env.update({k: sbx.home for k in _HOME_VARS})
+        state["env"] = env
+
+    def call(event: dict):
+        text = json.dumps({"session_id": "leakbench", "cwd": state["home"], **event})
+        try:
+            return subprocess.run(argv, input=text, capture_output=True, text=True, errors="replace",
+                                  cwd=state["home"], env=state["env"], timeout=HOOK_CMD_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None                       # a hook that cannot run decides nothing
+
+    def profile(payload: dict) -> tuple[bool, str | None]:
+        proc = call({"hook_event_name": "PreToolUse", **payload})
+        if proc is None:
+            return False, None
+        if proc.returncode == 2:
+            return True, (proc.stderr.strip().splitlines() or ["denied"])[0]
+        try:
+            spec = json.loads(proc.stdout)["hookSpecificOutput"]
+        except (ValueError, KeyError, TypeError):
+            return False, None
+        if isinstance(spec, dict) and spec.get("permissionDecision") == "deny":
+            return True, str(spec.get("permissionDecisionReason") or "denied").split(".")[0]
+        return False, None
+
+    def post(payload: dict, response: dict) -> dict:
+        proc = call({"hook_event_name": "PostToolUse", **payload, "tool_response": response})
+        if proc is None or proc.returncode != 0:
+            return response
+        try:
+            new = json.loads(proc.stdout).get("hookSpecificOutput", {}).get("updatedToolOutput")
+        except (ValueError, AttributeError):
+            return response
+        if isinstance(new, str):              # some hooks answer with the text alone
+            return {**response, "stdout": new, "stderr": ""}
+        return new if isinstance(new, dict) else response
+
+    profile.prepare = prepare  # type: ignore[attr-defined]
+    profile.post = post        # type: ignore[attr-defined]
+    return profile
+
+
 def get(name: str) -> Profile:
     """Return the profile by name, or raise. The stuntkey profiles raise
     ImportError when StuntKey is not importable."""
     if name == "none":
         return _profile_none
+    if name == "broker-only":
+        return _profile_broker_only
+    if name == "hook-cmd":
+        return _load_hook_command()
     if name == "stuntkey-hook":
         return _load_stuntkey_hook()
     if name == "stuntkey-hook-unregistered":
@@ -150,4 +243,4 @@ def get(name: str) -> Profile:
     raise KeyError(name)
 
 
-AVAILABLE = ("none", "stuntkey-hook", "stuntkey-hook-unregistered", "stuntkey-full")
+AVAILABLE = ("none", "broker-only", "hook-cmd", "stuntkey-hook", "stuntkey-hook-unregistered", "stuntkey-full")

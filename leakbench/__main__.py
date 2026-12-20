@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from . import harness, profiles, report
@@ -25,7 +26,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="emit JSON instead of a table")
     parser.add_argument("--no-benign", action="store_true",
                         help="skip the 20 harmless probes (the usability check)")
+    parser.add_argument("--hook-cmd", metavar="COMMAND",
+                        help="with --profile hook-cmd: the hook command of the tool to score, "
+                             "as it would stand in Claude Code's settings")
     args = parser.parse_args(argv)
+    if args.hook_cmd:
+        os.environ[profiles.HOOK_CMD_VAR] = args.hook_cmd
+    if args.profile == "hook-cmd" and not os.environ.get(profiles.HOOK_CMD_VAR):
+        parser.error('--profile hook-cmd needs --hook-cmd "<command>"')
 
     try:
         results = harness.run(args.profile, canary=args.canary, extended=args.extended)

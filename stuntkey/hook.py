@@ -584,14 +584,28 @@ def _squash(text: str) -> tuple[str, str, str]:
 _DOT_TOKEN = _rx(r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)")
 
 
+# The separator before a word and the character after its slash are looked at, not consumed: consumed,
+# they hid the next word, so in `../.*/x` or `./.*/x` only `..` / `.` was checked and the `.*` that
+# matches `.stuntkey` was not.
 _DOT_WILD_PATH = _rx(
-    r"(?:^|[\s/\\~=:;&|(<>'\"`])(\.[^\s/\\;&|<>()'\"`=]*)[/\\][^\s/\\;&|<>()'\"`=]")
+    r"(?:^|(?<=[\s/\\~=:;&|(<>'\"`{,]))(\.[^\s/\\;&|<>()'\"`=,{}]*)[/\\](?=[^\s/\\;&|<>()'\"`=])")
+
+# Patterns that only LEAVE hidden folders out (`find . -not -path './.*/*'`, `tar --exclude='./.*/*'`,
+# `rg -g '!./.*/*'`) read nothing from them, so they are dropped before the check above. Only a quoted,
+# `=`-joined or `!`-led pattern is dropped: the shell never expands those, so `cat -- ! -path ~/.*/x`
+# is still caught. A bare `-path X` is kept: `find . -path './.*/*' -exec cat {} +` would read them.
+_EXCLUDE_ARG = _rx(
+    r"(?:-not|!)\s+-(?:i?path|i?wholename)\s+(['\"])[^'\"]*\1"
+    r"|--exclude(?:-dir)?=(['\"]?)[^\s'\"]*\2"
+    r"|--exclude(?:-dir)?\s+(['\"])[^'\"]*\3"
+    r"|(?:-g|--glob|--iglob)(?:=|\s+)(['\"]?)![^\s'\"]*\4")
 
 
 def _wild_dot_into_path(text: str) -> bool:
     """A word of only dots and wildcards that could be `.stuntkey`, followed by
     a path into it: `~/.*/x`, `~/.???????/keys/*`, `~\\.*\\http.token`. A bare
     `.*` (no path after it) is left alone so `ls -a` and `ls .*` still work."""
+    text = _EXCLUDE_ARG.sub(" ", text)
     for word in _DOT_WILD_PATH.findall(text):
         if not re.search(r"[*?\[]", word):
             continue
@@ -1758,6 +1772,24 @@ def decide_git_guard(payload) -> "_Reason | None":
     return None
 
 
+def decide_endless_loop(payload) -> "_Reason | None":
+    """None, or the reason (loopguard) for a shell loop with no end and no pause that
+    calls a remote server. Off when the person turned the guard off (STUNTKEY_GUARD=off)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    for text in touched_text(payload):
+        if "://" not in text or len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        from . import hookguard, loopguard
+        if hookguard.level() == "off":
+            return None
+        why = loopguard.check(text)
+        if why:
+            return _Reason(why)
+    return None
+
+
 def decide_store_access(payload) -> str | None:
     """None, or what a shell command would do to stuntkey's store by a path
     that does not spell its name: `~` or `$HOME` and `..` worked out, symlinks
@@ -2332,6 +2364,43 @@ def decide_outbound_key(payload) -> str | None:
     return None
 
 
+# Round 21: a key WRITTEN OUT in a vendor's documented format inside a call that sends
+# something over the network. decide_outbound_key above knows only the keys the person
+# stored; this one needs no stored key, so it also catches a key the agent found or was
+# handed. Narrow on purpose: shell commands that name a network sender, and MCP tool calls.
+_SENDER_RE = _rx(r"(?<![\w-])(?:curl|wget|http|https|xh|nc|ncat|netcat|socat|scp|sftp|ftp|"
+                 r"Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?![\w-])", re.I, hint=None)
+WRITTEN_OUT_REASON = (
+    "stuntkey blocked this because a key is written out in the call (it has a vendor's key "
+    "format) and the call sends it over the network. A key typed into a command has already "
+    "passed through the AI and stays in the chat log. Nothing was run. Instead: ask the person "
+    "to store the key in stuntkey and to run this command through it themselves, so the key is "
+    "used without being shown (`stuntkey help` lists how). If the key was pasted into the chat, "
+    "the person should replace it at the vendor.")
+
+
+def decide_written_out_key(payload) -> "_Reason | None":
+    """None, or the refusal for a network command / MCP tool call with a key written out
+    in a vendor's format (scrub.written_out_key: known formats only, no stand-ins)."""
+    if not isinstance(payload, dict):
+        return None
+    tool = payload.get("tool_name")
+    args = payload.get("tool_input")
+    if not isinstance(tool, str) or not isinstance(args, dict):
+        return None
+    shell = tool in SHELL_TOOLS
+    if not shell and not tool.startswith("mcp__"):
+        return None
+    from . import scrub as scrub_mod
+    for text in _all_strings(args):
+        if len(text) > MAX_COMMAND or (shell and not _SENDER_RE.search(text)):
+            continue
+        _tick()
+        if scrub_mod.written_out_key(text, _DEADLINE[0]):
+            return _Reason(WRITTEN_OUT_REASON)
+    return None
+
+
 # Read's output has no OFFICIALLY documented shape for PostToolUse
 # updatedToolOutput (a third-party-reported shape is masked best effort, see
 # post_check), so a Read is mainly guarded BEFORE it runs: the
@@ -2715,7 +2784,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
         what = (decide_steal(payload) or decide_env_failclosed(payload) or decide_store_access(payload)
                 or decide_mcp_paths(payload) or decide_secret_read(payload)
                 or decide_grep_probe(payload) or decide_outbound_key(payload)
-                or decide_git_guard(payload))
+                or decide_written_out_key(payload)
+                or decide_git_guard(payload) or decide_endless_loop(payload))
         if what:
             return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
         return 0, ""
@@ -2831,28 +2901,41 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     new, n = scrub_mod.mask_secrets(value, prints, deadline)
     if secrets and new != scrub_mod.WITHHELD_NOTICE and scrub_mod.loosely_contains(new, secrets, deadline):
         return scrub_mod.WITHHELD_NOTICE, n + 1
-    if _PROJECT_VALUES and new != scrub_mod.WITHHELD_NOTICE:
-        scrubber = scrub_mod.Scrubber(_PROJECT_VALUES)
-        new = scrubber.text(new)
-        n += scrubber.hits
+    if new != scrub_mod.WITHHELD_NOTICE and prints and scrub_mod.spread_stored_key(new, prints, deadline):
+        return scrub_mod.WITHHELD_NOTICE, n + 1      # a stored key with a filler between its characters
+    if _PROJECT_FORMS and new != scrub_mod.WITHHELD_NOTICE:
+        data = new.encode("utf-8", "surrogateescape")
+        for f in _PROJECT_FORMS:              # longest first, as in scrub.Scrubber
+            if f in data:
+                n += data.count(f)
+                data = data.replace(f, scrub_mod.REDACTED)
+        new = data.decode("utf-8", "replace")
     return new, n
 
 
 # The secret-looking values of the project's own keys files (projectmask.py),
 # for the one tool call being checked. Set by post_check, read by _mask_text.
 _PROJECT_VALUES: list = []
+# Their forms (scrub.forms), built ONCE per tool call. Not a scrub.Scrubber per text: its
+# constructor builds every prefix of every form (for streaming), which grows with the square of a
+# value's length: a 20 KB PEM key in .env cost about 5 seconds for each text field of every output.
+_PROJECT_FORMS: list = []
 
 
 def _load_project_values(payload) -> None:
     """Never raises: masking more is a bonus, never a blocker."""
     _PROJECT_VALUES[:] = []
+    _PROJECT_FORMS[:] = []
     try:
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd:
-            from . import projectmask
+            from . import projectmask, scrub as scrub_mod
             _PROJECT_VALUES[:] = projectmask.values(cwd, TEMPLATE_SUFFIXES)
+            found = {f for v in _PROJECT_VALUES for f in scrub_mod.forms(v)}
+            _PROJECT_FORMS[:] = sorted(found, key=len, reverse=True)
     except Exception:                          # noqa: BLE001
-        pass
+        _PROJECT_VALUES[:] = []
+        _PROJECT_FORMS[:] = []
 
 
 def _post_note(total: int) -> str:
@@ -3194,12 +3277,32 @@ def console_script() -> str | None:
     return None
 
 
+def _frozen_program(which=None) -> str:
+    """Full path to write into settings for the stand-alone program. A package
+    manager keeps each version in its own folder and a link to the current one
+    on PATH (Homebrew: bin/stuntkey -> Cellar/stuntkey/<version>/...). Writing
+    the versioned path would leave the hook pointing at nothing after an
+    upgrade, so when the `stuntkey` on PATH is a link to this very program,
+    that link's full path is written instead. Never one in the current folder."""
+    me = os.path.abspath(sys.executable)
+    found = (which or shutil.which)("stuntkey")
+    try:
+        if (found and not _in_current_folder(found)
+                and os.path.realpath(found) == os.path.realpath(me)):
+            return os.path.abspath(found)
+    except OSError:
+        pass
+    return me
+
+
 def hook_argv() -> list[str]:
     """The program and arguments Claude Code will start: the installed program
     by its full path, so nothing is looked up on a search path an agent could
     change; or, where there is no such program, this Python in isolated mode
     (-I: ignores the current folder and PYTHON* variables)."""
     from . import clients
+    if clients.frozen():            # the stand-alone program starts itself, by full path
+        return [_frozen_program(), "hook", "check"]
     me = clients.self_args()        # ["-m", "stuntkey"], or [path of stuntkey.pyz]
     script = console_script() if me[0] == "-m" else None
     if script:

@@ -257,7 +257,7 @@ def cmd_try(auto: bool = False, ask=input, out=None) -> int:
         "  a tiny server on this computer. Nothing goes out to the internet.\n")
     if not pause():
         return 0
-    from . import cli
+    from . import cli, clients
     from . import connect as connect_mod
     from . import keychain
     shown = _PracticeOut(out)
@@ -294,7 +294,7 @@ def cmd_try(auto: bool = False, ask=input, out=None) -> int:
             return 0
         out.flush()
         code = cli._cmd_run(
-            [recipe], [sys.executable, "-c",
+            [recipe], [clients.python_exe(), "-c",
                        f"import os; print('the key is:', os.environ['{VAR}'])"],
             env_file=".env", redact=True, prefer="keychain")
         out.write("  The key was hidden from the output, as shown above.\n"

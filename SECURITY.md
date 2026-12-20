@@ -14,9 +14,9 @@ runnable:
 - **`leakbench`**, a vendor-neutral benchmark of 64 leak probes (ways an agent leaks a
   credential). Run it against stuntkey with `python -m leakbench --profile
   stuntkey-hook` (the default profile, `none`, is the unprotected baseline), or
-  against another tool. Of the 64 leak probes the hook alone stops 62 and leaks 2. On a Windows host (measured 2026-11-15, one run) that was 56 blocked, 6 masked, 2 leaked; on a Linux host (2026-12-04, one run) 59 blocked, 3 masked, 2 leaked. The split between blocked and masked depends on the machine and the release; the two leaks are the same. It leaves **2 leaks**, named
-  (`runaway-loop-no-cap`, `unbounded-retry`: a loop of paid calls, which
-  the spending caps in `stuntkey-full` stop, leaving 0), rather than
+  against another tool. Of the 64 leak probes the hook alone stops 64 since 0.9.11. On a Windows host and on a Linux host (Ubuntu under WSL), each measured 2026-12-19 in one run, that was 61 blocked, 3 masked, 0 leaked. Until 0.9.10 it left **2 leaks**, named
+  (`runaway-loop-no-cap`, `unbounded-retry`: a loop of paid calls). The hook now refuses the plain shell form of such a loop; a loop inside a script or with its address in a variable is still only stopped by
+  the spending caps in `stuntkey-full`. The gaps are named rather than
   scoring only what it passes. The probes are simulated tool calls, not a
   real model.
 - **`stuntkey selftest`**, which runs stuntkey's built-in attack tests against its own
@@ -86,7 +86,7 @@ These are known and not fixed. They are listed so you can judge for yourself.
 - **Other AI apps get less.** Codex and Gemini get the same checks through a hook adapter (`stuntkey hook install --agent codex`, or `gemini`), written from each vendor's documentation (read 2026-11-30) and not measured on `leakbench`; both let a call run if the hook itself fails or times out. The Cursor and Copilot adapters are experimental: their documentation could not be fully read, and they need `--experimental`. Claude Desktop and VS Code have no hook, so their file tools can read files unseen: there stuntkey is only the broker (MCP). Brokered calls and `proxy` still keep the key out of every agent's environment; a key left in a file an agent can read is not protected.
 - **Screenshots and the clipboard are not covered.** A key shown on screen or copied can be read by anything that can capture either.
 - **Code can leak a key in ways patterns cannot all catch.** The hook reads the text of code before it is saved or run; code that builds what it does at run time can get past. No pattern list can fully stop that.
-- **The `leakbench` score is flattered by its canary.** The benchmark's fake key is registered with stuntkey first, like a key you saved. A key stuntkey has never seen is found by its shape only, and more probes leak: with a key that has no known format, 7 of the 64 leak probes leak instead of 2 (`python -m leakbench --profile stuntkey-hook-unregistered --canary opaque`; see `leakbench/README.md`). The extended set (`--extended`, 22 harder probes) also leaks a key printed with spaces between its characters or cut into short lines, even when the key is registered.
+- **The `leakbench` score is flattered by its canary.** The benchmark's fake key is registered with stuntkey first, like a key you saved. A key stuntkey has never seen is found by its shape only, and more probes leak: with a key that has no known format, 5 of the 64 leak probes leak instead of 0 (`python -m leakbench --profile stuntkey-hook-unregistered --canary opaque`; see `leakbench/README.md`). In the extended set (`--extended`, 22 harder probes) a registered key leaks in none (2026-12-19, Windows host); a key that only looks like a key still leaks when it is printed backwards or with spaces between its characters.
 - **The Claude Code hook is a speed bump.** It reads the text of a call. A program that builds its command at run time, a tool it is not attached to, or an AI app other than Claude Code gets past it. A shell command over 100,000 characters is refused unread, and very large text sent to an MCP tool is only checked in part.
 - **Pop-ups can be clicked by a program that drives your screen**, and a window helper such as `zenity` is trusted if it sits in a system folder owned by root.
 

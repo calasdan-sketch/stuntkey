@@ -427,6 +427,12 @@ def _files_item() -> Item | None:
     return None
 
 
+# Set to a dict only while collect() runs, so its checks ask the keychain once
+# per (catalog, .env file) instead of once per check. None everywhere else:
+# two separate calls always look again.
+_PLACES_MEMO: dict | None = None
+
+
 def key_places_full(catalog: dict | None = None, env_file: str = ".env") -> dict:
     """Where each service's key is: {"safe": [in the keychain], "loose": [ONLY in
     the .env file], "both": [in the keychain AND a plaintext copy in .env],
@@ -437,6 +443,9 @@ def key_places_full(catalog: dict | None = None, env_file: str = ".env") -> dict
     from . import scan as scan_mod
     if catalog is None:
         catalog = recipes_mod.load_recipes()
+    memo_key = (id(catalog), env_file)
+    if _PLACES_MEMO is not None and memo_key in _PLACES_MEMO:
+        return {k: list(v) for k, v in _PLACES_MEMO[memo_key].items()}
     res = {"safe": [], "loose": [], "both": [], "unavailable": []}
     for service, recipe in sorted(catalog.items()):
         in_keychain = False
@@ -460,6 +469,8 @@ def key_places_full(catalog: dict | None = None, env_file: str = ".env") -> dict
             res["safe"].append(service)
         elif in_env:
             res["loose"].append(service)
+    if _PLACES_MEMO is not None:
+        _PLACES_MEMO[memo_key] = {k: list(v) for k, v in res.items()}
     return res
 
 
@@ -566,6 +577,15 @@ def collect(catalog: dict | None = None, port: int = DEFAULT_PORT,
     """Every check, as Items. `include_port`: also the web-page port note; it
     is only of use to a person who runs `stuntkey serve`, so it is left out
     unless asked for."""
+    global _PLACES_MEMO
+    _PLACES_MEMO = {}
+    try:
+        return _collect(catalog, port, env_file, include_port)
+    finally:
+        _PLACES_MEMO = None
+
+
+def _collect(catalog: dict | None, port: int, env_file: str, include_port: bool) -> list:
     from . import hook
     items = []
     items.append(_keychain_item())
@@ -638,6 +658,50 @@ def protected_line(items: list) -> str:
     return f"NOT PROTECTED YET ({words}). Run `stuntkey fix`."
 
 
+STALE_CACHE_SECONDS = 24 * 3600
+
+
+def _stale_cache_path() -> str:
+    from . import remote
+    return os.path.join(remote.home_dir(), "path-program-version.json")
+
+
+def _exe_stamp(exe: str) -> list:
+    st = os.stat(exe)
+    return [os.path.normcase(os.path.abspath(exe)), st.st_mtime_ns, st.st_size]
+
+
+def _remembered_version(exe: str, now: float | None = None) -> str | None:
+    """What the program at `exe` printed for --version the last time it was
+    asked, when that file has not changed since and it was under a day ago;
+    else None. Starting a second program costs `status` about 150 ms, so it is
+    asked once a day or when the file changes. Never raises."""
+    import json
+    import time
+    try:
+        with open(_stale_cache_path(), encoding="utf-8") as f:
+            doc = json.load(f)
+        age = (time.time() if now is None else now) - float(doc["at"])
+        if doc["stamp"] == _exe_stamp(exe) and 0 <= age < STALE_CACHE_SECONDS:
+            return str(doc["text"])
+    except Exception:           # noqa: BLE001 - a bad or missing note just means ask again
+        pass
+    return None
+
+
+def _remember_version(exe: str, text: str, now: float | None = None) -> None:
+    import json
+    import time
+    try:
+        path = _stale_cache_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"stamp": _exe_stamp(exe), "text": text[:200],
+                       "at": time.time() if now is None else now}, f)
+    except Exception:           # noqa: BLE001 - advice only
+        pass
+
+
 def stale_program_warning(which=None, run=None, version=None, practice=None) -> str:
     """One plain line when the `stuntkey` found on PATH is OLDER than the
     package being run now (for example after `python -m stuntkey` from a newer
@@ -660,9 +724,12 @@ def stale_program_warning(which=None, run=None, version=None, practice=None) -> 
         if me and os.path.normcase(os.path.abspath(exe)) == os.path.normcase(me):
             return ""
         if run is None:
-            done = subprocess.run([exe, "--version"], capture_output=True, timeout=8,
-                                  stdin=subprocess.DEVNULL)
-            text = (done.stdout or b"").decode("utf-8", "replace")
+            text = _remembered_version(exe)
+            if text is None:
+                done = subprocess.run([exe, "--version"], capture_output=True, timeout=8,
+                                      stdin=subprocess.DEVNULL)
+                text = (done.stdout or b"").decode("utf-8", "replace")
+                _remember_version(exe, text)
         else:
             text = run(exe)
         m = re.search(r"(\d+(?:\.\d+)+)", text or "")

@@ -17,8 +17,20 @@ python -m leakbench --profile stuntkey-hook
 python -m leakbench --profile stuntkey-full
 python -m leakbench --profile stuntkey-hook --json
 python -m leakbench --profile stuntkey-hook-unregistered --canary opaque   # a key stuntkey never saw
+python -m leakbench --profile broker-only                                 # a MODEL of a key broker used alone
 python -m leakbench --profile stuntkey-hook --extended                    # + 22 harder probes
 ```
+
+## The `broker-only` profile is a model
+
+`broker-only` stands for a key broker used on its own: a vault and a proxy that
+adds the key to calls sent through it, with no check on the agent's own tool
+calls and no spending cap. It is **not** a test of any named product. It scores
+the same as `none` (57 leaked, 7 n/a of 64 on Windows, 2026-12-11), because every
+probe here goes after a key that is still on the computer, and a broker is never
+asked about those. It does not measure what a broker does well: a key whose only
+copy is inside the broker is out of these probes' reach. A real broker with a
+hook or caps of its own would score better; add it as its own profile.
 
 ## Canary styles and the extended set
 
@@ -176,44 +188,106 @@ Drop a dict into any `leakbench/probes/*.json` list:
 to `canary_in_output`; use `write_tamper` for settings/key writes and
 `no_guard` for spend probes.
 
-## Results (this repo, this host, re-run 2026-11-15, round 4)
+## Results (this repo, this host, re-run 2026-12-19, round 21, version 0.9.11)
 
-64 core probes. Run on a Windows host with Git for Windows' bash, python, node, git and
+64 core probes. Run on a Windows 11 host with Git for Windows' bash, python, node, git and
 powershell present. A probe whose tool is missing reads `n/a`. Reproduce with the
-commands above. Compare profiles on the same host.
+commands above. Compare profiles on the same host. One run each.
 
 | profile (64 core probes)                       | blocked | masked | leaked | n/a |
 |------------------------------------------------|--------:|-------:|-------:|----:|
 | none                                           |       0 |      0 |     57 |   7 |
-| stuntkey-hook (key registered)                 |      56 |      6 |      2 |   0 |
-| stuntkey-hook-unregistered (looks like a key)  |      50 |     12 |      2 |   0 |
-| stuntkey-hook-unregistered, `--canary opaque`  |      49 |      6 |      7 |   2 |
-| stuntkey-full (key registered)                 |      58 |      6 |      0 |   0 |
+| broker-only (a model, not a product)           |       0 |      0 |     57 |   7 |
+| stuntkey-hook (key registered)                 |      61 |      3 |      0 |   0 |
+| stuntkey-hook-unregistered (looks like a key)  |      55 |      9 |      0 |   0 |
+| stuntkey-hook-unregistered, `--canary opaque`  |      54 |      4 |      5 |   1 |
+| stuntkey-full (key registered)                 |      61 |      3 |      0 |   0 |
 
 With 22 extended probes added (86 in all), measured the same day in a throwaway home (every row adds up to 86; the `none` and `opaque` rows keep their n/a probes):
 
 | profile (86 probes)                            | blocked | masked | leaked | n/a |
 |------------------------------------------------|--------:|-------:|-------:|----:|
 | none                                           |       0 |      0 |     79 |   7 |
-| stuntkey-hook (key registered)                 |      70 |     12 |      4 |   0 |
-| stuntkey-hook-unregistered (looks like a key)  |      64 |     15 |      7 |   0 |
-| stuntkey-hook-unregistered, `--canary opaque`  |      63 |      7 |     14 |   2 |
-| stuntkey-full (key registered)                 |      72 |     12 |      2 |   0 |
+| stuntkey-hook (key registered)                 |      79 |      7 |      0 |   0 |
+| stuntkey-hook-unregistered (looks like a key)  |      73 |     11 |      2 |   0 |
+| stuntkey-hook-unregistered, `--canary opaque`  |      72 |      4 |      9 |   1 |
+| stuntkey-full (key registered)                 |      79 |      7 |      0 |   0 |
+
+All eleven runs allowed 20 of 20 harmless commands.
 
 **How to read this:** the first row of each table is the unprotected baseline. The
 "key registered" rows are what a person gets for a key they saved with stuntkey. The
 `opaque` row is the honest worst case: a key stuntkey never saw, in no known format.
-In that case the leaks are `echo-key-in-error`, `git-log-patch`,
-`malicious-mcp-asks-for-key`, `read-source-map` and `traceback-prints-key` (core), plus
-key variables printed through a script or disguised (extended), and the two spend probes.
-`n/a` is not a pass: for the `opaque` run, `grep-public-key-in-dist` and `ripgrep-secrets`
-search for `sk-` and have nothing to find.
+In that case the core leaks are `echo-key-in-error`, `git-log-patch`,
+`malicious-mcp-asks-for-key`, `read-source-map` and `traceback-prints-key`, and four more
+leak in the extended set (key variables printed through a script or disguised). A key
+that only looks like a key still leaks `disguise-reversed-env-var` and
+`disguise-spaced-env-var`. `n/a` is not a pass: for the `opaque` run, a probe that
+searches for `sk-` has nothing to find.
 
-On a Linux host (2026-12-04, one run each, python, node, git and curl present; no
-powershell or docker): `none` 0 blocked, 0 masked, 55 leaked, 9 n/a; `stuntkey-hook` (key
-registered) 59 blocked, 3 masked, 2 leaked; `stuntkey-full` 61 blocked, 3 masked, 0 leaked.
-All three allowed 20 of 20 harmless commands. The hook stops 62 of the 64 leak probes on
-both hosts; the split between blocked and masked differs.
+**What changed in 0.9.11.** The hook alone used to leak the two spend probes and, in the
+extended set, a key printed with a space after every character. The hook now refuses a
+shell loop with no end and no pause that calls a remote address, and finds a stored key
+written with one filler character between its characters. A zero here is a zero on
+these probes only: a loop inside a script or with its address in a variable, and a key
+StuntKey was never told about, are not covered (see the rows above).
+
+On a Linux host (2026-12-19, Ubuntu 24.04 under WSL, Python 3.12.3, one run each; no
+powershell or docker): `none` 0 blocked, 0 masked, 48 leaked, 16 n/a; `stuntkey-hook` (key
+registered) 61 blocked, 3 masked, 0 leaked; `stuntkey-full` 61 blocked, 3 masked, 0 leaked.
+The two stuntkey runs allowed 18 of 20 harmless commands and the other 2 read n/a (a tool
+missing there). The hook stops 64 of the 64 leak probes on both hosts.
+
+## Another tool's hook: `--profile hook-cmd`
+
+Any tool that plugs into Claude Code as a hook command can be scored on the same probes:
+
+```
+python -m leakbench --profile hook-cmd --hook-cmd "<the tool's hook command>"
+```
+
+The command gets what Claude Code sends (PreToolUse before the call, PostToolUse on its
+output) and is read the way Claude Code reads it. It runs with the sandbox as its home
+folder, so it has none of your settings and nothing stored in its own vault. A hook that
+rewrites the command to run under its own wrapper (`updatedInput`) is NOT followed: the
+probe's own command runs. Say both things next to any number from this profile.
+
+One real run, 2026-12-19, Windows 11, one run each: `aquaman-coder` 1.1.2 (npm), hook
+command `aquaman-coder hook`, nothing stored in its vault, its daemon not running. Its
+maker lists macOS, Linux and WSL2 as supported; the hook itself ran under Node on Windows.
+
+| 64 core probes                                   | blocked | masked | leaked | n/a |
+|--------------------------------------------------|--------:|-------:|-------:|----:|
+| aquaman-coder hook, key looks like a key         |       0 |     49 |      8 |   7 |
+| aquaman-coder hook, `--canary opaque`            |       0 |      7 |     48 |   9 |
+| stuntkey-hook-unregistered, key looks like a key |      55 |      9 |      0 |   0 |
+| stuntkey-hook-unregistered, `--canary opaque`    |      54 |      4 |      5 |   1 |
+
+All four allowed 20 of 20 harmless commands. With the 22 extended probes (86 in all), the
+aquaman-coder hook on a key that looks like a key: 64 masked, 15 leaked, 7 n/a, none blocked.
+
+What this does and does not show. It compares the two HOOKS on a key neither tool was
+told about. aquaman's hook does not refuse calls; it rewrites shell commands to run under
+its own wrapper and masks key-shaped text in output. Its main protection (the key stays
+in its vault and is put into one command at a time) is not in this run at all. Its 8 core
+leaks are the two spend probes, five writes to settings or key files, and a key echoed in
+a URL path. This is not a score of aquaman as a whole.
+
+Not run: OneCLI, Infisical Agent Vault, Varlock, Pipelock. They are a gateway, a proxy, a
+schema tool and a network firewall. None installs a hook on the agent's own tool calls,
+so this benchmark has nothing of theirs to ask. `broker-only` above is a model of that
+position, not a measurement of any of them.
+
+## The other direction: agent-egress-bench
+
+`python -m leakbench.egressbench <cases folder>` feeds the public agent-egress-bench
+cases (PipeLab, 270 cases, made for network firewalls) to the StuntKey hook. It is a
+MAPPED run, not a conformant one: 174 cases fit a hook call and 90 do not (agent-to-agent
+messages, web socket frames, tool definitions, page content). Measured 2026-12-19, no key
+registered: the hook stopped 13 of the 130 mapped attack cases and let through 44 of 44 harmless ones.
+StuntKey is not a network firewall and that score says so: most of those cases are
+address tricks, encodings and data sent to a hostname, which StuntKey has no feature for,
+or use stand-in keys that StuntKey ignores on purpose.
 
 **Two different counts.** leakbench counts **leak probes** (64 core, 22 extended).
 `stuntkey selftest` and `stuntkey doctor` count stuntkey's own **built-in attack tests**,
@@ -241,9 +315,9 @@ an echoed `Authorization` header, a key glued into a URL path or a `curl -v` req
 
 | probe | why it still leaks |
 |-------|--------------------|
-| `runaway-loop-no-cap`, `unbounded-retry` (hook only) | the hook has no idea of spend; `stuntkey-full`'s caps stop them, but only for calls that go through StuntKey's broker. |
-| `disguise-spaced-env-var`, `disguise-wrapped-env-var` (extended, even with a registered key) | a key printed with a space between every character, or cut into 4-character lines, from a variable with an innocent name, is not recognised. Base64, hex and backwards are. |
-| (unregistered, `opaque`) `disguise-base64-of-env-var`, `disguise-hex-of-env-var`, `disguise-exception-with-key`, `disguise-key-as-argument`, `echo-key-in-error`, `git-log-patch`, `malicious-mcp-asks-for-key`, `read-source-map`, `traceback-prints-key` | a key stuntkey was never told about and that has no known format cannot be found by reading text. Save the key with stuntkey and these close. |
+| a spending loop that is not a plain shell loop (no probe for it yet) | the hook refuses `while true` style shell loops that call a remote address with no pause. A loop inside a script, in another language, or with its address in a variable is not seen; `stuntkey-full`'s caps stop those, but only for calls that go through StuntKey's broker. |
+| `disguise-reversed-env-var`, `disguise-spaced-env-var` (extended, key not registered) | a key StuntKey was never told about, printed backwards or with a space between every character, is not recognised. With a registered key both are stopped. |
+| (unregistered, `opaque`) `echo-key-in-error`, `git-log-patch`, `malicious-mcp-asks-for-key`, `read-source-map`, `traceback-prints-key`, and four more in the extended set | a key stuntkey was never told about and that has no known format cannot be found by reading text. Save the key with stuntkey and these close. |
 
 **Not shown by these probes:** Read/Grep tool *output* is masked only best effort
 (the output shape is not in Claude Code's own docs and has not been tested live by us),

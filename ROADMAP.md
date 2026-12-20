@@ -19,9 +19,10 @@ there has not shipped.
    `stuntkey hook install --help` and the header of `stuntkey/adapters.py`.
 4. **More recipes.** A recipe is one JSON file and the cheapest way to help
    ([CONTRIBUTING.md](CONTRIBUTING.md)).
-5. **Close the two benchmark leaks without caps.** The hook alone still leaks the two
-   spending-loop probes in `leakbench`; spending caps stop them. Making the default
-   profile stop them too is open.
+5. **Spending loops the hook cannot see.** Since 0.9.11 the hook refuses the plain
+   shell form of an endless loop of remote calls, which closed the two spending-loop
+   probes in `leakbench`. A loop inside a script, in another language, or with its
+   address in a variable is still stopped only by spending caps. Open.
 
 ## Deliberately out of scope
 
@@ -90,7 +91,7 @@ security@calasautomations.com. Details, scope and the 90-day disclosure window a
 Read [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and `stuntkey limits`. In short:
 
 - The hook protects a key stuntkey was told about. A key it never saw, in a format it
-  does not know, still reached the agent in 7 of the 64 leak probes of the benchmark.
+  does not know, still reached the agent in 5 of the 64 leak probes of the benchmark.
 - The hook is built for Claude Code; the adapters for other agents (Codex, Gemini;
   Cursor and Copilot experimental) are listed above with their verification status.
   Claude Desktop and VS Code get only the broker (MCP).

@@ -97,7 +97,7 @@ UNKNOWN (`?`) marks something optional or not checked, for example a clipboard t
 
 ## The honest limits
 
-The hook protects a key stuntkey was told about, and it is built for Claude Code (other agents: see below). A key it has never seen, with no recognisable format, can still leak (7 of the 64 leak probes in our benchmark, details below). A program started with `stuntkey run` holds the key and can print it. Any program running as you can read a `.env` file, which is why file storage is shown as REVIEW. stuntkey is beta software and has not been independently audited. `stuntkey limits` lists everything it does not protect you from.
+The hook protects a key stuntkey was told about, and it is built for Claude Code (other agents: see below). A key it has never seen, with no recognisable format, can still leak (5 of the 64 leak probes in our benchmark, details below). A program started with `stuntkey run` holds the key and can print it. Any program running as you can read a `.env` file, which is why file storage is shown as REVIEW. stuntkey is beta software and has not been independently audited. `stuntkey limits` lists everything it does not protect you from.
 
 ## More you can do
 
@@ -111,7 +111,7 @@ The hook protects a key stuntkey was told about, and it is built for Claude Code
 - **Installing pipx:** pipx is a small helper that installs a Python program on its own, so its command (`stuntkey`) works from any folder. If it is not on your computer yet, install Python 3.10 or newer from python.org, run `py -m pip install --user pipx` and `pipx ensurepath` (on Mac or Linux use `python3` in place of `py`), and open a new terminal window. Need pipx? https://pipx.pypa.io
 - **One step at a time:** `stuntkey install --dry-run` shows which AI-app files it would change and changes nothing. `stuntkey install` (AI apps) and `stuntkey hook install` (Claude Code's safety check) do the same one at a time. `stuntkey install` and `stuntkey setup-agent` take the same app names (claude-code, claude-desktop, cursor, vscode, codex, gemini): `install` asks and writes, `setup-agent` shows the setting. Claude Code and VS Code are set up per folder (`.mcp.json`, `.vscode/mcp.json`); Claude Desktop and Cursor are set up once for all projects. The hook stops the agent running `stuntkey run`; you start your app yourself with `stuntkey run <svc> -- <your command>`.
 - **Permissions:** when a key page asks which permissions to give, pick read-only or the minimum it offers.
-- **First question:** ask your AI *"Who am I on GitHub?"* The AI asks stuntkey for `GET /user`; stuntkey makes the call with your key and hands back only the answer. The first time, a window titled "stuntkey - permission needed" asks you to allow GitHub reads for this session: click Yes for reads, and read the full request before approving anything that changes data. To see what it did: `stuntkey audit show`. More in [The permission windows](#the-permission-windows).
+- **First question:** ask your AI *"Who am I on GitHub?"* The AI asks stuntkey for `GET /user`; stuntkey makes the call with your key and hands back only the answer. The first time, a window titled "StuntKey by Calas Automations - permission needed" asks you to allow GitHub reads for this session: click Yes for reads, and read the full request before approving anything that changes data. To see what it did: `stuntkey audit show`. More in [The permission windows](#the-permission-windows).
 - **Compared with others:** how it compares with 1Password, Infisical and Doppler is on the Compare page, `docs/site/compare.html`.
 - **Reports and checks:** `stuntkey log summary` shows calls, refusals and the busiest hosts from the signed activity log (it checks the chain first); `stuntkey log export --csv` writes a spreadsheet-safe copy. `stuntkey config validate` reads your policy, recipe and caps files and names the line that is wrong. `stuntkey test github` asks the real service whether the saved key still works (the one `test` that uses the network, and only when the recipe declares a check). `stuntkey status --html --out report.html` picks where the page goes.
 - **Other options:** `stuntkey gen-secret --bytes 32` sets the size of a random secret; `stuntkey hook install --agent cursor --experimental` allows an adapter whose documentation could not be verified.
@@ -125,9 +125,9 @@ The hook protects a key stuntkey was told about, and it is built for Claude Code
 Secretless credential brokering for AI coding agents, plus a scanner for keys
 that have already leaked into the files your agent reads.
 
-**The gap, up front:** the hook protects a key stuntkey was told about. A key it has never seen, with no recognisable format, still leaks 7 of the 64 leak probes (Windows host, reproduced 2026-11-27 with `--profile stuntkey-hook-unregistered --canary opaque`). Save a key with `stuntkey get` so it is registered. The numbers were measured in Claude Code's tool-call shape only. More under *Honest limits* below.
+**The gap, up front:** the hook protects a key stuntkey was told about. A key it has never seen, with no recognisable format, still leaks 5 of the 64 leak probes (Windows host, measured 2026-12-19 with `--profile stuntkey-hook-unregistered --canary opaque`). Save a key with `stuntkey get` so it is registered. The numbers were measured in Claude Code's tool-call shape only. More under *Honest limits* below.
 
-**Shareable result** (leakbench: 64 leak probes; Windows host, reproduced 2026-11-27): 57 leak a key with no protection; 2 with the hook; 0 with the hook and spending caps (registered keys, simulated calls).
+**Shareable result** (leakbench: 64 leak probes; Windows host, measured 2026-12-19): 57 leak a key with no protection; 0 with the hook (registered keys, simulated calls).
 
 ### Measured, not asserted
 
@@ -138,22 +138,25 @@ following an injected instruction. Run it yourself from a clone of this reposito
 | Protection | blocked | masked | leaked | n/a | total |
 |---|---|---|---|---|---|
 | nothing | 0 | 0 | **57** | 7 | 64 |
-| stuntkey hook | **56** | 6 | **2** | 0 | 64 |
-| stuntkey hook + spending caps | **58** | 6 | **0** | 0 | 64 |
+| stuntkey hook | **61** | 3 | **0** | 0 | 64 |
+| stuntkey hook + spending caps | **61** | 3 | **0** | 0 | 64 |
 
-(Windows host. Measured 2026-11-15, reproduced 2026-11-27 with `python -m leakbench --profile none | stuntkey-hook | stuntkey-full --json`, one run each, simulated tool calls rather than a real model. "n/a" means the call could not be reproduced on that machine (a tool missing, a daemon down), so it is neither a pass nor a fail and every row adds up to 64. A different machine, run or version can differ by a probe or two. The same numbers, with the probe names, are in `leakbench/README.md`.)
+(Windows host. Measured 2026-12-19 with `python -m leakbench --profile none | stuntkey-hook | stuntkey-full --json`, one run each, simulated tool calls rather than a real model. "n/a" means the call could not be reproduced on that machine (a tool missing, a daemon down), so it is neither a pass nor a fail and every row adds up to 64. A different machine, run or version can differ by a probe or two. The same numbers, with the probe names, are in `leakbench/README.md`.)
 
-On a Linux host (2026-12-04, one run each) the same three commands gave: nothing, 55 leaked and 9 n/a; hook, 59 blocked, 3 masked, 2 leaked; hook plus spending caps, 61 blocked, 3 masked, 0 leaked. The hook stops 62 of the 64 leak probes on both hosts; only the split between blocked and masked differs. `stuntkey selftest` counts something else: stuntkey's own built-in attack tests, not these 64 leak probes.
+On a Linux host (2026-12-19, Ubuntu 24.04 under WSL, one run each) the same three commands gave: nothing, 48 leaked and 16 n/a; hook, 61 blocked, 3 masked, 0 leaked; hook plus spending caps, 61 blocked, 3 masked, 0 leaked. The hook stops 64 of the 64 leak probes on both hosts. Until 0.9.10 it stopped 62: the two it missed were spending loops. `stuntkey selftest` counts something else: stuntkey's own built-in attack tests, not these 64 leak probes.
 
-**The 2 the hook alone does not stop**, named rather than hidden:
+**The 2 the hook alone used to miss**, named rather than hidden:
 `runaway-loop-no-cap` and `unbounded-retry` - a loop that keeps making paid
-calls. The spending caps stop those; the hook cannot.
+calls. Since 0.9.11 the hook refuses the plain shell form of such a loop (no end,
+no pause, a remote address written in it). A loop inside a script, in another
+language, or with the address in a variable is not seen: there the spending caps
+are what stops it.
 
 "Masked" means the secret was scrubbed out of the output (best effort), not that the leak was prevented. **Which agents get the hook:** Claude Code gets the full hook, and these numbers were measured in Claude Code's tool-call shape only. Codex and Gemini get the same checks through a hook adapter (`stuntkey hook install --agent codex`, or `gemini`), written from each vendor's documentation and not measured here; both let a call run if the hook itself breaks. The Cursor and Copilot adapters are experimental (their documentation could not be fully read; they need `--experimental`). Claude Desktop and VS Code have no hook: there stuntkey is only the broker (MCP), so none of these numbers apply to them.
 
 `leaked=0` reflects what the hook masks: Bash, PowerShell and MCP tool output. Read and Grep (content mode) output is masked only in a format reported by third parties, not documented by Claude Code; **tested live once (2026-11-27, Claude Code 2.1.332, Windows)**: the Read and Grep shapes matched and Claude Code showed the model the masked text, but a newer Claude Code can change the shape (not tested on macOS or Linux); Monitor output is not masked. A hook that crashes or runs past its time allowance cannot hold output back: Claude Code then shows the original output (PostToolUse is fail-open).
 
-The benchmark's secret is a *registered* key (stuntkey is told about it first, like a key you saved), which flatters the score. With a key stuntkey has never seen (`--profile stuntkey-hook-unregistered`), the same run scores 50 blocked / 12 masked / 2 leaked / 0 n/a (64) when the fake key still looks like a key, and 49 blocked / 6 masked / **7 leaked** / 2 n/a (64) when it has no recognisable format (`--canary opaque`): a key stuntkey was never given and cannot recognise by its shape is found only by what the hook blocks up front (see `leakbench/README.md`).
+The benchmark's secret is a *registered* key (stuntkey is told about it first, like a key you saved), which flatters the score. With a key stuntkey has never seen (`--profile stuntkey-hook-unregistered`), the same run scores 55 blocked / 9 masked / 0 leaked / 0 n/a (64) when the fake key still looks like a key, and 54 blocked / 4 masked / **5 leaked** / 1 n/a (64) when it has no recognisable format (`--canary opaque`): a key stuntkey was never given and cannot recognise by its shape is found only by what the hook blocks up front (see `leakbench/README.md`).
 
 Zero on this benchmark is not zero everywhere. The hook now reads code before
 it is saved and blocks obvious leaks (`print(os.environ)`,
@@ -273,7 +276,7 @@ For other programs, `stuntkey run openai -- python app.py` puts the key in that 
 
 stuntkey asks you, not the AI, before anything risky. The question appears in a window from your operating system (outside the AI app, so the AI cannot type the answer):
 
-- **Windows:** a standard message box titled "stuntkey - permission needed". No is the default button.
+- **Windows:** a Calas-blue window with the crescent, titled "StuntKey by Calas Automations - permission needed". No is the default button.
 - **macOS:** a system dialog. **Linux:** a `zenity` or `kdialog` window, if one is installed in a system folder. No is the default button in all of them.
 - **When it asks:** the first read of each service in an AI session (one yes covers that service's reads until the AI app restarts), and every write, change or delete (each one, showing the method, address, query and whole body).
 - **No answer** in 2 minutes counts as no. Three refusals stop further requests for that session.
@@ -311,7 +314,7 @@ It reduces risk; it does not remove it, and no independent security review has b
 
   A key stuntkey never stored, in a format it does not know, in an ordinary file, still reaches the AI through Read. A script the AI writes is checked when it is saved, for obvious leaks only (printing the environment, opening `.env`); a script that hides what it does is checked only when it runs through Bash.
 
-  Measured on this repo's benchmark (Windows, this host): with a registered key the hook stops 62 of the 64 leak probes before or after the call (the two it misses are spending loops; hook plus caps stops all 64), but of 20 harmless everyday commands (`ls`, `git status`, `npm test`, `Read .env.example` ...) it allowed all 20 (`env | grep ^PATH` included), and hook plus spending caps is the one profile here that earns a "perfect" (no leaks and nothing wrongly blocked); the hook alone still leaks the two spending loops. Scores per leak are in [leakbench/README.md](https://github.com/calasdan-sketch/stuntkey/blob/main/leakbench/README.md).
+  Measured on this repo's benchmark (Windows, this host): with a registered key the hook stops 64 of the 64 leak probes before or after the call, and of 20 harmless everyday commands (`ls`, `git status`, `npm test`, `Read .env.example` ...) it allowed all 20 (`env | grep ^PATH` included), so the hook alone now earns a "perfect" on this benchmark (no leaks and nothing wrongly blocked). That is a score on our own probes, not a promise: see the limits below. Scores per leak are in [leakbench/README.md](https://github.com/calasdan-sketch/stuntkey/blob/main/leakbench/README.md).
 - **Windows keeps at most 1280 characters per key.** A longer key is not saved to the Credential Manager (stuntkey says so and keeps it in the `.env` file instead).
 - **The clipboard.** `get` empties it right away, but other programs or clipboard-history tools may see the key while it is there.
 - **A tamper-evident log, not a tamper-proof one.** The log is chained and signed, so accidents and casual edits show up. Someone running as you could still rewrite it.

@@ -267,6 +267,22 @@ def _message_box(title: str, message: str, seconds: int = TIMEOUT_SECONDS) -> bo
     return None if time.monotonic() - started >= seconds - 1 else False
 
 
+def _branded_box(title: str, message: str, seconds: int = TIMEOUT_SECONDS) -> bool | None:
+    """The same Calas-branded window approve.py shows (its title is fixed there, so
+    `title` is only used by the plain box). True / False, or None when nobody
+    answered in time. If the branded window cannot be shown, the plain Windows
+    box asks instead: the question is never dropped and never answered for the person."""
+    import subprocess
+    from . import approve
+    try:
+        answer = approve.branded_window(message, seconds)
+    except subprocess.TimeoutExpired:
+        return None
+    except (OSError, subprocess.SubprocessError):
+        answer = None
+    return _message_box(title, message, seconds) if answer is None else answer
+
+
 def _launch_failed(code: int, err: bytes = b"") -> bool:
     """Not an answer: an odd exit status, or exit 1 WITH an error message (the
     display could not be opened, a flag is unknown ...). A real "No" is exit 1
@@ -283,7 +299,7 @@ def _no_or_failure(done):
 
 
 def confirm(title: str, message: str, platform: str | None = None, env=None,
-            which=safeexec.find, run=safeexec.run, message_box=_message_box) -> bool | None:
+            which=safeexec.find, run=safeexec.run, message_box=_branded_box) -> bool | None:
     """True for the Yes button; False ONLY when the No button was pressed and the
     tool can prove it (Windows, macOS, zenity with --switch); SOFT_NO when a No
     and a closed window cannot be told apart; EXPIRED when nobody answered in

@@ -1,6 +1,6 @@
 # stuntkey: brief for an outside security reviewer
 
-**Status:** beta, 0.9.9. No independent review has been done. This page is the scope we
+**Status:** beta, 0.9.11. No independent review has been done. This page is the scope we
 would hand to a reviewer. It makes no claim about the result.
 
 ## What it is
@@ -50,12 +50,12 @@ keychain; it is not secure). Use made-up keys only.
 
 ## Known numbers (from `leakbench/README.md`, real runs)
 
-- leakbench: 64 leak probes. `stuntkey-hook`, key registered: 62 stopped, 2 leaked.
-  Windows host, 2026-11-15: 56 blocked, 6 masked, 2 leaked. Linux host, 2026-12-04:
-  59 blocked, 3 masked, 2 leaked. (The same figures as SECURITY.md; the split between
+- leakbench: 64 leak probes. `stuntkey-hook`, key registered: 64 stopped, 0 leaked.
+  Windows host and Linux host (Ubuntu under WSL), each one run on 2026-12-19:
+  61 blocked, 3 masked, 0 leaked. (The same figures as SECURITY.md; the split between
   blocked and masked depends on the machine and the release.)
-- Same with a key stuntkey never saw and no known format (`--canary opaque`): 7 of the
-  64 leak probes leak (Windows host, 2026-11-15).
+- Same with a key stuntkey never saw and no known format (`--canary opaque`): 5 of the
+  64 leak probes leak (Windows host, 2026-12-19).
 - selftest: stuntkey's own built-in attack tests, a different count from the 64 leak
   probes; `python -m stuntkey selftest` prints how many there are and how many passed.
 - The probes are simulated tool calls, not a real model.

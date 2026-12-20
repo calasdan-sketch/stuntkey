@@ -1003,6 +1003,50 @@ def has_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float |
         return True
 
 
+# Round 21: a stored key written with ONE filler character after each of its characters
+# (`sed 's/./& /g'`, `fold -w1`, a dash or a dot between the letters). The keychain copy of a
+# key finds this in loosely_contains(); this finds it from the fingerprint file alone, which
+# is all the output check has when the keychain cannot be read.
+SPREAD_MIN = 12              # key characters in a row, each followed by the same filler
+SPREAD_MAX_RUNS = 64         # most such runs looked at in one text
+SPREAD_FILLERS = " \t\n-_.,:|/+*;"
+_SPREAD_RES: dict = {}
+
+
+def _spread_re(filler: str):
+    rx = _SPREAD_RES.get(filler)
+    if rx is None:
+        rx = _SPREAD_RES[filler] = re.compile(r"(?:\S%s){%d,}\S?" % (re.escape(filler), SPREAD_MIN))
+    return rx
+
+
+def spread_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float | None = None) -> bool:
+    """Is a stored key in `text` with one filler character between its characters
+    (by fingerprint only)? Each run of "character, filler, character, filler" is read
+    without the fillers and checked like any other text. Out of time counts as yes."""
+    salt, hashes = prints
+    if not hashes or len(text) < 2 * SPREAD_MIN:
+        return False
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    text = text.replace("\r\n", "\n")
+    try:
+        runs = 0
+        for filler in SPREAD_FILLERS:
+            if filler not in text:
+                continue
+            for m in _spread_re(filler).finditer(text):
+                _tick(deadline)
+                runs += 1
+                if runs > SPREAD_MAX_RUNS:
+                    return False     # ponytail: a text with more spaced runs than this is a table, not a key
+                if next(_all_stored_spans(m.group()[::2], salt, hashes, deadline), None) is not None:
+                    return True
+    except (CheckTimeout, MemoryError, RecursionError):
+        return True
+    return False
+
+
 _RULES = None
 
 
@@ -1017,6 +1061,39 @@ def _format_rules():
                   if r.trusted and not r.disabled]
     return _RULES
 
+
+def written_out_key(text: str, deadline: float | None = None) -> bool:
+    """Is a key WRITTEN OUT in `text` in a vendor's own documented format, or a private
+    key block? Stricter than mask_secrets on purpose (it decides a refusal, not a mask):
+    only the shipped "known" formats, never the loose guesses (`Bearer <anything>`,
+    `password=<anything>`, a password in a URL), and never a stand-in such as
+    `sk-xxxxxxxx` or a key from a vendor's documentation. Out of time counts as no:
+    a refusal needs a finding."""
+    if len(text) < 16 or not _MAYBE_KEY_RE.search(text):
+        return False
+    from . import recipes as recipes_mod
+    from . import scan as scan_mod
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    try:
+        if scan_mod.PRIVATE_KEY_RE.search(text):
+            return True
+        global _STRICT_RULES
+        if _STRICT_RULES is None:
+            _STRICT_RULES = [r.regex for r in scan_mod.build_rules(recipes_mod.load_recipes())
+                             if r.trusted and not r.disabled and r.confidence == "known"]
+        for off, win, _final in _windows(text):
+            for rx in _STRICT_RULES:
+                _tick(deadline)
+                for m in rx.finditer(win):
+                    if not scan_mod.is_placeholder(m.group()):
+                        return True
+    except (CheckTimeout, MemoryError, RecursionError):
+        return False
+    return False
+
+
+_STRICT_RULES = None
 
 # a cheap first look: without one of these there is no key format to find
 _MAYBE_KEY_RE = re.compile(r"[A-Za-z0-9_\-+/=.~]{16,}|PRIVATE KEY|://[^\s@/]+:|"

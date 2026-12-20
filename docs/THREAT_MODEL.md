@@ -145,9 +145,9 @@ network layer.
   does.
 - **The `leakbench` score.** Its fake key is registered with stuntkey first, which
   flatters the result; a key stuntkey has never seen is found by shape only. With a
-  key of no known format, 7 of the 64 leak probes leak instead of 2, and the extended
-  set also leaks a key printed spaced out or cut into short lines (see
-  `leakbench/README.md`).
+  key of no known format, 5 of the 64 leak probes leak instead of 0, and in the extended
+  set a key that only looks like a key still leaks when printed backwards or spaced
+  out (see `leakbench/README.md`).
 - **Memory.** Python cannot reliably wipe a secret from memory.
 - **A compromised vendor**, or one that logs your key itself.
 - **The OAuth token fetch** is checked to be public and ignores proxies, but it

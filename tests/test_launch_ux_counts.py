@@ -165,8 +165,8 @@ class OneWordPerCount(unittest.TestCase):
 
 
 class SecurityAndTheBriefAgree(unittest.TestCase):
-    WINDOWS = "56 blocked, 6 masked, 2 leaked"
-    LINUX = "59 blocked, 3 masked, 2 leaked"
+    WINDOWS = "61 blocked, 3 masked, 0 leaked"
+    LINUX = "61 blocked, 3 masked, 0 leaked"
 
     def test_the_same_hook_scores_in_both(self):
         sec, brief = flat("SECURITY.md"), flat("docs", "SECURITY_REVIEW_BRIEF.md")
@@ -193,11 +193,11 @@ class SecurityAndTheBriefAgree(unittest.TestCase):
 
     def test_the_readme_table_says_which_machine(self):
         text = flat("README.md")
-        self.assertIn("(Windows host. Measured 2026-11-15, reproduced 2026-11-27", text)
-        self.assertIn("On a Linux host (2026-12-04", text)
-        self.assertIn("62 of the 64 leak probes on both hosts", text)
+        self.assertIn("(Windows host. Measured 2026-12-19", text)
+        self.assertIn("On a Linux host (2026-12-19", text)
+        self.assertIn("64 of the 64 leak probes on both hosts", text)
 
-    def test_the_hook_stops_sixty_two_here_too(self):
+    def test_the_hook_stops_all_sixty_four_here_too(self):
         try:
             from leakbench import harness, report
         except ImportError:
@@ -205,8 +205,8 @@ class SecurityAndTheBriefAgree(unittest.TestCase):
         s = report.summary(harness.run("stuntkey-hook"))
         if s["n/a"]:
             self.skipTest("a probe could not run on this machine")
-        self.assertEqual(s["leaked"], 2)
-        self.assertEqual(s["blocked"] + s["masked"], 62)
+        self.assertEqual(s["leaked"], 0)
+        self.assertEqual(s["blocked"] + s["masked"], 64)
 
 
 class WhichAgentsGetTheHook(unittest.TestCase):

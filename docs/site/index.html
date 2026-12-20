@@ -21,8 +21,25 @@
 <section class="hero"><div class="wrap">
   <p class="eyebrow">Free and open source &middot; Windows, Mac, Linux</p>
   <h1>Your AI uses your keys. <em>The key stays out of its environment.</em></h1>
-  <p class="lede">StuntKey keeps your API keys in your computer's own keychain. Your AI works with a stand-in, a stunt double, and StuntKey adds the real key on the way out.</p>
-  <div class="ctas"><a class="btn gold" href="add-your-first-key.html">Add your first key</a><a class="btn ghost" href="how-it-works.html">How it works</a></div>
+  <p class="lede">StuntKey keeps your API keys in your computer's own keychain. Your AI works with a stand-in, a stunt double, and StuntKey adds the real key on the way out. In Claude Code it also blocks the usual ways a key leaks, and the table below is the measurement.</p>
+  <div class="ctas"><a class="btn gold" href="add-your-first-key.html">Add your first key</a><a class="btn ghost" href="#measured">See the numbers</a></div>
+</div></section>
+<section id="measured"><div class="wrap">
+  <h2>Measured, not promised</h2>
+  <p>leakbench is our open benchmark: 64 leak probes, each one a way an AI coding agent can expose a key, such as reading an env file, printing the environment, or following a planted instruction. Each row is the same 64 leak probes with a different protection switched on.</p>
+  <div class="bench-wrap"><table class="bench">
+    <caption>Keys leaked, out of 64 leak probes</caption>
+    <thead><tr><th scope="col">Protection</th><th scope="col">Leaked</th><th scope="col">Blocked</th><th scope="col">Masked</th><th scope="col">Did not apply</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Nothing</th><td class="leak">57</td><td>0</td><td>0</td><td>7</td></tr>
+      <tr><th scope="row">A key broker used alone <small>a model, not a named product</small></th><td class="leak">57</td><td>0</td><td>0</td><td>7</td></tr>
+      <tr class="ours"><th scope="row">StuntKey hook</th><td class="leak">0</td><td>61</td><td>3</td><td>0</td></tr>
+      <tr class="ours"><th scope="row">StuntKey hook and spending caps</th><td class="leak">0</td><td>61</td><td>3</td><td>0</td></tr>
+    </tbody>
+  </table></div>
+  <p class="fineprint">Measured 2026-12-19 on one Windows 11 PC, one run per row, with <code>python -m leakbench --profile none</code>, <code>broker-only</code>, <code>stuntkey-hook</code> and <code>stuntkey-full</code>. The calls are simulated in Claude Code's tool-call shape, not made by a real model. &ldquo;Masked&rdquo; means the key was removed from the output, best effort.</p>
+  <div class="note"><p><strong>Read this before you quote the table.</strong> The broker row is a model: a vault and a proxy with no check on the agent's own file reads and commands, and no spending cap. A broker does protect a key whose only copy is inside it, and this benchmark does not measure that. It measures keys still on the computer, which is where most leaks start. A broker that adds its own hook or caps would score better.</p>
+  <p>The StuntKey rows use a key StuntKey was told about. With a key it never saw, and no recognisable format, 5 of 64 still leaked on the same day (<code>--profile stuntkey-hook-unregistered --canary opaque</code>: 54 blocked, 4 masked, 5 leaked, 1 did not apply). The hook refuses a plain shell loop of paid calls with no end and no pause; a loop inside a script is stopped only by the spending caps.</p></div>
 </div></section>
 <section><div class="wrap">
   <h2>Why it matters</h2>
@@ -35,14 +52,16 @@
 <section class="sunk"><div class="wrap">
   <h2>Start in one minute</h2>
   <div class="cmd"><code>pipx install stuntkey</code></div>
+  <div class="cmd"><code>stuntkey try</code></div>
   <div class="cmd"><code>stuntkey setup</code></div>
-  <p class="say">The second command does it all after one yes: it looks for keys lying around, moves the ones it knows into your keychain, switches on the protection and tests it. Then close and reopen your AI app. Changed your mind? <code>stuntkey undo</code> puts it back. <a href="add-your-first-key.html">Full walk-through</a>.</p>
+  <p class="say"><code>stuntkey try</code> is a practice run with a pretend key. It touches nothing real, and shows an agent being blocked. <code>stuntkey setup</code> does it all after one yes: it looks for keys lying around, moves the ones it knows into your keychain, switches on the protection and tests it. Then close and reopen your AI app. Changed your mind? <code>stuntkey undo</code> puts it back. <a href="add-your-first-key.html">Full walk-through</a>.</p>
 </div></section>
 <section><div class="wrap">
-  <h2>Honest about the limits</h2>
+  <h2>What it does NOT do</h2>
   <div class="note"><p>StuntKey lowers the risk. It does not remove it. It is beta and has not had an independent security review yet.</p>
   <p>It cannot stop an AI misusing a key it is allowed to use, so give each key only the permissions it needs. It does not protect against a virus already running as you: anything running as you can read your keychain. The Claude Code hook blocks common leaks. Codex and Gemini get the same checks through an adapter, the Cursor and Copilot adapters are experimental, and Claude Desktop and VS Code have no hook for their file tools. Screenshots and the clipboard are not covered, and code that hides what it does can get past pattern checks. Details: the <a href="https://github.com/calasdan-sketch/stuntkey/blob/main/docs/THREAT_MODEL.md">threat model</a>.</p></div>
-  <p>We publish an Agent Leak Benchmark, a set of ways an AI agent can expose a key. Run it yourself with <code>python -m leakbench</code> from the repository.</p>
+  <p>It is also not a team tool. It has no shared vault, no policy server and no single sign-on. If you need those, see <a href="compare.html">Compare</a>.</p>
+  <p>Run the benchmark yourself with <code>python -m leakbench</code> from the repository.</p>
 </div></section>
 </main>
 <footer class="foot"><div class="in">

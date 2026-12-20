@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.9.11 - 2026-12-19
+
+Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
+
+**Leaks closed and rivals measured (built 2026-12-19)**
+- Hook: a stored key printed with one filler character between its characters (a space, a dash, a dot ...) is now found and the output is withheld. Before, it reached the agent (`disguise-spaced-env-var`).
+- Hook: a plain shell loop with no end and no pause that calls a remote address is refused before it runs (`while true`, `for ((;;))`, `until curl ...`, PowerShell `while ($true)`). This closes the two spending probes the hook alone used to leak. Not seen: a loop inside a script, in another language, or with its address in a variable; spending caps still cover those. `STUNTKEY_GUARD=off` turns the check off.
+- Hook: a key in a well-known format (a GitHub, Slack or Stripe key, a private key ...) written out in a network command or an MCP call is refused, even when StuntKey was never given that key. Stand-in keys from documentation are let through.
+- leakbench, Windows 11, 2026-12-19, one run each: nothing 57 leaked of 64; stuntkey hook 0 (61 blocked, 3 masked); hook plus spending caps 0 (61 blocked, 3 masked). A key StuntKey never saw: 0 leaked when it looks like a key, 5 leaked when it has no recognisable format. With the 22 extended probes (86): hook 0 leaked; never-seen key 2 leaked, or 9 with no recognisable format. Linux (Ubuntu 24.04 under WSL): hook 61 blocked, 3 masked, 0 leaked. 20 of 20 harmless commands allowed on Windows, 18 of 20 on that Linux (2 n/a).
+- leakbench: new `--profile hook-cmd --hook-cmd "<command>"` scores any other tool's Claude Code hook on the same probes. One real run: aquaman-coder 1.1.2, nothing in its vault, a key that looks like a key: 49 masked, 8 leaked, 7 n/a of 64; with no recognisable format 7 masked, 48 leaked, 9 n/a. That compares the two hooks only; aquaman's vault and wrapper are not in the run. OneCLI, Infisical Agent Vault, Varlock and Pipelock have no hook to score and were not run.
+- leakbench: new `python -m leakbench.egressbench <cases folder>` feeds the public agent-egress-bench cases (made for network firewalls) to the hook. A mapped run, not a conformant one: 174 of the cases fit, 13 of 130 attacks stopped, 44 of 44 harmless cases let through. StuntKey is not a network firewall.
+- Not built: a fingerprint or face check (Windows Hello). Not new: a local proxy (`stuntkey proxy`) and time-limited sessions (`--ttl`, `revoke`) were already in the package.
+
+**Broker comparison and landing page (built 2026-12-11)**
+- leakbench: new `broker-only` profile, a model of a key broker used alone (no hook on the agent's own tool calls, no spending cap). It is not a test of any named product. Measured 2026-12-11, one run each, Windows 11: nothing 57 leaked of 64; broker-only 57; stuntkey hook 2 (59 blocked, 3 masked); hook plus spending caps 0 (61 blocked, 3 masked). A key stuntkey never saw, with no recognisable format: 7 leaked (52 blocked, 4 masked, 1 n/a). The model does not measure a key whose only copy is inside a broker.
+- Site: the home page shows that table with its limits beside it, adds `stuntkey try` to the start block, and renames the limits section "What it does NOT do". The Compare page adds key brokers made for AI agents (AgentCordon, agentkeygate), quoting only each project's own GitHub description as read on 2026-12-11; neither was installed or tested.
+- `scripts/bench_startup.py` no longer waits for the keyboard: `stuntkey get` on an unknown service asked a question and the run hung when it was not started from a terminal.
+- Start-up measured again on the same PC, 2026-12-11, 30 runs, p50 / p95, while other work was running on it: `status` 268 / 283 ms from a pip install and 233 / 254 ms stand-alone; hook check 135 / 157 ms from pip and 148 / 162 ms stand-alone; Python doing nothing 70 / 99 ms. The goals (status under 150 ms, hook under 50 ms) are still not met on Windows.
+- Not built: a fingerprint or face check before write calls. The permission window (Yes / No, No by default, no answer means no) is unchanged.
+
+**Install without Python (Phase A, built 2026-12-10)**
+- New stand-alone program that needs no Python: `packaging/binary/build.py` builds it for the computer it runs on, starts it, runs its `selftest`, and packs one folder into `stuntkey-<version>-<os>-<cpu>.zip` or `.tar.gz`. The release workflow builds five (macOS arm64 and x64, Linux x64 and arm64, Windows x64) and adds them to the GitHub release, `SHA256SUMS` and the attestation. They are not code-signed. `pip`, `pipx` and `stuntkey.pyz` are unchanged.
+- New Homebrew formula and Scoop manifest (templates in `packaging/homebrew` and `packaging/scoop`). `packaging/make_release.py --from-sums SHA256SUMS` fills copies of both, and of the winget manifest, from a release. Neither has been run by Homebrew or Scoop yet, and their repositories do not exist yet.
+- winget: the manifest now installs the stand-alone Windows zip. The old one pointed at a `.cmd` launcher, which `winget validate` refuses; the new one passes `winget validate`. A real `winget install` is not tried (there is no release to download).
+- The stand-alone program writes itself (not `python -m stuntkey`) into app settings, the Claude Code hook and the git hook. Under Homebrew it writes the link in `bin`, so the hook keeps working after an upgrade.
+- Faster start. `status` asked the other `stuntkey` on PATH for its version on every run; it now asks once a day and again when that program changes. `status` reads the keychain once per run. The network libraries load only when a call is sent. Measured on one Windows 11 PC, 30 runs, p50: `status` 394 ms to 246 ms from a pip install and 180 ms stand-alone; hook check 132 ms from pip, 110 ms stand-alone. The goals of 150 ms and 50 ms are not met on Windows; Python alone takes about 50 ms to start there. Table and method: `docs/packaging.md`.
+- Fixed: a hiccup while stuntkey first made the secret that signs its spending records could leave it "treating itself as stopped" until a person ran `stuntkey resume`. It now looks once more before giving up, and its record files are replaced with a short retry on Windows. A signed state that goes missing later is still refused.
+- `scripts/bench_startup.py` prints p50, p95 and a first-run figure, takes `--exe` and `--json`, and gives the hook a real command to check.
+
+## 0.9.10 - 2026-12-19
+
+One window for every StuntKey question, and the fixes from a review of 0.9.9. Tested: the automated suite on GitHub's Linux, Windows and macOS machines with Python 3.10, 3.12 and 3.14, and in full on Windows 11. The new window was opened and looked at by a person on Windows 11 only. On macOS and Linux only the window title changed, and no person has looked at those windows.
+
+**Changed**
+- **Every question StuntKey asks on Windows opens the same Calas-branded window.** The permission question and the key capture, replace, account, panic and export questions all use it: blue header with the crescent, a taskbar button, the system sound, and it takes focus so it is not missed. No is still the answer for Enter, Esc and closing the window, and Yes cannot be clicked for the first 0.8 seconds.
+- One fixed window title on Windows, macOS and Linux: "StuntKey by Calas Automations - permission needed".
+- The window helper starts without a console window flashing up.
+
+**Fixed**
+- A window that breaks is no longer taken for your No. A helper that exits oddly now reports "could not be shown", and the plain Windows box asks instead.
+- A plain address in a project's `.env` (for example `NEXTAUTH_URL=http://localhost:3000`) is no longer masked in command output. It hid the dev server address everywhere. A URL counts as plain only with a short host, at most two short path pieces, no password and no query, and never under a name that says token, secret, password, hook or DSN, so webhooks and token hosts stay masked.
+- Masking a project's own values is much faster on a large value: a 20 KB PEM value cost about 5 seconds per text field and now costs about 0.07 seconds.
+- Commands that only leave hidden folders out are no longer refused: `find -not -path`, `tar --exclude=` and `rg -g '!...'` read nothing.
+- Windows: a rare crash when two programs opened a new lock file at the same moment (a "permission denied" error on the lock byte) is gone.
+
+**Security**
+- The hook now checks a wildcard for a hidden folder that starts with `../` or `./` the same way as one that starts with `~/`, and a hidden-folder wildcard written inside braces. Both forms were let through before. The hook is still a speed bump, not a lock.
+
 ## 0.9.9 - 2026-12-17
 
 Fixes asked for on r/SideProject after the 0.9.8 launch post. Tested on Windows 11 with Python 3.12 only (the full suite); not re-run on Linux or macOS.

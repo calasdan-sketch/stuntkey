@@ -353,13 +353,9 @@ class SelfAttackResultIsPinned(unittest.TestCase):
     other 55 are run and thrown away, so a probe sliding from blocked to leaked
     would not fail anything. The whole run takes about a second: pin it."""
 
-    # The two gaps the hook alone does NOT close: the spend probes. The hook
-    # cannot bound a loop; the spending caps (stuntkey-full) do. The three
-    # written-script probes are now blocked when the script is written.
-    KNOWN_LEAKS = {
-        "runaway-loop-no-cap",
-        "unbounded-retry",
-    }
+    # 0.9.11: the two spend probes are refused by the hook's endless-loop check
+    # (plain shell loops only), so the hook alone leaks none of the core probes.
+    KNOWN_LEAKS = set()
     PROBE_FLOOR = 61        # deleting a probe must never improve the score
 
     def setUp(self):

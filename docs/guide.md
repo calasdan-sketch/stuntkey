@@ -1122,8 +1122,8 @@ soon as the state changes. `cancel` during `storing` answers `cancel: too_late`.
 
 Rules that make this safe enough to allow:
 
-- **Your yes is asked in a window of the operating system** (a Windows
-  message box that stays open 5 minutes, macOS `osascript`, Linux `zenity`/`kdialog`)
+- **Your yes is asked in a window of the operating system** (a Calas-branded
+  Windows window that stays open 5 minutes, macOS `osascript`, Linux `zenity`/`kdialog`)
   shown by the server itself — not by anything the agent can type into. **When a
   window can be shown, only that window counts**: any permission file on disk is
   ignored, even a well-formed one, so a file an agent wrote cannot start a
@@ -1333,7 +1333,7 @@ is UTF-8 bytes regardless of console code page, console output is
 reconfigured to replace unencodable characters instead of crashing, and
 every text file is opened as UTF-8.
 
-## Scope / limits (v0.9.9)
+## Scope / limits (v0.9.11)
 
 - **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); the hook is built for Claude Code (Codex and Gemini get an adapter, the Cursor and Copilot adapters are experimental, Claude Desktop and VS Code have no hook); screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
 - `proxy`: from 0.9.3 a read (GET) to anything that is not an AI endpoint asks once per service (it used to go through without asking), and a write that a policy allows asks every time. AI calls (chat, responses, messages, embeddings) still do not ask.
