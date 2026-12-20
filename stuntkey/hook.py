@@ -2364,6 +2364,43 @@ def decide_outbound_key(payload) -> str | None:
     return None
 
 
+# Round 21: a key WRITTEN OUT in a vendor's documented format inside a call that sends
+# something over the network. decide_outbound_key above knows only the keys the person
+# stored; this one needs no stored key, so it also catches a key the agent found or was
+# handed. Narrow on purpose: shell commands that name a network sender, and MCP tool calls.
+_SENDER_RE = _rx(r"(?<![\w-])(?:curl|wget|http|https|xh|nc|ncat|netcat|socat|scp|sftp|ftp|"
+                 r"Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?![\w-])", re.I, hint=None)
+WRITTEN_OUT_REASON = (
+    "stuntkey blocked this because a key is written out in the call (it has a vendor's key "
+    "format) and the call sends it over the network. A key typed into a command has already "
+    "passed through the AI and stays in the chat log. Nothing was run. Instead: ask the person "
+    "to store the key in stuntkey and to run this command through it themselves, so the key is "
+    "used without being shown (`stuntkey help` lists how). If the key was pasted into the chat, "
+    "the person should replace it at the vendor.")
+
+
+def decide_written_out_key(payload) -> "_Reason | None":
+    """None, or the refusal for a network command / MCP tool call with a key written out
+    in a vendor's format (scrub.written_out_key: known formats only, no stand-ins)."""
+    if not isinstance(payload, dict):
+        return None
+    tool = payload.get("tool_name")
+    args = payload.get("tool_input")
+    if not isinstance(tool, str) or not isinstance(args, dict):
+        return None
+    shell = tool in SHELL_TOOLS
+    if not shell and not tool.startswith("mcp__"):
+        return None
+    from . import scrub as scrub_mod
+    for text in _all_strings(args):
+        if len(text) > MAX_COMMAND or (shell and not _SENDER_RE.search(text)):
+            continue
+        _tick()
+        if scrub_mod.written_out_key(text, _DEADLINE[0]):
+            return _Reason(WRITTEN_OUT_REASON)
+    return None
+
+
 # Read's output has no OFFICIALLY documented shape for PostToolUse
 # updatedToolOutput (a third-party-reported shape is masked best effort, see
 # post_check), so a Read is mainly guarded BEFORE it runs: the
@@ -2747,6 +2784,7 @@ def _check(stdin_text: str) -> tuple[int, str]:
         what = (decide_steal(payload) or decide_env_failclosed(payload) or decide_store_access(payload)
                 or decide_mcp_paths(payload) or decide_secret_read(payload)
                 or decide_grep_probe(payload) or decide_outbound_key(payload)
+                or decide_written_out_key(payload)
                 or decide_git_guard(payload) or decide_endless_loop(payload))
         if what:
             return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"

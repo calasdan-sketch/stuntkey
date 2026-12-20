@@ -1062,6 +1062,39 @@ def _format_rules():
     return _RULES
 
 
+def written_out_key(text: str, deadline: float | None = None) -> bool:
+    """Is a key WRITTEN OUT in `text` in a vendor's own documented format, or a private
+    key block? Stricter than mask_secrets on purpose (it decides a refusal, not a mask):
+    only the shipped "known" formats, never the loose guesses (`Bearer <anything>`,
+    `password=<anything>`, a password in a URL), and never a stand-in such as
+    `sk-xxxxxxxx` or a key from a vendor's documentation. Out of time counts as no:
+    a refusal needs a finding."""
+    if len(text) < 16 or not _MAYBE_KEY_RE.search(text):
+        return False
+    from . import recipes as recipes_mod
+    from . import scan as scan_mod
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    try:
+        if scan_mod.PRIVATE_KEY_RE.search(text):
+            return True
+        global _STRICT_RULES
+        if _STRICT_RULES is None:
+            _STRICT_RULES = [r.regex for r in scan_mod.build_rules(recipes_mod.load_recipes())
+                             if r.trusted and not r.disabled and r.confidence == "known"]
+        for off, win, _final in _windows(text):
+            for rx in _STRICT_RULES:
+                _tick(deadline)
+                for m in rx.finditer(win):
+                    if not scan_mod.is_placeholder(m.group()):
+                        return True
+    except (CheckTimeout, MemoryError, RecursionError):
+        return False
+    return False
+
+
+_STRICT_RULES = None
+
 # a cheap first look: without one of these there is no key format to find
 _MAYBE_KEY_RE = re.compile(r"[A-Za-z0-9_\-+/=.~]{16,}|PRIVATE KEY|://[^\s@/]+:|"
                            r"[=:]\s*[\"']?[A-Za-z0-9_\-+/=.~]{8,}")
