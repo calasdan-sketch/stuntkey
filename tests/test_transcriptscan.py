@@ -78,6 +78,15 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("leave this file", out)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no pipes in folders here")
+    def test_a_pipe_is_left_out(self):
+        self.chat("a.jsonl", "fine")
+        os.mkfifo(os.path.join(self.home, ".claude", "projects", "p", "x.log"))
+        self.assertEqual(self.run_cli()[0], 0)
+
+    def test_no_limit_that_is_never_reached(self):
+        self.assertEqual(self.run_cli("--seconds", "nan")[0], 2)
+
     def test_a_key_across_the_edge_of_a_piece(self):
         self.chat("long.jsonl", "a " * ((transcriptscan.CHUNK - 40) // 2) + STORED + " b" * 9000)
         self.assertEqual(self.run_cli()[0], 1)
@@ -86,7 +95,7 @@ class Transcripts(unittest.TestCase):
         self.chat("a.jsonl", "fine")
         code, out = self.run_cli("--seconds", "-1")
         self.assertEqual(code, 2)
-        self.assertIn("NOT LOOKED AT: 1", out)
+        self.assertIn("NOT LOOKED AT, or only in part: 1", out)
 
 
 class SandboxEntry(unittest.TestCase):
@@ -102,6 +111,21 @@ class SandboxEntry(unittest.TestCase):
         self.assertEqual(creds, {"files": [{"path": os.path.join(d, ".env"), "mode": "deny"}],
                                  "envVars": [{"name": "MY_API_KEY", "mode": "deny"}]})
         self.assertEqual(sandboxcheck.suggestion(os.path.join(d, "none"), {}), "")
+
+    def test_the_printed_setting_is_only_json(self):
+        d = tempfile.mkdtemp(prefix="sksb a folder with spaces ")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, ".env"), "w", encoding="utf-8") as f:
+            f.write("A=1\n")
+        out, err = io.StringIO(), io.StringIO()
+        old = os.getcwd()
+        os.chdir(d)
+        self.addCleanup(os.chdir, old)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["doctor", "--sandbox-setting"]), 0)
+        paths = [f["path"] for f in json.loads(out.getvalue())["sandbox"]["credentials"]["files"]]
+        self.assertEqual([os.path.basename(p) for p in paths], [".env"])
+        self.assertIn("merge", err.getvalue())
 
 
 if __name__ == "__main__":

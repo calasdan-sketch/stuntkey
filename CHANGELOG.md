@@ -12,7 +12,7 @@ Gaps named in a public comment on the launch post, checked and closed where they
 - **Hook: a key goes only to its own service.** `curl -H "Authorization: Bearer $GITHUB_TOKEN"` to GitHub runs; to another company's server it is refused, though the command shows no key. The table of names and servers is `stuntkey/keyhosts.py`; a name that does not say whose key it is (`API_KEY`) is never refused. Allow a gateway of your own with `"key_hosts": ["gateway.example.com"]` in `~/.stuntkey/hook.json`; `["*"]` turns this check off.
 - **Hook: keys from your shell's environment are hidden in output** by their value, also when StuntKey was never given them and they have no known format.
 - `stuntkey scan --transcripts` looks for keys in the saved chats of Claude Code, Codex and Gemini. The hook hides a key from the AI, not from those files.
-- `stuntkey doctor` writes out the Claude Code sandbox setting that keeps this folder's `.env` and this terminal's keys away from every command, scripts included (macOS, Linux and WSL2). It changes no settings itself.
+- `stuntkey doctor --sandbox-setting` prints the Claude Code sandbox setting that keeps this folder's `.env` and this terminal's keys away from every command, scripts included (macOS, Linux and WSL2). It changes no settings itself.
 - Two false alarms were looked for on purpose: about 16,000 installed library scripts, 3,500 scripts that mention keys from 16 public projects, and 4,200 command blocks from their documentation. None is refused.
 
 **leakbench**

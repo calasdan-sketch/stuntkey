@@ -48,6 +48,7 @@ class _Python(ast.NodeVisitor):
         self.holds: dict = {}          # variable -> set of secret names
         self.text: dict = {}           # variable -> literal string
         self.hosts: set = set()        # servers a socket connects to
+        self.known: dict = {}          # what secrets() found in a part of the tree, until a name changes
 
     # ---- what an expression is
 
@@ -64,10 +65,10 @@ class _Python(ast.NodeVisitor):
                 if not bit:
                     return out
                 out += bit
-            return out
+            return out[:rules.TEXT_MAX]
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left = self.literal(node.left)
-            return left + self.literal(node.right) if left else ""
+            return (left + self.literal(node.right))[:rules.TEXT_MAX] if left else ""
         return ""
 
     def names_env_file(self, node) -> bool:
@@ -84,6 +85,13 @@ class _Python(ast.NodeVisitor):
         """The secrets an expression carries whole."""
         if node is None or isinstance(node, ast.Constant):
             return set()
+        found = self.known.get(id(node))
+        if found is None:
+            self.walk.tick()
+            found = self.known[id(node)] = self._secrets(node)
+        return found
+
+    def _secrets(self, node) -> set:
         if isinstance(node, ast.Name):
             return self.holds.get(node.id, set())
         if isinstance(node, ast.Attribute):
@@ -151,6 +159,7 @@ class _Python(ast.NodeVisitor):
         if not isinstance(target, ast.Name):
             return
         self.holds[target.id] = self.secrets(value)
+        self.known.clear()
         self.text[target.id] = self.literal(value)
         if not self.text[target.id] and self.names_env_file(value) and not self.holds[target.id]:
             self.text[target.id] = ".env"             # a Path object: what matters is which file it is
@@ -181,6 +190,7 @@ class _Python(ast.NodeVisitor):
         if isinstance(node.target, ast.Name):
             held = self.secrets(node.iter)
             self.holds[node.target.id] = held & {rules.ENV_FILE}
+            self.known.clear()
         for n in [*node.body, *node.orelse]:
             self.visit(n)
 

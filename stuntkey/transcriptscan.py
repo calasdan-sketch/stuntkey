@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import time
 
@@ -56,8 +57,9 @@ def files(folders) -> list:
                 if name.lower().endswith(SUFFIXES):
                     path = os.path.join(root, name)
                     try:
-                        if not os.path.islink(path):
-                            out.append((os.path.getmtime(path), path))
+                        info = os.lstat(path)
+                        if stat.S_ISREG(info.st_mode):         # not a link, a pipe or a device
+                            out.append((info.st_mtime, path))
                     except OSError:
                         continue
     return [p for _t, p in sorted(out, reverse=True)]
@@ -117,25 +119,26 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
         if time.monotonic() > until:
             return {"files": looked, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
         kinds: set = set()
-        lines = 0
+        lines: set = set()
         done = True
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for _first, text in _pieces(f):
+                for first, text in _pieces(f):
                     if _hits(text, prints, forms):
-                        for line in text.splitlines():
+                        for number, line in enumerate(text.split("\n"), first):
                             hit = _hits(line, prints, forms)
                             kinds |= hit
-                            lines += bool(hit)
+                            if hit:
+                                lines.add(number)
                     if time.monotonic() > until:
                         done = False
                         break
         except OSError:
             unreadable += 1
             continue
-        looked += done
+        looked += done or bool(kinds)
         if kinds:
-            found.append({"file": path, "lines": lines, "kinds": [KINDS[k] for k in sorted(kinds)]})
+            found.append({"file": path, "lines": len(lines), "kinds": [KINDS[k] for k in sorted(kinds)]})
         if not done:
             return {"files": looked, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
     return {"files": looked, "findings": found, "not_reached": 0, "unreadable": unreadable}
@@ -168,7 +171,7 @@ def render(result: dict, home: str | None = None) -> str:
     else:
         out.append("  No key found in them.")
     if late:
-        out.append(f"  NOT LOOKED AT: {late} older file{'' if late == 1 else 's'} (time limit). "
+        out.append(f"  NOT LOOKED AT, or only in part: {late} older file{'' if late == 1 else 's'} (time limit). "
                    "Give it longer with --seconds 600.")
     if result["unreadable"]:
         out.append(f"  Could not be opened: {result['unreadable']}")
@@ -178,9 +181,14 @@ def render(result: dict, home: str | None = None) -> str:
 def cmd(args, out=None) -> int:
     """Exit 1 when a key was found, 2 when nothing was found but not everything was read, else 0."""
     out = out or sys.stdout
+    seconds = getattr(args, "seconds", None)
+    seconds = SECONDS if seconds is None else seconds
+    if seconds != seconds:                       # nan: no limit would ever be reached
+        print("error: --seconds needs a number.", file=sys.stderr)
+        return 2
     from .scrub import FingerprintLocked
     try:
-        result = scan(seconds=getattr(args, "seconds", None) or SECONDS)
+        result = scan(seconds=seconds)
     except FingerprintLocked as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

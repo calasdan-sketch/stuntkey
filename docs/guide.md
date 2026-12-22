@@ -503,6 +503,7 @@ stuntkey overview [--json]           # what is connected, and is the activity lo
 stuntkey doctor [--json]             # is this computer ready (keychain, git, stuntkey's built-in attack tests; ssh and a clipboard tool are optional and only shown as info)
 stuntkey test [--json]               # a pretend AI call plus the main checks; exit code 0 all good, 1 needs attention
 stuntkey doctor --self               # are the installed stuntkey files unchanged since you installed them (compares with the installer's list)
+stuntkey doctor --sandbox-setting    # print the Claude Code sandbox setting that keeps this folder's .env and this terminal's keys away from every command (macOS, Linux, WSL2); changes nothing
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
 stuntkey scan --agent-configs        # look for keys written into AI app settings (.mcp.json, .claude, .cursor, .codex, .gemini); files over 1 MB are skipped and listed; --json prints only this result

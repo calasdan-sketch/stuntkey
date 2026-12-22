@@ -75,6 +75,10 @@ def add_parsers(sub) -> None:
     dc.add_argument("--self", dest="self_check", action="store_true",
                     help="Instead: check the installed stuntkey files have not been "
                          "changed since you installed them.")
+    dc.add_argument("--sandbox-setting", action="store_true",
+                    help="Instead: print the Claude Code sandbox setting that keeps this "
+                         "folder's .env files and this terminal's keys away from every "
+                         "command it runs. Names and paths only; nothing is changed.")
 
     # DEPRECATED, to be removed at 1.0: trust-server / deploy / remote.
     # These make ssh keys and run commands on someone else's machine -- by far
@@ -654,6 +658,9 @@ def dispatch(args, catalog: dict):
     if cmd == "doctor":
         import json as _json
         from . import gitscan
+        if getattr(args, "sandbox_setting", False):
+            from . import sandboxcheck
+            return sandboxcheck.cmd_setting()
         if getattr(args, "self_check", False):
             found = self_check()
             if args.json:

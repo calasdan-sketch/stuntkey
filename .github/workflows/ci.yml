@@ -39,6 +39,12 @@ jobs:
           python -m build
       - name: Check the package metadata
         run: python -m twine check --strict dist/*
+      - name: Run the tests from the sdist
+        run: |
+          mkdir "${RUNNER_TEMP}/sdist"
+          tar -xzf dist/*.tar.gz -C "${RUNNER_TEMP}/sdist"
+          cd "${RUNNER_TEMP}"/sdist/*/
+          python -m unittest discover -s tests
       - name: Install the wheel and run it
         run: |
           python -m venv "$RUNNER_TEMP/wheel-venv"

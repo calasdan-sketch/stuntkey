@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import time
 
 from . import hookcmd, hooksec, keyhosts, scriptrules as rules
@@ -49,9 +50,12 @@ MAX_DEPTH = 4                  # a script that starts a script that starts ...
 TIME_BUDGET = 1.5              # seconds for one command, well inside the hook's own allowance
 MAX_BYTES = 200_000            # a bigger file is not a hand-written script
 
+MAX_WORDS = 60_000             # in one shell script (hookcmd's own limit is for one command)
+MAX_JSON = 1_000_000           # a package.json
+
 # where installed programs live: not the project's own scripts
-_INSTALLED_RE = _rx(
-    r"(?:^|/)(?:node_modules|site-packages|dist-packages|\.venv|venv|\.tox|\.git)/|"
+_PACKAGES_RE = _rx(r"(?:^|/)(?:node_modules|site-packages|dist-packages|\.venv|venv|\.tox|\.git)/", re.I)
+_SYSTEM_RE = _rx(
     r"^/(?:usr|bin|sbin|opt|lib|lib64|snap|nix|System|Library|Applications)/|"
     r"^[A-Za-z]:/(?:Windows|Program Files(?: \(x86\))?)/", re.I)
 
@@ -96,6 +100,7 @@ class Walk:
         self.environ = os.environ if environ is None else environ
         self.extra = keyhosts.extra_hosts(home)
         self.seen: set = set()
+        self.root = ""                 # the folder the command starts in: its files are the project's own
         self.virtual: dict = {}        # path -> text a here-document in this very command writes there
         self.until = time.monotonic() + TIME_BUDGET
 
@@ -109,24 +114,26 @@ class Walk:
 
     # ------------------------------------------------------------ files
 
+    def _installed(self, path: str) -> bool:
+        """Not the project's own script: a package, or a program of the system. A project kept
+        in /opt/app or /usr/src/app is a project: what is under the working folder counts as its own."""
+        flat = path.replace("\\", "/")
+        if _PACKAGES_RE.search(flat):
+            return True
+        root = self.root.replace("\\", "/").rstrip("/")
+        own = root.count("/") >= 2 and root not in ("/usr/local", "/usr/bin") and flat.startswith(root + "/")
+        return bool(_SYSTEM_RE.search(flat)) and not own
+
     def _read(self, path: str):
         """(text, kind by its name or first line) or None."""
         flat = path.replace("\\", "/")
         if path in self.virtual:
             text = self.virtual[path]
         else:
-            if len(self.seen) >= MAX_FILES or _INSTALLED_RE.search(flat):
+            if len(self.seen) >= MAX_FILES or self._installed(path):
                 return None
-            try:
-                real = os.path.realpath(path)
-                if _INSTALLED_RE.search(real.replace("\\", "/")) or not os.path.isfile(real) \
-                        or os.path.getsize(real) > MAX_BYTES:
-                    return None
-                with open(real, "rb") as f:
-                    raw = f.read(MAX_BYTES)
-            except (OSError, ValueError):
-                return None
-            if b"\0" in raw[:4096]:
+            raw = _file_bytes(path, MAX_BYTES, self._installed)
+            if raw is None or b"\0" in raw[:4096]:
                 return None                    # a program, not a script
             text = raw.decode("utf-8-sig", "replace")
         kind = _KIND_BY_EXT.get(os.path.splitext(flat)[1].lower())
@@ -146,7 +153,7 @@ class Walk:
         """Read one script and check it. `kind` None: decided by its name or first line."""
         if depth > MAX_DEPTH or not name or len(name) > 400 or "$" in name or "\x00" in name:
             return
-        path = os.path.expanduser(name)
+        path = _native(os.path.expanduser(name))
         if not os.path.isabs(path):
             if cwd is None:
                 return
@@ -184,12 +191,10 @@ class Walk:
         if key in self.seen or len(self.seen) >= MAX_FILES:
             return
         self.seen.add(key)
+        raw = _file_bytes(path, MAX_JSON)
         try:
-            if os.path.getsize(path) > MAX_BYTES * 5:
-                return
-            with open(path, encoding="utf-8-sig", errors="replace") as f:
-                data = json.load(f)
-        except (OSError, ValueError, RecursionError):
+            data = json.loads(raw.decode("utf-8-sig", "replace")) if raw else None
+        except (ValueError, RecursionError):
             return
         scripts = data.get("scripts") if isinstance(data, dict) else None
         if not isinstance(scripts, dict):
@@ -256,7 +261,7 @@ class Walk:
         if depth > MAX_DEPTH:
             return
         try:
-            cmds = hookcmd._lex(_plain_functions(text))
+            cmds = hookcmd._lex(_plain_functions(text), MAX_WORDS)
         except (hookcmd._Bail, RecursionError):
             self.lines(text, where)
             return
@@ -309,12 +314,15 @@ class Walk:
         if m and self.env_file_in(m.group("args")):
             held.add(rules.ENV_FILE)
         v.holds[name] = held
-        v.text.pop(name, None)
+        before = v.text.pop(name, None)            # `U=$U/in` still means the old U
         d = _SCRIPT_DIR_RE.search(value)
         if d and here:
             v.text[name] = os.path.normpath(here + (d.group("rest") or ""))
         elif "$(" not in value and "`" not in value:
+            if before is not None:
+                v.text[name] = before
             plain = v.expand(w.plain.partition("=")[2])
+            v.text.pop(name, None)
             if "$" not in plain:
                 v.text[name] = plain
         elif not held and rules.key_named(name):
@@ -443,7 +451,7 @@ class Walk:
             return os.path.normpath(here + (d.group("rest") or ""))
         if "$" in args[0] or words[0].raw.startswith("`"):
             return None
-        path = os.path.expanduser(args[0])
+        path = _native(os.path.expanduser(args[0]))
         if os.path.isabs(path):
             return path
         return None if cwd is None else os.path.normpath(os.path.join(cwd, path))
@@ -509,6 +517,32 @@ class Walk:
 
 
 # ------------------------------------------------------------ small helpers
+
+def _native(path: str) -> str:
+    """Git Bash spells C:\\Users as /c/Users."""
+    m = re.match(r"/([A-Za-z])(/.*|\Z)", path) if os.name == "nt" else None
+    return f"{m.group(1)}:{m.group(2) or '/'}" if m else path
+
+
+def _file_bytes(path: str, limit: int, unwanted=None) -> bytes | None:
+    """An ordinary file of at most `limit` bytes, or None. Never waits on a pipe or a
+    device, and opens no network path (Windows would sign in to that server to look)."""
+    if os.name == "nt" and path.replace("\\", "/").startswith("//"):
+        return None
+    try:
+        real = os.path.realpath(path)
+        if unwanted is not None and unwanted(real):
+            return None
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        with open(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return None
+            raw = f.read(limit + 1)
+    except (OSError, ValueError):
+        return None
+    return raw if len(raw) <= limit else None
+
 
 def _plain_functions(text: str) -> str:
     """`name() {` read as `{`, so that the commands inside a function are read too, and the
@@ -619,6 +653,10 @@ def check(text: str, cwd: str, find_env_files, powershell: bool = False, environ
     if not _WORTH_RE.search(text):
         return None
     walk = Walk(find_env_files, environ, home)
+    walk.root = cwd if isinstance(cwd, str) else ""
+    if powershell:
+        # there a backslash is only a path's, and `& program` starts it
+        text = re.sub(r"(?m)(^|[;|{(])[ \t]*&[ \t]*(?=[\w.'\"$~/\\])", r"\1 ", text.replace("\\", "/"))
     try:
         if powershell:
             walk.lines(text, "")

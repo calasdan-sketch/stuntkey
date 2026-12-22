@@ -170,7 +170,7 @@ def _word(text: str, i: int):
 _REDIR_OPS = ("<<<", "<<-", "<<", "&>>", "&>", ">>", ">|", ">&", "<&", "<>", ">", "<")
 
 
-def _lex(text: str) -> list:
+def _lex(text: str, max_words: int = MAX_WORDS) -> list:
     """The simple commands of `text`, in order."""
     n = len(text)
     i = 0
@@ -259,7 +259,7 @@ def _lex(text: str) -> list:
                 continue
         w, i = _word(text, i)
         count += 1
-        if count > MAX_WORDS:
+        if count > max_words:
             raise _Bail
         if pending_redir is not None:
             cur.redirs.append((pending_redir, w))

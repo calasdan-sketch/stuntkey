@@ -2923,12 +2923,12 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     if new != scrub_mod.WITHHELD_NOTICE and prints and scrub_mod.spread_stored_key(new, prints, deadline):
         return scrub_mod.WITHHELD_NOTICE, n + 1      # a stored key with a filler between its characters
     if _PROJECT_FORMS and new != scrub_mod.WITHHELD_NOTICE:
-        data = new.encode("utf-8", "surrogateescape")
+        data = new.encode("utf-8", "surrogatepass")          # half an emoji must not end the masking
         for f in _PROJECT_FORMS:              # longest first, as in scrub.Scrubber
             if f in data:
                 n += data.count(f)
                 data = data.replace(f, scrub_mod.REDACTED)
-        new = data.decode("utf-8", "replace")
+        new = data.decode("utf-8", "surrogatepass")
     return new, n
 
 
@@ -3216,11 +3216,28 @@ def _mask_all(value, prints, depth: int = 0, deadline: float | None = None, secr
     return value, 0
 
 
+def _strings_in(value) -> list:
+    out, todo = [], [value]
+    while todo:
+        v = todo.pop()
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            todo += [*v.keys(), *v.values()]
+        elif isinstance(v, (list, tuple)):
+            todo += v
+    return out
+
+
 def _post_mcp(resp) -> str:
     """An MCP tool's result (a string, content blocks or an object) with your
     stored keys masked. Sent as updatedToolOutput (the field the docs prefer)
     and as updatedMCPToolOutput (the MCP-only field)."""
     from . import scrub as scrub_mod
+    if _PROJECT_FORMS:
+        # thousands of small strings and hundreds of forms: look once, in all of them together
+        everything = "\0".join(_strings_in(resp)).encode("utf-8", "surrogatepass")
+        _PROJECT_FORMS[:] = [f for f in _PROJECT_FORMS if f in everything]
     new, total = _mask_all(resp, scrub_mod.load_fingerprints(),
                            secrets=scrub_mod.stored_secrets())
     if not total:

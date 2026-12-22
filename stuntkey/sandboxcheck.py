@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 DOCS_URL = "https://code.claude.com/docs/en/sandboxing"
 DOCS_FETCHED = "2026-12-22"
@@ -94,10 +95,24 @@ def suggestion(project: str | None = None, environ=None) -> str:
                    and not k.startswith("CLAUDE_"))
     creds: dict = {}
     if files:
-        creds["files"] = [{"path": os.path.join(project, n), "mode": "deny"} for n in files[:8]]
+        creds["files"] = [{"path": os.path.join(project, n), "mode": "deny"} for n in files]
     if names:
-        creds["envVars"] = [{"name": n, "mode": "deny"} for n in names[:20]]
-    return json.dumps({"sandbox": {"enabled": True, "credentials": creds}}) if creds else ""
+        creds["envVars"] = [{"name": n, "mode": "deny"} for n in names]
+    return json.dumps({"sandbox": {"enabled": True, "credentials": creds}}, indent=2) if creds else ""
+
+
+def cmd_setting() -> int:
+    """`stuntkey doctor --sandbox-setting`: the setting alone on stdout, what to do with it on stderr."""
+    entry = suggestion()
+    if not entry:
+        print("Nothing to list: this folder has no .env file and this terminal holds no key.", file=sys.stderr)
+        return 0
+    print("Add this to ~/.claude/settings.json. If that file already has settings, merge the \"sandbox\" part "
+          "into them; do not replace the file. It works on macOS, Linux and WSL2, not on Windows itself. A "
+          "program that needs one of these keys (gh, npm, your own app) will not see it when Claude Code runs "
+          "it, so take out the lines you still need.", file=sys.stderr)
+    print(entry)
+    return 0
 
 
 def advisory(project: str | None = None, home: str | None = None) -> tuple[str, str]:
@@ -115,9 +130,9 @@ def advisory(project: str | None = None, home: str | None = None) -> tuple[str, 
                 ".claude/settings.local.json). Managed settings and --settings are not read. "
                 "Layering: " + layer + ".",
                 "Optional: `sandbox.credentials` can deny or mask named variables for "
-                "sandboxed Bash commands" + (" and the scripts they start (macOS, Linux and WSL2 only). For "
-                                             "this folder, in ~/.claude/settings.json: " + entry if entry else "")
-                + "; see " + DOCS_URL)
+                "sandboxed Bash commands" + (" and the scripts they start (macOS, Linux and WSL2 only). "
+                                             "`stuntkey doctor --sandbox-setting` prints it for this folder" if entry
+                                             else "") + "; see " + DOCS_URL)
     parts = []
     notes = []
     for label, v in credentialed.items():

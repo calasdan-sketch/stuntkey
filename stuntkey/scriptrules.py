@@ -9,6 +9,7 @@ from .hooksec import lazy_re as _rx
 
 ENV_FILE = ".env file"         # the "name" of a secret that is a whole keys file
 ALL_VARS = "every variable"
+TEXT_MAX = 4_000               # of a variable's text: `a=$a$a` forty times is a memory bomb
 
 SENDERS = frozenset({"curl", "wget", "http", "https", "xh", "curlie", "nc", "ncat", "netcat", "socat", "telnet"})
 _RAW_SENDERS = frozenset({"nc", "ncat", "netcat", "telnet"})
@@ -92,7 +93,7 @@ class Vars:
             if not name or (m.group("mod") or ""):
                 return m.group()
             return self.text.get(name, m.group())
-        return VAR_RE.sub(put, word) if "$" in word else word
+        return VAR_RE.sub(put, word)[:TEXT_MAX] if "$" in word else word
 
 
 def targets(words, v: Vars) -> list:
