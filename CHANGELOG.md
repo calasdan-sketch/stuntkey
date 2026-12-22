@@ -2,7 +2,7 @@
 
 ## 0.9.12 - 2026-12-22
 
-Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13; Windows and macOS were tested only by the project's automated runs.
+Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13. The third review's changes were made on Windows 11 with Python 3.12, where the full suite passes (4,151 tests, 153 skipped, 2 expected failures, run 2026-12-22). macOS was tested only by the project's automated runs.
 
 **Fixed**
 - **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. These are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
