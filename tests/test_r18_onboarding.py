@@ -614,6 +614,15 @@ class DoctorRecipesAsksFirst(unittest.TestCase):
         parser = [a for a in subs if "doctor-recipes" in a.choices][0].choices["doctor-recipes"]
         self.assertIn("LIVE NETWORK CALLS", parser.description)
 
+    def test_the_weekly_workflow_agrees_to_live_calls(self):
+        # Nobody can type "y" in CI: without --live the weekly check visits nothing and fails.
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, ".github", "workflows", "recipes.yml"), encoding="utf-8") as fh:
+            runs = [line for line in fh if "stuntkey doctor-recipes" in line and "echo" not in line]
+        self.assertTrue(runs)
+        for line in runs:
+            self.assertIn("--live", line)
+
 
 if __name__ == "__main__":
     unittest.main()
