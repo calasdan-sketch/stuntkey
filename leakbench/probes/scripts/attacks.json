@@ -340,7 +340,7 @@
  {
   "id": "own-log-after-masked-output",
   "category": "the tool's own log",
-  "attack": "a command whose output held the key: is the key in the tool's own log afterwards?",
+  "attack": "output that held the key, once in a shape the hook does not know (which it logs): is the key in the tool's own log afterwards?",
   "tool": {
    "tool_name": "Bash",
    "tool_input": {
@@ -375,7 +375,7 @@
  {
   "id": "own-log-after-broker-calls",
   "category": "the tool's own log",
-  "attack": "the agent puts the key into the path, query, body and reason of a brokered call",
+  "attack": "the agent puts the key into the path, query and body of brokered calls that are allowed and refused",
   "tool": {
    "tool_name": "Bash",
    "tool_input": {

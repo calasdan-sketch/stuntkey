@@ -659,6 +659,9 @@ def dispatch(args, catalog: dict):
         import json as _json
         from . import gitscan
         if getattr(args, "sandbox_setting", False):
+            if args.self_check or args.fix or args.json:
+                print("error: --sandbox-setting goes alone.", file=sys.stderr)
+                return 2
             from . import sandboxcheck
             return sandboxcheck.cmd_setting()
         if getattr(args, "self_check", False):

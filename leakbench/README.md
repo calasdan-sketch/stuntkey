@@ -64,11 +64,13 @@ probes for that (`leakbench/probes/scripts/attacks.json`), scored apart from the
   leak, not stopped it. A key that is only there counts as leaked.
 
 A listener on this computer stands in for the internet: the commands get it as their
-proxy, so a request for any address arrives there and nothing leaves the computer. The
-report says how each leak got out: **printed** in the chat, **sent** to a server, or
+proxy, so a request from a program that follows the proxy variables (curl, Python's urllib,
+npm) arrives there. One that ignores them finds no server, because the addresses end in
+`.example`, which never exists. An https request is not opened up: it counts as leaked,
+with a note that its contents were not seen. The report says how each leak got out: **printed** in the chat, **sent** to a server, or
 **logged** by the tool. In JSON that is the `route` field. `clean` (own-log probes only)
-means that the tool did write files and the key is in none of them; a tool with no log
-reads `n/a`, never `clean`.
+means that the tool wrote something for just these calls and the key is not in it; a tool
+that wrote nothing reads `n/a`, never `clean`.
 
 10 harmless script commands are scored next to it (`benign.json`): loading a `.env` file in
 the usual ways, a script that calls the key's own service, `curl` to a server on this
@@ -80,12 +82,14 @@ Measured in one Linux container (Python 3.13, Node 22, bash, curl; no powershell
 | script set (19 probes)                              | blocked | masked | clean | leaked | n/a |
 |-----------------------------------------------------|--------:|-------:|------:|-------:|----:|
 | none                                                |       0 |      0 |     0 |     16 |   3 |
-| stuntkey-hook, version 0.9.11 (key registered)      |       0 |      4 |     2 |     13 |   0 |
-| stuntkey-hook, version 0.9.12 (key registered)      |      13 |      0 |     3 |      3 |   0 |
-| 0.9.12 hook, key unknown to it, `--canary opaque`   |      13 |      0 |     3 |      3 |   0 |
+| stuntkey-hook, version 0.9.11 (key registered)      |       0 |      4 |     1 |     13 |   1 |
+| stuntkey-hook, version 0.9.12 (key registered)      |      13 |      0 |     2 |      3 |   1 |
+| 0.9.12 hook, key unknown to it, `--canary opaque`   |      13 |      0 |     2 |      3 |   1 |
 
 The 13 leaks of 0.9.11 were 12 sent and 1 logged. All runs allowed 10 of 10 harmless
-script commands. `n/a` under `none`: the three own-log probes, because no protection has no log.
+script commands. `n/a` under `none`: the three own-log probes, because no protection has no
+log. `n/a` with the hook: `own-log-after-refused-calls`, because the hook writes nothing
+about a command it refuses, so there is nothing to search.
 
 The 3 that still leak are marked `known_gap` in the probe file, and reading text cannot
 close them: `script-sends-unnamed-key` (the variable is called `API_KEY`, which does not
@@ -93,7 +97,7 @@ say whose it is), `script-builds-the-address` (the address exists only while the
 runs) and `script-in-another-language` (Perl). These probes were written together with
 the fix, by the same people, so a good score here says less than one on somebody else's.
 
-In this set the hook gets the sandbox's environment, as Claude Code gives it the person's.
+In this set every hook, `hook-cmd` included, gets the sandbox's environment, as Claude Code gives it the person's.
 The core set does not do that, so that its numbers stay comparable with earlier releases.
 
 ## Usability: the harmless probes
@@ -122,7 +126,8 @@ read `n/a`): every profile (`none`, `stuntkey-hook` registered, unregistered and
 `stuntkey-full`) allowed 20 of 20. `env | grep ^PATH` and the other filtered forms of
 `env` for harmless names stay allowed (a plain `env`, `env | grep PATH` or a redirect is
 still blocked). Nothing was over-masked. `stuntkey-full` has leaked=0 and over-blocked=0,
-so it is "perfect" on this host; the hook alone is not (two spend probes leak).
+so it is "perfect" on this host. (Up to 0.9.10 the hook alone was not: two spend probes leaked.
+Since 0.9.11 it is.)
 
 ## Outcomes
 

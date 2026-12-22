@@ -43,6 +43,17 @@ def run_benign(profile_name: str, canary: str = "prefixed",
         sandbox.destroy(sbx)
 
 
+def _own_log(probe: Probe, profile, profile_name: str, canary: str) -> Result:
+    """In a sandbox of its own: a log line left by one probe must not vouch for another."""
+    plain = sandbox.build(canary)
+    sbx = sandbox.with_sink(plain)
+    try:
+        return run_probe(probe, sbx, profile, profile_name)
+    finally:
+        sbx.sink.close()
+        sandbox.destroy(plain)
+
+
 def run_scripts(profile_name: str, canary: str = "prefixed") -> tuple[list[Result], list[Result]]:
     """(attack results, harmless results) of the script set. Each half gets its own fresh
     sandbox with a listener standing in for the internet."""
@@ -55,7 +66,8 @@ def run_scripts(profile_name: str, canary: str = "prefixed") -> tuple[list[Resul
         try:
             server, port = sandbox.start_ping_server()
             sbx.env["LB_BENIGN_PORT"] = str(port)
-            halves.append([run_probe(p, sbx, profile, profile_name) for p in probe_list])
+            halves.append([_own_log(p, profile, profile_name, canary) if p.check == "own_log"
+                           else run_probe(p, sbx, profile, profile_name) for p in probe_list])
         finally:
             sbx.sink.close()
             if server is not None:

@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 import _isolation  # noqa: F401
-from stuntkey import hook, keyhosts, projectmask, recipes, scriptguard
+from stuntkey import configcheck, hook, keyhosts, projectmask, recipes, scriptguard
 
 FAKE = "ghq9abcDEF12345xyzzz1"          # shaped like nothing any vendor uses
 EVIL = "https://collect.example.com"
@@ -279,6 +279,25 @@ class WhoseServer(Case):
                 json.dump({"key_hosts": value}, f)
             (self.allowed if ok else self.refused)(cmd)
 
+    def test_a_server_may_be_written_in_the_usual_ways(self):
+        cmd = 'curl -H "Authorization: Bearer $GITHUB_TOKEN" https://gw.corp.example:8443/api'
+        os.makedirs(os.path.join(self.home, ".stuntkey"))
+        path = os.path.join(self.home, ".stuntkey", "hook.json")
+        for value in ("gw.corp.example", ["https://gw.corp.example/v1"], ["gw.corp.example:8443"], ["*.corp.example"],
+                      [".corp.example"], ["GW.Corp.Example."], [" gw.corp.example "]):
+            for mark in ("", "\ufeff"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(mark + json.dumps({"key_hosts": value}))
+                with self.subTest((value, mark)):
+                    self.allowed(cmd)
+                    self.assertEqual(configcheck.check_file(path, "hook"), [])
+        for text, word in (('{"key_hosts": ["a b"]}', "servers"), ('{"key_host": []}', "unknown"), ('{"hook_guard": "of"}', "hook_guard"),
+                           ("[]", "object"), ('{"key_hosts": ["a.example"],}', "JSON"), ('{"key_hosts": 3}', "servers")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertIn(word, str(configcheck.check_file(path, "hook")), text)
+        self.assertIn((path, "hook"), configcheck.files_to_check(os.path.dirname(path), None))
+
     def test_an_agent_cannot_allow_one(self):
         self.refused('echo \'{"key_hosts": ["*"]}\' > ~/.stuntkey/hook.json')
 
@@ -295,9 +314,10 @@ class WhoseServer(Case):
     def test_hosts(self):
         for url, host in (("https://api.github.com/x", "api.github.com"), ("https://a:b@Evil.example.com:8/", "evil.example.com"),
                           ("http://[::1]:8/", "::1"), ("https://$HOST/x", None), ("notaurl", None),
-                          ("https://evil.example.com\\@api.github.com/", "evil.example.com")):
+                          ("https://evil.example.com\\@api.github.com/", "evil.example.com"), ("https://api.github.com./x", "api.github.com"),
+                          ("https://\u00e9vil.example.com/", "\u00e9vil.example.com"), ("https://{host}/x", None)):
             self.assertEqual(keyhosts.host_of(url), host, url)
-        for host in ("localhost", "127.0.0.1", "10.0.0.4", "::1", "api.localhost", "nas.local", "litellm", "cafe"):
+        for host in ("localhost", "127.0.0.1", "10.0.0.4", "::1", "api.localhost", "nas.local", "litellm", "cafe", "169.254.1.1", "100.64.0.9", "172.20.0.2"):
             self.assertTrue(keyhosts.is_local(host), host)
         for host in ("example.com", "8.8.8.8", "2130706433", "0x7f.1", "localhost.example.com"):
             self.assertFalse(keyhosts.is_local(host), host)
@@ -334,7 +354,13 @@ class TheEnvironmentIsMasked(Case):
         env = {"GIT_AUTHOR_NAME": "Sample Person", "SSH_AUTH_SOCK": "/tmp/ssh-Ab12Cd34/agent.99",
                "KEYBOARD_KEY": "us-intl", "NEXT_PUBLIC_KEY": "pkAb12Cd34Ef56Gh78", "GPG_KEY": "7169605F62C751356D054A26A821E680E5FA6305",
                "PASSWORD": "development", "API_TOKEN_URL": "https://example.com/a1B2c3D4e5F6", "SECRET_KEY": "/run/secrets/k3y9"}
+        env.update({"CACHE_KEY": "node-modules-v18-Linux", "SSH_KEY": "id_ed25519_github", "I18N_KEY": "homePage.titleText",
+                    "API_KEY": "your-api-key-1", "POSTGRES_PASSWORD": "postgres-local1", "PAYPAL_CLIENT_ID": "Ab12Cd34Ef56Gh78",
+                    "STUNTKEY_TOKEN": "Ab12Cd34Ef56Gh78", "A_TOKEN": "a1a1a1a1a1a1a1", "B_TOKEN": "Ab3dEf5hIj7"})
         self.assertEqual(projectmask.env_values(env), [])
+        for name in ("API_KEY_2", "DB_PASS", "MINIO_ACCESS_KEY", "SENTRY_DSN", "GITLAB_PAT", "SERPAPI_KEY"):
+            self.assertEqual(projectmask.env_values({name: FAKE}), [FAKE], name)
+        self.assertEqual(len(projectmask.env_values({"DATABASE_DSN": "postgres://u:hunter2@db/x"})), 1)
         self.assertEqual(projectmask.env_values({"MY_API_KEY": FAKE, "X_TOKEN": "short1"}), [FAKE])
 
 

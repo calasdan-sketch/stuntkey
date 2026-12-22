@@ -183,8 +183,8 @@ def cmd(args, out=None) -> int:
     out = out or sys.stdout
     seconds = getattr(args, "seconds", None)
     seconds = SECONDS if seconds is None else seconds
-    if seconds != seconds:                       # nan: no limit would ever be reached
-        print("error: --seconds needs a number.", file=sys.stderr)
+    if not seconds > 0:                          # (nan too: no limit would ever be reached)
+        print("error: --seconds needs a number above 0.", file=sys.stderr)
         return 2
     from .scrub import FingerprintLocked
     try:

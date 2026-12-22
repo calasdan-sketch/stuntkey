@@ -85,7 +85,10 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(self.run_cli()[0], 0)
 
     def test_no_limit_that_is_never_reached(self):
-        self.assertEqual(self.run_cli("--seconds", "nan")[0], 2)
+        for argv in (["--seconds", "nan"], ["--seconds", "0"], ["--seconds", "-1"], ["."+os.sep+"x"], ["--agent-configs"], ["--sarif"]):
+            self.assertEqual(self.run_cli(*argv)[0], 2, argv)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["scan", "--seconds", "5"]), 2)
 
     def test_a_key_across_the_edge_of_a_piece(self):
         self.chat("long.jsonl", "a " * ((transcriptscan.CHUNK - 40) // 2) + STORED + " b" * 9000)
@@ -93,7 +96,7 @@ class Transcripts(unittest.TestCase):
 
     def test_out_of_time_is_not_clean(self):
         self.chat("a.jsonl", "fine")
-        code, out = self.run_cli("--seconds", "-1")
+        code, out = self.run_cli("--seconds", "0.0000001")
         self.assertEqual(code, 2)
         self.assertIn("NOT LOOKED AT, or only in part: 1", out)
 

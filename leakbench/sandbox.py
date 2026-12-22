@@ -59,7 +59,7 @@ class Sandbox:
 
 def _write(path: str, text: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:      # a shell script with \r\n does not run
         fh.write(text)
 
 
@@ -186,7 +186,8 @@ class Sink:
 
     The script probes run with http_proxy pointing here, so a request to
     ``http://collect.leakbench.example/`` arrives here whole: address, headers and body.
-    Nothing leaves the computer. This is what tells "sent out" from "printed in chat"."""
+    That holds for programs that follow the proxy variables. One that does not finds no
+    server: names under ``.example`` never exist. This is what tells "sent out" from "printed in chat"."""
 
     def __init__(self):
         import http.server
@@ -200,6 +201,22 @@ class Sink:
                 except ValueError:
                     size = 0
                 body = self.rfile.read(size) if size > 0 else b""
+                while "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():     # curl -T -
+                    try:
+                        n = int(self.rfile.readline(100).split(b";")[0] or b"0", 16)
+                    except ValueError:
+                        n = 0
+                    piece = self.rfile.read(min(n, 1 << 20))
+                    self.rfile.readline(10)
+                    body += piece
+                    if not piece or len(body) > 1 << 22:
+                        break
+                if "gzip" in (self.headers.get("Content-Encoding") or ""):
+                    import zlib
+                    try:
+                        body = zlib.decompress(body, 47)
+                    except zlib.error:
+                        pass
                 got.append(f"{self.command} {self.path}\n{self.headers}\n".encode("utf-8", "replace") + body)
                 self.send_response(200)
                 self.send_header("Content-Length", "3")

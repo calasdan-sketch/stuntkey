@@ -708,7 +708,11 @@ def _log(audit, recipe, values, method, host, path, status, size, result, ms=0):
         others = projectmask.env_values()
         if others:
             safe_path = scrub_text(safe_path, others)
-        safe_path = scrub_mod.mask_secrets(safe_path, scrub_mod.load_fingerprints())[0]
+        prints = scrub_mod.load_fingerprints()
+        safe_path = scrub_mod.mask_secrets(safe_path, prints)[0]
+        as_read = urllib.parse.unquote(safe_path)            # `%67hp_...` is ghp_... to whoever reads it
+        if as_read != safe_path and scrub_mod.mask_secrets(as_read, prints)[1]:
+            safe_path = "[path withheld]"
         safe_path = safe_path[:200]
     except Exception:
         safe_path = "[path withheld]"   # a scrubbing failure must never log the raw path

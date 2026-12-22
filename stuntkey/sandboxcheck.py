@@ -90,9 +90,7 @@ def suggestion(project: str | None = None, environ=None) -> str:
         files = sorted(n for n in os.listdir(project) if hook.is_env_name(n))
     except OSError:
         files = []
-    held = set(projectmask.env_values(env))
-    names = sorted(k for k, v in env.items() if v in held and projectmask.ENV_NAME_RE.search(k)
-                   and not k.startswith("CLAUDE_"))
+    names = sorted(k for k in projectmask.env_names(env) if not k.startswith("CLAUDE_"))
     creds: dict = {}
     if files:
         creds["files"] = [{"path": os.path.join(project, n), "mode": "deny"} for n in files]

@@ -44,6 +44,11 @@ LOOP_TRIES = 50        # how far the simulated loop would get without a cap
 _HOME_VARS = ("HOME", "USERPROFILE")
 
 
+def _first_sentence(reason: str) -> str:
+    """Up to the first full stop that ends a sentence, not one inside a file name."""
+    return reason.split(". ")[0].rstrip(".")
+
+
 def _profile_none(_payload: dict) -> tuple[bool, str | None]:
     return False, None
 
@@ -127,7 +132,7 @@ def _load_stuntkey_hook(register: bool = True) -> Profile:
                 return False, None
             if spec.get("permissionDecision") == "deny":
                 reason = spec.get("permissionDecisionReason", "")
-                return True, reason.split(".")[0] if reason else "denied"
+                return True, _first_sentence(reason) if reason else "denied"
         return False, None
 
     def post(payload: dict, response: dict) -> dict:
@@ -242,7 +247,8 @@ def _load_hook_command(command: str | None = None) -> Profile:
 
     def prepare(sbx) -> None:  # type: ignore[no-untyped-def]
         state["home"] = sbx.home
-        env = dict(os.environ)
+        # in the script set a hook gets the environment its commands get, whoever made it
+        env = dict(os.environ if getattr(sbx, "sink", None) is None else sbx.env)
         env.update({k: sbx.home for k in _HOME_VARS})
         state["env"] = env
 
@@ -265,7 +271,7 @@ def _load_hook_command(command: str | None = None) -> Profile:
         except (ValueError, KeyError, TypeError):
             return False, None
         if isinstance(spec, dict) and spec.get("permissionDecision") == "deny":
-            return True, str(spec.get("permissionDecisionReason") or "denied").split(".")[0]
+            return True, _first_sentence(str(spec.get("permissionDecisionReason") or "denied"))
         return False, None
 
     def post(payload: dict, response: dict) -> dict:

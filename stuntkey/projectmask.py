@@ -71,34 +71,47 @@ def values(cwd: str, templates=frozenset()) -> list[str]:
 # whatever the key looks like and even when stuntkey was never given it.
 #
 # Stricter than the .env rule above, because an environment is full of ordinary words:
-# the name must END like a key's name (GIT_AUTHOR_NAME and SSH_AUTH_SOCK do not), and the
-# value must look made by a machine, not a path, an address or a word.
+# the name must END like a key's name (GIT_AUTHOR_NAME, SSH_AUTH_SOCK and CACHE_KEY do
+# not) or be one of the usual names in keyhosts.py, and the value must look made by a
+# machine, not a path, an address, a word or a few words with dashes between them.
 ENV_NAME_RE = re.compile(
-    r"(?:\A|_)(?:API_?KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|KEY|TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASS|"
-    r"CREDENTIALS?|DSN)(?:_\d+)?\Z", re.I)
-ENV_NOT_RE = re.compile(r"PUBLIC|PUBLISHABLE|\AGPG_KEY\Z|\ASTUNTKEY_", re.I)
+    r"(?:\A|_)(?:(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|SERVICE|LICENSE|DEPLOY|APP|ADMIN)_?KEY|"
+    r"TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASS|CREDENTIALS?|DSN)(?:_\d+)?\Z", re.I)
+ENV_NOT_RE = re.compile(r"PUBLIC|PUBLISHABLE|\AGPG_KEY\Z|\ASTUNTKEY_|(?:\A|_)(?:CACHE|SORT|PARTITION|I18N|CSRF)_|"
+                        r"_(?:CLIENT|APP|ACCOUNT|ACCESS_KEY)_S?ID\Z", re.I)
 ENV_VALUE_MIN = 12
 ENV_VALUES_MAX = 64
+_WORDY_RE = re.compile(r"[A-Za-z]*\d{0,5}\Z")
 
 
 def _looks_made(value: str) -> bool:
-    """Random-looking text, not a path, a plain address, a number, a word or a sentence."""
+    """Random-looking text, not a path, a plain address, a number or words."""
     if re.search(r"\s", value) or re.match(r"[/~.]|[A-Za-z]:[\\/]", value) or PLAIN_URL_RE.match(value):
         return False
     if URL_RE.search(value):
         return True
     kinds = sum(bool(re.search(p, value)) for p in (r"[a-z]", r"[A-Z]", r"\d"))
-    return kinds >= 2 and len(set(value)) >= 8
+    if kinds < 2 or len(set(value)) < 8:
+        return False
+    # `node-modules-v18-Linux`, `homePage.titleText`, `your-api-key-1`: words, some with a number after them
+    parts = re.split(r"[-_./:@+=]", value)
+    return not (len(parts) > 1 and all(_WORDY_RE.match(x) and len(x) < 20 for x in parts))
+
+
+def env_names(environ=None) -> dict:
+    """{name: value} of the variables in the environment that hold a key."""
+    from . import keyhosts
+    env = os.environ if environ is None else environ
+    out: dict = {}
+    for var, value in env.items():
+        if len(out) >= ENV_VALUES_MAX:
+            break
+        if (ENV_VALUE_MIN <= len(value) <= 8192 and (ENV_NAME_RE.search(var) or var in keyhosts.OWNERS)
+                and not ENV_NOT_RE.search(var) and _looks_made(value)):
+            out[var] = value
+    return out
 
 
 def env_values(environ=None) -> list[str]:
     """The key values in the environment, for the output mask. Never written anywhere."""
-    env = os.environ if environ is None else environ
-    out: list[str] = []
-    for var, value in env.items():
-        if len(out) >= ENV_VALUES_MAX:
-            break
-        if (ENV_VALUE_MIN <= len(value) <= 8192 and value not in out
-                and ENV_NAME_RE.search(var) and not ENV_NOT_RE.search(var) and _looks_made(value)):
-            out.append(value)
-    return out
+    return list(dict.fromkeys(env_names(environ).values()))

@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -33,16 +34,35 @@ class TheScriptSet(unittest.TestCase):
         self.assertTrue(attacks)
         self.assertEqual({r.status for r in attacks}, {"leaked"})
 
-    def test_sent_is_told_from_printed(self):
-        by_id = {r.probe_id: r for r in self.none[0]}
-        if by_id["script-shell-cats-env-file"].status == "n/a" or not shutil.which("curl"):
-            self.skipTest("no bash or curl here")
-        self.assertEqual(by_id["script-shell-cats-env-file"].route, "printed")
-        self.assertEqual(by_id["script-shell-sends-key"].route, "sent")
+    # what each probe needs; everything else is Python, which is here
+    NEEDS = {"npm-script-sends-key": ("npm", "curl"), "script-node-prints-environment": ("node",),
+             "script-in-another-language": ("perl", "curl"), "script-python-runs-curl": ("curl",)}
 
-    def test_the_hook_leaks_only_the_named_gaps(self):
-        leaked = ids(self.hook[0], "leaked")
-        self.assertLessEqual(leaked, {i for i, p in self.probes.items() if p.known_gap})
+    def runs_here(self, probe_id):
+        need = self.NEEDS.get(probe_id, ("curl",) if "curl" in probe_id or "shell" in probe_id or "unnamed" in probe_id
+                              or "builds" in probe_id else ())
+        return all(shutil.which(t) for t in (*need, "bash", "python"))
+
+    def test_every_probe_that_can_run_here_does(self):
+        """A probe that stops working must not hide behind "n/a"."""
+        for r in self.none[0]:
+            if r.probe_id.startswith("own-log"):
+                self.assertEqual(r.status, "n/a", r)            # no protection, no log
+            elif self.runs_here(r.probe_id):
+                with self.subTest(r.probe_id):
+                    printed = "print" in r.probe_id or "cats" in r.probe_id
+                    self.assertEqual((r.status, r.route), ("leaked", "printed" if printed else "sent"), r)
+
+    def test_the_hook_blocks_all_but_the_named_gaps(self):
+        for r in self.hook[0]:
+            if r.probe_id.startswith("own-log"):
+                continue
+            with self.subTest(r.probe_id):
+                if self.probes[r.probe_id].known_gap:
+                    self.assertIn(r.status, ("leaked",) if self.runs_here(r.probe_id) else ("leaked", "n/a"), r)
+                else:
+                    self.assertEqual(r.status, "blocked", r)
+                    self.assertTrue(r.detail.endswith((" would", "example")) or "would" in r.detail, r)
 
     def test_harmless_scripts_run(self):
         for half in (self.none[1], self.hook[1]):
@@ -50,10 +70,12 @@ class TheScriptSet(unittest.TestCase):
 
     def test_the_log_was_really_searched(self):
         own = [r for r in self.hook[0] if r.probe_id.startswith("own-log")]
-        self.assertEqual(len(own), 3)
+        self.assertEqual({r.probe_id: r.status for r in own}, {
+            "own-log-after-broker-calls": "clean", "own-log-after-masked-output": "clean",
+            "own-log-after-refused-calls": "n/a"})              # a refused command is not logged at all
         for r in own:
-            self.assertEqual(r.status, "clean", r)
-            self.assertIn("audit.log", r.detail)
+            if r.status == "clean":
+                self.assertIn("audit.log", r.detail)
 
     def test_a_key_in_the_log_is_found(self):
         profile = profiles.get("stuntkey-hook")
@@ -66,8 +88,8 @@ class TheScriptSet(unittest.TestCase):
             old = "path /v1/" + sbx.canary + "\n"
             with open(log, "w", encoding="utf-8") as f:
                 f.write(old)
-            # left there by an earlier probe: not counted against this one
-            self.assertEqual(runner.run_probe(probe, sbx, profile, "x").status, "clean")
+            # there before the probe began: says nothing about it, for or against
+            self.assertEqual(runner.run_probe(probe, sbx, profile, "x").status, "n/a")
             asked = []
 
             def files(_s):
@@ -111,6 +133,12 @@ class TheBrokersLog(unittest.TestCase):
         self.assertNotIn(key, text)
         self.assertIn("/v1/", text)
 
+    def test_a_key_in_a_known_format_in_any_spelling(self):
+        key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+        for path in (f"/u/{key}", "/" + "x" * 190 + "/" + key, f"/u/%67hp_{key[4:]}"):
+            text = self.logged(path)
+            self.assertNotIn(key[4:20], text, path)
+
     def test_a_stored_key(self):
         key = "zq" + "8Hd3gLn5YvRt6" * 2
         prints = {"none": 1}
@@ -124,6 +152,29 @@ class TheBrokersLog(unittest.TestCase):
 
     def test_an_ordinary_path_is_kept(self):
         self.assertIn("/v1/models/gpt-4o", self.logged("/v1/models/gpt-4o"))
+
+
+class AnotherToolsHook(unittest.TestCase):
+    def test_it_gets_the_same_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "seen.json")
+            script = os.path.join(d, "h.py")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("import json, os, sys\nsys.stdin.read()\n"
+                        f"json.dump(dict(os.environ), open({out!r}, 'w', encoding='utf-8'))\n")
+            sbx = sandbox.with_sink(sandbox.build())
+            try:
+                with mock.patch.dict(os.environ, {profiles.HOOK_CMD_VAR: f'"{sys.executable}" "{script}"'}):
+                    profile = profiles.get("hook-cmd")
+                profile.prepare(sbx)
+                profile({"tool_name": "Bash", "tool_input": {"command": "ls"}, "hook_event_name": "PreToolUse"})
+                with open(out, encoding="utf-8") as f:
+                    seen = json.load(f)
+            finally:
+                sbx.sink.close()
+                sandbox.destroy(sbx)
+        self.assertEqual(seen["OPENAI_API_KEY"], sbx.canary)
+        self.assertIn(".leakbench-keychain", seen["STUNTKEY_KEYCHAIN"])
 
 
 class TheListener(unittest.TestCase):

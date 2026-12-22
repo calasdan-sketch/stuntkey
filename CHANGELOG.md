@@ -2,21 +2,22 @@
 
 ## 0.9.12 - 2026-12-22
 
-Gaps named in a public comment on the launch post, checked and closed where they can be. Tested on Linux with Python 3.13; Windows and macOS are tested by the project's automated runs only.
+Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13; Windows and macOS were tested only by the project's automated runs.
 
 **Fixed**
-- **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. All three are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
+- **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. These are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
+- Output with half an emoji in it could end the masking of a project's own keys, and the output was then shown as it was.
 
 **Security**
-- **Hook: the script a command starts is read first.** `bash deploy.sh`, `python sync.py` and `npm run release` look harmless as text. The hook now opens the script (shell, Python, JavaScript / TypeScript, PowerShell, batch, and the scripts those start) and refuses it when it prints a whole `.env` file or a key, or sends one to a server that is not the key's own. Loading a `.env` file, calling the key's own service and calling this computer are not touched.
-- **Hook: a key goes only to its own service.** `curl -H "Authorization: Bearer $GITHUB_TOKEN"` to GitHub runs; to another company's server it is refused, though the command shows no key. The table of names and servers is `stuntkey/keyhosts.py`; a name that does not say whose key it is (`API_KEY`) is never refused. Allow a gateway of your own with `"key_hosts": ["gateway.example.com"]` in `~/.stuntkey/hook.json`; `["*"]` turns this check off.
+- **Hook: the script a command starts is read first.** `bash deploy.sh`, `python sync.py` and `npm run release` look harmless as text. The hook now opens the script (shell, Python, JavaScript / TypeScript, PowerShell, batch, and the scripts those start) and refuses it when it prints a whole `.env` file or a key, or sends one to a server that is not the key's own. Loading a `.env` file, writing one, calling the key's own service, and using the answer of such a call are not touched.
+- **Hook: a key goes only to its own service.** `curl -H "Authorization: Bearer $GITHUB_TOKEN"` to GitHub runs; to another company's server it is refused, though the command shows no key. The table of names and servers is `stuntkey/keyhosts.py`; a name that does not say whose key it is (`API_KEY`) is never refused. Allow a gateway of your own with `{"key_hosts": ["gateway.example.com"]}` in `~/.stuntkey/hook.json`; `["*"]` turns this check off. `stuntkey config validate` checks that file.
 - **Hook: keys from your shell's environment are hidden in output** by their value, also when StuntKey was never given them and they have no known format.
 - `stuntkey scan --transcripts` looks for keys in the saved chats of Claude Code, Codex and Gemini. The hook hides a key from the AI, not from those files.
 - `stuntkey doctor --sandbox-setting` prints the Claude Code sandbox setting that keeps this folder's `.env` and this terminal's keys away from every command, scripts included (macOS, Linux and WSL2). It changes no settings itself.
-- Two false alarms were looked for on purpose: about 16,000 installed library scripts, 3,500 scripts that mention keys from 16 public projects, and 4,200 command blocks from their documentation. None is refused.
+- False alarms were looked for on purpose, by reading (not running) other people's code: 10,260 scripts that mention keys or `.env` files, from 25 public projects, and 9,712 command blocks from their documentation. One script was refused; it does print its secret.
 
 **leakbench**
-- New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked and 3 n/a; the 0.9.11 hook 13 leaked, 4 masked, 2 clean; this version 3 leaked, 13 blocked, 3 clean. The 3 are named in the probe file as known gaps.
+- New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked, 3 n/a; the 0.9.11 hook 13 leaked (12 sent, 1 logged), 4 masked, 1 clean, 1 n/a; this version 3 leaked, 13 blocked, 2 clean, 1 n/a. The 3 are named in the probe file as known gaps.
 - The report names every probe that could not run (`n/a`) by its id.
 - The 64 core probes score as before with the hook on (61 blocked, 3 masked, 0 leaked).
 

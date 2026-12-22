@@ -1387,12 +1387,15 @@ def _main(argv: list[str] | None = None) -> int:
         args.paths = paths or ["."]
         args.path = args.paths[0]
         if getattr(args, "transcripts", False):
-            if args.sarif:
-                print("error: --transcripts cannot be combined with --sarif. Use --json or "
-                      "plain text.", file=sys.stderr)
+            if args.sarif or args.path != "." or getattr(args, "agent_configs", False) or args.validate:
+                print("error: --transcripts looks only in the saved chats of your AI tools. It takes "
+                      "--seconds and --json, no folder and no other option.", file=sys.stderr)
                 return 2
             from . import transcriptscan
             return transcriptscan.cmd(args)
+        if getattr(args, "seconds", None) is not None:
+            print("error: --seconds goes with --transcripts.", file=sys.stderr)
+            return 2
         from . import scan as scan_mod
         # only the recipes shipped in the package, unless --my-recipes: a recipe
         # of your own names the hosts keys are sent to and brings its own regex

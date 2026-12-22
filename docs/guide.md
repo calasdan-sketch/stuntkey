@@ -398,24 +398,45 @@ refused if one is there. If you would rather let calls through when the hook is
 broken, install with `--fail-open`. `hook status` says when an installed hook
 fails open or does not watch MCP tools, and `hook install` updates it in place.
 
+### What it does with scripts, and where a key may go
+
+Before `bash deploy.sh`, `python sync.py`, `node build.js` or `npm run release` runs, the
+hook reads that script and the scripts it starts. It says no when the script prints a key
+or a whole `.env` file into the chat, or sends one to a server that is not the key's own.
+Loading `.env`, writing it, and calling the key's own service are fine, and so is a script
+it cannot read: that one runs.
+
+It knows whose key it is from the variable's name: `GITHUB_TOKEN` may go to GitHub, and
+`OPENAI_API_KEY` to OpenAI and the services that work like it. This computer and your own
+network are always allowed. A name such as `API_KEY` says nothing, so it may go anywhere.
+
+**If you send a key to a server of your own** (a company gateway, GitHub Enterprise), the
+hook says no once and names the server. Allow it by putting this in the file
+`~/.stuntkey/hook.json` (make the file if it is not there):
+
+```json
+{"key_hosts": ["gateway.example.com"]}
+```
+
+That covers the servers under that name too. `["*"]` turns this check off.
+`stuntkey config validate` tells you if the file has a mistake in it.
+
 ### What this hook does NOT stop
 
 It is a guardrail, not a wall. It looks at the file names in the call, so it
 does not stop:
 
-- a name built from pieces: `cat .e""nv`, `cat $(echo .en)v`, `python -c
-  "open('.'+'env')"`;
-- a folder sweep that never names the file: `grep -r KEY .`, `rg KEY`, `cat
-  *`, `cat .[e]nv`, `find . -name '.env*' -exec cat {} +`;
-- a link to the file under another name (`ln -s .env notes.txt; cat
-  notes.txt`) or a copy made before the hook was installed;
-- a program that prints the settings, such as `docker compose config`,
-  `printenv` or `npm run env`;
+- a name that is only put together while a program runs;
+- a folder sweep that never names the file: `grep -r KEY .`, `rg KEY`, `cat *` (the output
+  is still checked afterwards for keys it knows);
+- a copy of the file under another name, made before the hook was installed;
+- a program that hides what it does, or a script in a language it does not read (Ruby,
+  Perl, PHP, Makefiles);
 - tools this hook is not attached to: an MCP filesystem server, `Glob`
   (names only), a subagent in another session without the hook, and a file
   you `@`-mention in your prompt (Claude Code inserts it without a tool call
   - add a `Read` deny rule for that);
-- anything when the hook fails and you did not use `--fail-closed`.
+- anything when the hook fails and you installed it with `--fail-open`.
 
 And it blocks some harmless things: a virtual environment folder named
 `.env` (`source .env/bin/activate`), and a command that merely names the
@@ -478,7 +499,7 @@ A yellow row is advice, not a fault, so it still ends with 0: a computer with no
 
 **The activity log.** `stuntkey log summary` checks the signed chain first, then shows the calls by service, how many were refused and why, the busiest hosts, and today's calls and tokens (stuntkey counts calls and tokens, not money). If the chain does not check out it says so at the top, because the numbers may be false. `stuntkey log export --csv [--out FILE]` writes a spreadsheet-safe copy (cells that would start a formula are quoted; default `./stuntkey-log.csv`, owner-only; `--out -` prints it).
 
-**Settings files.** `stuntkey config validate` reads your project policy (`.stuntkey/policy.json`), `~/.stuntkey/stuntkey.policy`, `caps.json`, your own recipes and `stuntkey.json`, and names the file and line that is wrong. `--json` is for scripts. It changes nothing.
+**Settings files.** `stuntkey config validate` reads your project policy (`.stuntkey/policy.json`), `~/.stuntkey/stuntkey.policy`, `caps.json`, `hook.json`, your own recipes and `stuntkey.json`, and names the file and line that is wrong. `--json` is for scripts. It changes nothing.
 
 **Is the saved key still good?** `stuntkey test github` takes the key you saved and makes the one read-only call the recipe declares for checking it (the same call `get` makes). It is the only form of `test` that uses the network, and only because you named a service; a recipe without a check is not tested and nothing is sent. Plain `stuntkey test` still sends nothing real.
 

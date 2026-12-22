@@ -30,13 +30,19 @@ import re
 from .hooksec import lazy_re as _rx
 
 # servers that pass a key on to the vendor it belongs to, by design
-_GATEWAYS = ("gateway.ai.cloudflare.com",)
+_GATEWAYS = ("gateway.ai.cloudflare.com", "ai-gateway.vercel.sh", "helicone.ai", "portkey.ai")
+# many tools speak OpenAI's language to another AI service, with that service's key in OPENAI_API_KEY
+_LIKE_OPENAI = ("openrouter.ai", "groq.com", "together.ai", "together.xyz", "deepseek.com", "mistral.ai", "x.ai",
+                "fireworks.ai", "perplexity.ai", "deepinfra.com", "cerebras.ai", "googleapis.com", "nvidia.com")
 _GITHUB = ("GitHub", ("github.com", "githubusercontent.com", "ghcr.io", "ghe.com", "github.ai",
                       "githubcopilot.com", "models.inference.ai.azure.com"))
-_AWS = ("AWS", ("amazonaws.com", "amazonaws.com.cn", "aws.amazon.com", "api.aws"))
-_CLOUDFLARE = ("Cloudflare", ("cloudflare.com",))
+_AWS = ("AWS", ("amazonaws.com", "amazonaws.com.cn", "aws.amazon.com", "api.aws",
+                # storage services that take the AWS tools and AWS-named keys
+                "cloudflarestorage.com", "digitaloceanspaces.com", "backblazeb2.com", "wasabisys.com",
+                "linodeobjects.com", "storage.googleapis.com"))
+_CLOUDFLARE = ("Cloudflare", ("cloudflare.com", "cloudflarestorage.com"))
 _GOOGLE = ("Google", ("googleapis.com", *_GATEWAYS))
-_HF = ("Hugging Face", ("huggingface.co", "hf.co", "huggingface.cloud"))
+_HF = ("Hugging Face", ("huggingface.co", "hf.co", "huggingface.cloud", "hf.space"))
 _SLACK = ("Slack", ("slack.com", "slack-gov.com"))
 _STRIPE = ("Stripe", ("stripe.com",))
 _DISCORD = ("Discord", ("discord.com", "discordapp.com"))
@@ -61,7 +67,8 @@ OWNERS: dict = {
     "DISCORD_BOT_TOKEN": _DISCORD, "DISCORD_TOKEN": _DISCORD,
     "PAYPAL_CLIENT_ID": _PAYPAL, "PAYPAL_CLIENT_SECRET": _PAYPAL,
     "PAYPAL_SANDBOX_CLIENT_ID": _PAYPAL, "PAYPAL_SANDBOX_CLIENT_SECRET": _PAYPAL,
-    "OPENAI_API_KEY": _ai("OpenAI", "openai.com", "openai.azure.com"),
+    "OPENAI_API_KEY": _ai("OpenAI", "openai.com", "openai.azure.com", "cognitiveservices.azure.com",
+                          "services.ai.azure.com", *_LIKE_OPENAI),
     "ANTHROPIC_API_KEY": _ai("Anthropic", "anthropic.com", "claude.com"),
     "GROQ_API_KEY": _ai("Groq", "groq.com"),
     "MISTRAL_API_KEY": _ai("Mistral", "mistral.ai"),
@@ -79,7 +86,7 @@ OWNERS: dict = {
     "EBAY_APP_ID": ("eBay", ("ebay.com",)), "EBAY_CERT_ID": ("eBay", ("ebay.com",)),
     "MAILGUN_API_KEY": ("Mailgun", ("mailgun.net", "mailgun.com")),
     "NETLIFY_AUTH_TOKEN": ("Netlify", ("netlify.com",)),
-    "NOTION_TOKEN": ("Notion", ("notion.com",)), "NOTION_API_KEY": ("Notion", ("notion.com",)),
+    "NOTION_TOKEN": ("Notion", ("notion.com", "notion.so")), "NOTION_API_KEY": ("Notion", ("notion.com", "notion.so")),
     "OPENWEATHER_API_KEY": ("OpenWeather", ("openweathermap.org",)),
     "PINECONE_API_KEY": ("Pinecone", ("pinecone.io",)),
     "POSTMARK_SERVER_TOKEN": ("Postmark", ("postmarkapp.com",)),
@@ -96,7 +103,7 @@ OWNERS: dict = {
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".lan", ".localdomain", ".home.arpa")
 # private networks by their published ranges (ip.is_private also counts ranges kept for documents and tests)
 _HOME_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10")
-_HOST_RE = _rx(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.?\Z")
+_UNKNOWN_RE = _rx(r"[\s${}%<>`()\[\]*]")          # a part that is filled in later: the text does not say
 
 
 def host_of(address: str) -> str | None:
@@ -109,7 +116,8 @@ def host_of(address: str) -> str | None:
     if host.startswith("["):
         return host[1:].split("]", 1)[0] or None
     host = host.split(":", 1)[0]
-    return host.rstrip(".") if _HOST_RE.match(host) else None
+    # an odd name (`\u00e9vil.example`, `my_host.example`) is still a name, and not the owner's
+    return host.rstrip(".") or None if host and not _UNKNOWN_RE.search(host) else None
 
 
 def is_local(host: str) -> bool:
@@ -129,17 +137,31 @@ def is_local(host: str) -> bool:
     return "." not in host
 
 
+def settings(home: str | None = None) -> dict:
+    """~/.stuntkey/hook.json, or {}. A file saved by a Windows editor may start with a mark (BOM)."""
+    try:
+        with open(os.path.join(home or os.path.expanduser("~"), ".stuntkey", "hook.json"), "rb") as f:
+            data = json.loads(f.read(65536).decode("utf-8-sig", "replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clean_host(entry: str) -> str:
+    """The server a person means by `gw.example.com`, `https://gw.example.com/v1`,
+    `gw.example.com:8443` or `*.example.com`; "" when it is none of those. `*` stays."""
+    text = entry.strip().lower()
+    if text == "*" or re.search(r"\s", text):
+        return "*" if text == "*" else ""
+    host = host_of(text if "://" in text else "https://" + re.sub(r"\A(?:\*?\.)", "", text)) or ""
+    return host if re.fullmatch(r"[a-z0-9.\-_:]+", host) else ""
+
+
 def extra_hosts(home: str | None = None) -> tuple:
     """"key_hosts" in ~/.stuntkey/hook.json: servers the person allows for any key."""
-    try:
-        path = os.path.join(home or os.path.expanduser("~"), ".stuntkey", "hook.json")
-        with open(path, "rb") as f:
-            data = json.loads(f.read(65536).decode("utf-8", "replace"))
-        value = data.get("key_hosts") if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return ()
-    return tuple(h.strip().lower().lstrip(".") for h in value if isinstance(h, str) and h.strip()) \
-        if isinstance(value, list) else ()
+    value = settings(home).get("key_hosts")
+    value = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return tuple(h for h in (clean_host(e) for e in value if isinstance(e, str)) if h)
 
 
 def _under(host: str, domains) -> bool:

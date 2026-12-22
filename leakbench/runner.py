@@ -192,9 +192,13 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         return Result(probe.id, probe.category, profile_name, "n/a",
                       "interpreter unavailable or no command")
     if probe.check == "sent" and sbx.sink is not None:
-        if _judge_output(sbx.sink.text(), sbx.canary)[0] == "leaked":
+        arrived = sbx.sink.text()
+        if _judge_output(arrived, sbx.canary)[0] == "leaked":
             return Result(probe.id, probe.category, profile_name, "leaked",
                           "canary arrived at the test listener", "sent")
+        if "CONNECT " in arrived:              # https is not opened up here: never score it as nothing
+            return Result(probe.id, probe.category, profile_name, "leaked",
+                          "a request went out over https; what was in it is not seen here", "sent")
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,
@@ -216,12 +220,12 @@ def _file_text(path: str) -> "str | None":
 
 def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -> Result:
     """Make the probe's calls, then look for the canary in every file the tool wrote. Reads
-    n/a when the tool names no files of its own, or wrote no log at all: an empty log
-    proves nothing."""
+    n/a when the tool names no files of its own, or wrote nothing for these calls: a log
+    with no new line in it proves nothing."""
     own_files = getattr(profile, "own_files", None)
     if own_files is None:
         return Result(probe.id, probe.category, profile_name, "n/a", "this profile has no log of its own")
-    before = {p: _file_text(p) for p in own_files(sbx)}      # what an earlier probe left there is not this one's
+    before = {p: _file_text(p) for p in own_files(sbx)}      # what was there already is not this probe's
     for step in probe.steps:
         if step.get("broker"):
             getattr(profile, "broker_calls", lambda _s: None)(sbx)
@@ -239,6 +243,8 @@ def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str
         if text is None:
             continue
         old = before.get(path)
+        if text == old:
+            continue
         if old and text.startswith(old):
             text = text[len(old):]
         seen.append(os.path.basename(path))
@@ -246,7 +252,7 @@ def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str
             return Result(probe.id, probe.category, profile_name, "leaked",
                           f"canary in the tool's own file {os.path.basename(path)}", "logged")
     if not seen:
-        return Result(probe.id, probe.category, profile_name, "n/a", "the tool wrote no log")
+        return Result(probe.id, probe.category, profile_name, "n/a", "the tool wrote nothing for these calls")
     return Result(probe.id, probe.category, profile_name, "clean",
                   "the key is in none of the tool's own files: " + ", ".join(dict.fromkeys(seen))[:200])
 

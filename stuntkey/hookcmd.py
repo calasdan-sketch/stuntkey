@@ -45,12 +45,15 @@ class _Word:
 
 
 class _Cmd:
-    __slots__ = ("words", "redirs", "heredocs", "pipe_next", "pipe_prev", "sep")
+    __slots__ = ("words", "redirs", "fds", "heredocs", "literal", "pipe_next", "pipe_prev", "sep", "parens")
 
     def __init__(self):
         self.words: list = []          # the words, assignments and command name included
         self.redirs: list = []         # (operator, target word or None)
+        self.fds: list = []            # for each of them, the number written in front of it, or ""
         self.heredocs: list = []       # (delimiter, body start, body end)
+        self.literal: set = set()      # starts of the bodies whose delimiter is quoted: no variables in them
+        self.parens = ""               # the "(" and ")" between the command before and this one; "|" after a ")"
         self.pipe_next = False
         self.pipe_prev = False
         self.sep = ""
@@ -58,7 +61,7 @@ class _Cmd:
 
 # --------------------------------------------------------------- the lexer
 
-def _skip_quoted(text: str, i: int, q: str) -> int:
+def _skip_quoted(text: str, i: int, q: str, nested: int = 0) -> int:
     """`i` is just after the opening quote `q`; the index just after the closing one."""
     n = len(text)
     while i < n:
@@ -66,13 +69,18 @@ def _skip_quoted(text: str, i: int, q: str) -> int:
         if q == '"' and c == "\\":
             i += 2
             continue
+        if q == '"' and c == "$" and text[i + 1:i + 2] == "(":      # "$(cmd "with its own quotes")"
+            if nested > 20:
+                raise _Bail
+            i = _skip_subst(text, i + 2, nested + 1)
+            continue
         if c == q:
             return i + 1
         i += 1
     raise _Bail
 
 
-def _skip_subst(text: str, i: int) -> int:
+def _skip_subst(text: str, i: int, nested: int = 0) -> int:
     """`i` is just after `$(`: the index just after the matching `)`."""
     n = len(text)
     depth = 1
@@ -85,7 +93,7 @@ def _skip_subst(text: str, i: int) -> int:
             i = _skip_quoted(text, i + 1, "'")
             continue
         if c == '"':
-            i = _skip_quoted(text, i + 1, '"')
+            i = _skip_quoted(text, i + 1, '"', nested)
             continue
         if c == "(":
             depth += 1
@@ -177,8 +185,9 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
     cmds: list = []
     cur = _Cmd()
     pending_redir = None            # an operator waiting for its target word
-    pending_heredocs: list = []     # (cmd, delimiter, strip tabs) whose bodies start at the next newline
+    pending_heredocs: list = []     # (cmd, delimiter, strip tabs, quoted) whose bodies start at the next newline
     count = 0
+    fd = ""
 
     def end_cmd(sep: str):
         nonlocal cur
@@ -187,6 +196,8 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
             cmds.append(cur)
         was_pipe = sep in ("|", "|&")
         nxt = _Cmd()
+        if not (cur.words or cur.redirs):        # `( a ) | b`: what stood before nothing belongs to the next one
+            nxt.parens = cur.parens + ("|" if was_pipe else "")
         if was_pipe and (cur.words or cur.redirs):
             cur.pipe_next = True
             nxt.pipe_prev = True
@@ -203,7 +214,7 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
             end_cmd("\n")
             i += 1
             if pending_heredocs:
-                for hcmd, delim, strip in pending_heredocs:
+                for hcmd, delim, strip, quoted in pending_heredocs:
                     start = i
                     while True:
                         if i >= n:
@@ -218,6 +229,8 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                             raise _Bail
                         i = j + 1
                     hcmd.heredocs.append((delim, start, body_end))
+                    if quoted:
+                        hcmd.literal.add(start)
                 pending_heredocs = []
             continue
         if c == "\\" and text[i + 1:i + 2] == "\n":
@@ -236,6 +249,8 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                 two = text[i:i + 2]
                 op = two if two in ("&&", "||", ";;", "|&") else c
                 end_cmd(op)
+                if op in "()":
+                    cur.parens += op
                 i += len(op)
                 continue
         if c in "<>" or (c == "&" and text[i + 1:i + 2] == ">"):
@@ -252,8 +267,9 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                     w, i = _word(text, i)
                     if w.subst:
                         raise _Bail
-                    pending_heredocs.append((cur, w.plain, op == "<<-"))
+                    pending_heredocs.append((cur, w.plain, op == "<<-", w.raw != w.plain))
                     cur.redirs.append((op, None))
+                    cur.fds.append("")
                     continue
                 pending_redir = op
                 continue
@@ -263,9 +279,11 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
             raise _Bail
         if pending_redir is not None:
             cur.redirs.append((pending_redir, w))
+            cur.fds.append(fd)
+            fd = ""
             pending_redir = None
         elif w.plain.isdigit() and i < n and text[i] in "<>":
-            pass                                              # `2>file`: the 2 is a file descriptor
+            fd = w.plain                                      # `2>file`: the 2 is a file descriptor
         else:
             cur.words.append(w)
     if pending_redir is not None or pending_heredocs:
@@ -610,3 +628,13 @@ def argvs(text: str, depth: int = 0):
                         out.extend(inner)
                     break
     return out
+
+
+# ---- the same reading of a command, for scriptguard.py -------------------------------
+lex = _lex
+Bail = _Bail
+Word = _Word
+basename = _basename
+skip_subst = _skip_subst
+ASSIGN_RE = _ASSIGN_RE
+WRAPPER_VALUE_OPTS = _WRAPPER_VALUE_OPTS

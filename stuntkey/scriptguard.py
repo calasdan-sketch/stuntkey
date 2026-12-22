@@ -42,7 +42,7 @@ import re
 import stat
 import time
 
-from . import hookcmd, hooksec, keyhosts, scriptrules as rules
+from . import hookcmd, hooksec, keyhosts, scriptrules as rules, shelltext
 from .hooksec import lazy_re as _rx
 
 MAX_FILES = 12                 # scripts opened for one command
@@ -64,19 +64,11 @@ _JS_RE = _rx(r"(?:node(?:js)?|bun|deno|tsx|ts-node)\Z", re.I)
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
 _PWSH = frozenset({"pwsh", "powershell"})
 _NPM = frozenset({"npm", "pnpm", "yarn", "bun"})
-# programs that show a file as it is, and may stand after one another in a pipe
-_SHOWS = frozenset({"cat", "less", "more", "head", "tail", "nl", "tac", "bat", "batcat", "xxd", "od", "hexdump",
-                    "base64", "base32", "rev", "fold", "strings", "sort", "type"})
-_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "time",
-                       "case", "esac"})
-_DECLARES = frozenset({"export", "local", "declare", "readonly", "typeset"})
 _KIND_BY_EXT = {".py": "python", ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".js": "js", ".mjs": "js",
                 ".cjs": "js", ".ts": "js", ".mts": "js", ".cts": "js", ".tsx": "js", ".jsx": "js",
                 ".ps1": "lines", ".bat": "lines", ".cmd": "lines"}
 
 _SCRIPT_DIR_RE = _rx(r"dirname\s+(?:--\s+)?\S*(?:\$0|\$\{?BASH_SOURCE)[^)]*\)*(?P<rest>(?:/[\w.\-]+)*)")
-_ENV_CAPTURE_RE = _rx(r"\A\"?(?:\$\(|`)\s*(?:cat|base64|xxd|<)(?P<args>[^|)`]*)(?:\|\s*(?:base64|xxd|tr|gzip|cat)\b"
-                             r"[^|)`]*)*[)`]\"?\Z")
 _URL_RE = _rx(r"[a-z][a-z0-9+.\-]*://[^\s\"'`<>|;,)}\\]+", re.I)
 class Finding(str):
     """The whole deny message."""
@@ -84,10 +76,6 @@ class Finding(str):
 
 class _OutOfTime(Exception):
     """TIME_BUDGET is used up: what was not read is let through (see the module text)."""
-
-
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
 
 
 class Walk:
@@ -100,6 +88,9 @@ class Walk:
         self.environ = os.environ if environ is None else environ
         self.extra = keyhosts.extra_hosts(home)
         self.seen: set = set()
+        self.silent = 0                # above 0: what is printed here does not reach the chat
+        self.pushed: list = []         # pushd's folders
+        self._env_keys = None
         self.root = ""                 # the folder the command starts in: its files are the project's own
         self.virtual: dict = {}        # path -> text a here-document in this very command writes there
         self.until = time.monotonic() + TIME_BUDGET
@@ -153,13 +144,13 @@ class Walk:
         """Read one script and check it. `kind` None: decided by its name or first line."""
         if depth > MAX_DEPTH or not name or len(name) > 400 or "$" in name or "\x00" in name:
             return
-        path = _native(os.path.expanduser(name))
+        path = _native(_home_path(name))
         if not os.path.isabs(path):
             if cwd is None:
                 return
             path = os.path.join(cwd, path)
         path = os.path.normpath(path)
-        key = (os.path.normcase(path), kind)
+        key = (os.path.normcase(path), kind, self.silent > 0)
         if key in self.seen:
             return
         got = self._read(path)
@@ -187,7 +178,7 @@ class Walk:
             return
         import json
         path = os.path.join(cwd, "package.json")
-        key = (os.path.normcase(path), script)
+        key = (os.path.normcase(path), script, self.silent > 0)
         if key in self.seen or len(self.seen) >= MAX_FILES:
             return
         self.seen.add(key)
@@ -209,49 +200,53 @@ class Walk:
     def check_send(self, names, hosts, where: str, line: int) -> None:
         for host in hosts:
             for name in names:
-                if name in (rules.ENV_FILE, rules.ALL_VARS):
-                    ok = keyhosts.may_go(host, None, self.extra)
-                else:
-                    ok = keyhosts.may_go(host, name, self.extra)
-                if not ok:
+                whole = name in (rules.ENV_FILE, rules.ALL_VARS)
+                if not keyhosts.may_go(host, None if whole else name, self.extra):
                     rules.refuse_send(name, host, where, line)
 
-    def env_holds_key(self) -> bool:
-        from . import projectmask
-        return bool(projectmask.env_values(self.environ))
+    def shown(self, name: str, where: str, line: int, loads_env: bool = False) -> None:
+        """This secret would be printed: refuse, unless the output goes elsewhere. A name that
+        only looks like a key's (DEMO_PASSWORD) counts when there is a key in it here: in the
+        environment, or in the .env file that the script loads."""
+        if self.silent:
+            return
+        if name == rules.ENV_FILE:
+            rules.refuse_print("a whole .env file, keys included", where, line)
+        elif name == rules.ALL_VARS:
+            if self.env_keys():
+                rules.refuse_print("every environment variable, and there is a key among them", where, line)
+        elif loads_env or name in keyhosts.OWNERS or name in self.env_keys():
+            rules.refuse_print(f"the key in {name}", where, line)
+
+    def env_keys(self) -> frozenset:
+        """The names of the environment's variables that hold a key, by projectmask's rule."""
+        if self._env_keys is None:
+            from . import projectmask
+            self._env_keys = frozenset(projectmask.env_names(self.environ))
+        return self._env_keys
 
     # ------------------------------------------------------------ line by line
 
     def lines(self, text: str, where: str) -> None:
         """PowerShell, batch, and shell text that could not be taken apart. One rule: a
-        line that names a sender, a variable with a known owner and only addresses that
-        are not the owner's."""
+        statement that names a sender, a variable with a known owner and only addresses
+        that are not the owner's."""
+        text = re.sub(r"<#.{0,20000}?#>", lambda m: "\n" * m.group().count("\n"), text, flags=re.S)
         text = re.sub(r"[`^\\][ \t]*\r?\n", " ", text)
         for n, line in enumerate(text.splitlines(), 1):
             if n % 200 == 0:
                 self.tick()
             if "://" not in line or re.match(r"\s*(?:#|::|rem\b|//)", line, re.I) or len(line) > 5000:
                 continue
-            if not hooksec.SENDER_RE.search(line):
-                continue
-            names = [x for x in self._names_in(line) if x in keyhosts.OWNERS]
-            hosts = [h for h in (keyhosts.host_of(u) for u in _URL_RE.findall(line)) if h]
-            if not hosts:
-                continue
-            for name in names:
-                if not any(keyhosts.may_go(h, name, self.extra) for h in hosts):
-                    rules.refuse_send(name, hosts[0], where, n)
-
-    @staticmethod
-    def _names_in(text: str) -> list:
-        out = []
-        for m in rules.VAR_RE.finditer(text):
-            if m.group("br") and rules.CUT_RE.match(m.group("mod") or ""):
-                continue
-            name = m.group("ps") or m.group("br") or m.group("pl") or m.group("bat") or m.group("pe")
-            if name not in out:
-                out.append(name)
-        return out
+            line = re.sub(r"\b(?:if|elseif|while)\s*\([^()]*\)", " ", line, flags=re.I)      # looked at, not sent
+            for part in line.split(";"):
+                if not hooksec.SENDER_RE.search(part):
+                    continue
+                names = [x for x in rules.names_in(part) if x in keyhosts.OWNERS and rules.key_named(x)]
+                hosts = [h for h in (keyhosts.host_of(u) for u in _URL_RE.findall(part)) if h]
+                for name in names if hosts else ():
+                    if not any(keyhosts.may_go(h, name, self.extra) for h in hosts):
+                        rules.refuse_send(name, hosts[0], where, n)
 
     # ------------------------------------------------------------ shell
 
@@ -260,60 +255,86 @@ class Walk:
         """Check a shell command (`where` empty) or a shell script. `here`: the script's own folder."""
         if depth > MAX_DEPTH:
             return
+        plain, functions = shelltext.plain_functions(text)
         try:
-            cmds = hookcmd._lex(_plain_functions(text), MAX_WORDS)
-        except (hookcmd._Bail, RecursionError):
+            cmds = hookcmd.lex(plain, MAX_WORDS)
+        except (hookcmd.Bail, RecursionError):
             self.lines(text, where)
             return
         v = variables or rules.Vars()
+        quiet, labels = shelltext.quiet(cmds, functions)
         group: list = []
+        came_from: list = []                       # the folder before each open "("
         for k, c in enumerate(cmds):
             if k % 50 == 0:
                 self.tick()
+            for p in c.parens:
+                if p == "(":
+                    came_from.append(cwd)
+                elif p == ")" and came_from and k not in labels:
+                    cwd = came_from.pop()
             group.append(c)
             if c.pipe_next and k + 1 < len(cmds):
                 continue
-            cwd = self._pipeline(group, text, cwd, where, depth, here, v)
+            self.silent += quiet[k]
+            try:
+                cwd = self._pipeline(group, text, cwd, where, depth, here, v)
+            finally:
+                self.silent -= quiet[k]
             group = []
+
+    def _captured(self, text: str, cwd, where, depth, here, v: rules.Vars) -> None:
+        """The inside of `$(...)`: it runs like any command, but what it prints is not shown."""
+        self.silent += 1
+        try:
+            self.shell(text, cwd, where, depth, here, v)
+        finally:
+            self.silent -= 1
 
     def _pipeline(self, group, text, cwd, where, depth, here, v: rules.Vars):
         stages = []
+        line = rules.line_of(text, group[0].words[0].s) if group[0].words else 0
         for c in group:
-            words = _strip_wrappers(c.words)
+            for w in [*c.words, *(t for _op, t in c.redirs if t is not None)]:
+                if w.subst:
+                    for inside in shelltext.substitutions(w.raw)[1]:
+                        self._captured(inside, cwd, where, depth, here, v)
+            words = shelltext.strip_wrappers(c.words)
             assigns = []
-            while words and hookcmd._ASSIGN_RE.match(words[0].raw):
+            while words and hookcmd.ASSIGN_RE.match(words[0].raw):
                 assigns.append(words.pop(0))
-            if words and hookcmd._basename(words[0]) in _DECLARES:
-                assigns += [w for w in words[1:] if hookcmd._ASSIGN_RE.match(w.raw)]
+            if words and hookcmd.basename(words[0]) in shelltext.DECLARES:
+                assigns += [w for w in words[1:] if hookcmd.ASSIGN_RE.match(w.raw)]
                 if any("$(" in w.raw and self.env_file_in(w.raw) for w in words[1:]):
                     v.loads_env = True
-            if assigns and (not words or hookcmd._basename(words[0]) in _DECLARES):
+            if assigns and (not words or hookcmd.basename(words[0]) in shelltext.DECLARES):
                 for w in assigns:
                     self._assign(w, v, here)
-            words = _strip_wrappers(words)
-            stages.append((c, words, assigns))
-        line = _line_of(text, group[0].words[0].s) if group[0].words else 0
-        for c, words, _a in stages:
+            words = shelltext.strip_wrappers(words)
+            self._rebinds(words, v)
+            stages.append((c, words))
+        for c, words in stages:
             for op, target in c.redirs:                # `cat > x.py <<'EOF'` then `python x.py`
                 if op in (">", ">|") and target is not None and c.heredocs and cwd is not None:
                     _d, s, e = c.heredocs[0]
                     self.virtual[os.path.normpath(os.path.join(cwd, v.expand(target.plain)))] = text[s:e]
-        if where:
-            self._prints(stages, where, line, v)
+        if where and not self.silent and shelltext.reaches_chat(group):
+            self._prints(stages[0], where, line, v)
         self._sends(stages, text, where, line, v)
-        for c, words, _a in stages:
+        for k, (c, words) in enumerate(stages):
             if words:
-                cwd = self._follow(c, words, cwd, where, depth, here, v)
+                hidden = not shelltext.reaches_chat(group[k:])
+                self.silent += hidden
+                try:
+                    cwd = self._follow(c, words, cwd, where, depth, here, v)
+                finally:
+                    self.silent -= hidden
         return cwd
 
     def _assign(self, w, v: rules.Vars, here) -> None:
         name, _, value = w.raw.partition("=")
         name = name.rstrip("+")
-        held = {x for n in self._names_in(_unquoted_single(value)) for x in self._held(n, v)}
-        m = _ENV_CAPTURE_RE.match(value)
-        if m and self.env_file_in(m.group("args")):
-            held.add(rules.ENV_FILE)
-        v.holds[name] = held
+        held = self._carried(value, v)
         before = v.text.pop(name, None)            # `U=$U/in` still means the old U
         d = _SCRIPT_DIR_RE.search(value)
         if d and here:
@@ -325,8 +346,25 @@ class Walk:
             v.text.pop(name, None)
             if "$" not in plain:
                 v.text[name] = plain
-        elif not held and rules.key_named(name):
-            v.holds[name] = {name}                 # GITHUB_TOKEN=$(gh auth token)
+        elif not held and rules.key_named(name) and not self._reads_answer(value):
+            held = {name}                          # GITHUB_TOKEN=$(gh auth token)
+        v.holds[name] = held
+
+    @staticmethod
+    def _reads_answer(value: str) -> bool:
+        return bool(re.match(r"\"?(?:\$\(|`)\s*(?:echo|printf)\b", value))
+
+    @staticmethod
+    def _rebinds(words, v: rules.Vars) -> None:
+        """`for T in a b`, `read T`, `unset T`: from here on T is something else."""
+        if not words:
+            return
+        first = words[0].plain
+        names = [w.plain for w in words[1:2]] if first in ("for", "select") else \
+            [w.plain for w in words[1:] if not w.plain.startswith("-")] if first in ("read", "unset") else ()
+        for n in names:
+            v.holds[n] = set()
+            v.text.pop(n, None)
 
     @staticmethod
     def _held(name: str, v: rules.Vars) -> set:
@@ -335,87 +373,130 @@ class Walk:
             return v.holds[name]
         return {name} if rules.key_named(name) else set()
 
-    def _names(self, words, v: rules.Vars) -> set:
+    def _carried(self, raw: str, v: rules.Vars, depth: int = 0) -> set:
+        """The secrets a word holds: its variables, and what comes out of a `$(...)` in it."""
+        if "$" not in raw and "`" not in raw and "%" not in raw:
+            return set()
+        outside, inside = shelltext.substitutions(raw)
+        out = {x for n in rules.names_in(shelltext.unquoted_single(outside)) for x in self._held(n, v)}
+        for text in inside if depth < 5 else ():
+            out |= self._comes_out(text, v, depth + 1)
+        return out
+
+    def _comes_out(self, text: str, v: rules.Vars, depth: int) -> set:
+        """What `$(text)` stands for: the key only when every program on the way hands it on.
+        The answer of `curl -H "...$TOKEN"` is not the token, and neither is `cut -c1-4` of it."""
+        try:
+            cmds = hookcmd.lex(text)
+        except (hookcmd.Bail, RecursionError):
+            return set()
         out: set = set()
-        for w in words:
-            if "$" in w.raw or "%" in w.raw or "printenv" in w.raw:
-                for n in self._names_in(_unquoted_single(w.raw)):
+        flow: set = set()
+        for c in cmds:
+            words = shelltext.strip_wrappers(c.words)
+            while words and hookcmd.ASSIGN_RE.match(words[0].raw):
+                words.pop(0)
+            name = hookcmd.basename(words[0]) if words else ""
+            flow = self._stage(c, words, name, text, v, flow, shelltext.CAPTURED, depth) if name else \
+                {rules.ENV_FILE} if any(op == "<" and t is not None and self.env_file_in(t.plain) for op, t in c.redirs) \
+                else set()
+            if not c.pipe_next:
+                out |= flow
+                flow = set()
+        return out
+
+    def _stage(self, c, words, name, text, v: rules.Vars, came: set, hand_on, depth: int = 0) -> set:
+        """What comes out of one program of a pipe, `came` being what goes in."""
+        if name in ("env", "printenv"):
+            if len(words) == 1:
+                return {rules.ALL_VARS} if self.env_keys() else set()
+            return {x for w in words[1:] for x in self._held(w.plain, v)} if name == "printenv" else set()
+        if name not in hand_on or shelltext.only_a_piece(name, words):
+            return set()
+        out = set(came)
+        for w in words[1:]:
+            out |= self._carried(w.raw, v, depth)
+        if name in shelltext.SHOWS or name in ("gzip", "openssl", "tar", "zip"):
+            if any(self.env_file_in(v.expand(w.plain)) for w in words[1:]) or \
+                    any(op == "<" and t is not None and self.env_file_in(v.expand(t.plain)) for op, t in c.redirs):
+                out.add(rules.ENV_FILE)
+        return out | self._fed(c, text, v, depth)
+
+    def _fed(self, c, text, v: rules.Vars, depth: int = 0) -> set:
+        """`<<< "$X"` and a here-document whose delimiter is not quoted."""
+        out: set = set()
+        for op, t in c.redirs:
+            if op == "<<<" and t is not None:
+                out |= self._carried(t.raw, v, depth)
+        for _delim, s, e in c.heredocs:
+            if s not in c.literal:
+                for n in rules.names_in(text[s:e]):
                     out |= self._held(n, v)
         return out
 
     # -- what is printed (scripts only: the command itself has the hook's older rules)
 
-    def _prints(self, stages, where, line, v: rules.Vars) -> None:
-        last = stages[-1][0]
-        if any(op.startswith((">", "&>")) and not (t is not None and t.plain in ("1", "2", "/dev/stdout", "/dev/stderr"))
-               for op, t in last.redirs):
-            return
-        if any(not w or hookcmd._basename(w[0]) not in _SHOWS for _c, w, _a in stages[1:]):
-            return
-        c, words, _assigns = stages[0]
+    def _prints(self, stage, where, line, v: rules.Vars) -> None:
+        c, words = stage
         if not words:
             return
-        name = hookcmd._basename(words[0])
+        name = hookcmd.basename(words[0])
         rest = words[1:]
-        if name in _SHOWS:
+        if name in shelltext.SHOWS:
+            if name == "sort" and any(w.plain.startswith("-o") or w.plain == "--output" for w in rest):
+                return
             if any(self.env_file_in(v.expand(w.plain)) for w in rest) or \
                     any(op == "<" and t is not None and self.env_file_in(v.expand(t.plain)) for op, t in c.redirs):
-                rules.refuse_print("a whole .env file, keys included", where, line)
+                self.shown(rules.ENV_FILE, where, line)
         elif words[0].plain in ("env", "printenv") and not rest:
-            if self.env_holds_key():
-                rules.refuse_print("every environment variable, and there is a key among them", where, line)
+            self.shown(rules.ALL_VARS, where, line)
         elif name in ("echo", "printf", "printenv"):
             # `echo ::add-mask::$T` is how GitHub Actions is told to HIDE a value
             if rest and "::add-mask::" in rest[0].plain:
                 return
-            if name == "printenv":
-                names = {n for w in rest for n in self._held(w.plain, v)}
-            else:
-                names = self._names(rest, v)
+            names = {n for w in rest for n in (self._held(w.plain, v) if name == "printenv" else self._carried(w.raw, v))}
             for n in sorted(names):
-                if n == rules.ENV_FILE:
-                    rules.refuse_print("a whole .env file, keys included", where, line)
-                if v.loads_env or n in keyhosts.OWNERS or len(self.environ.get(n) or "") >= 8:
-                    rules.refuse_print(f"the key in {n}", where, line)
+                self.shown(n, where, line, v.loads_env)
 
     # -- what is sent
 
     def _sends(self, stages, text, where, line, v: rules.Vars) -> None:
-        senders = [(c, w) for c, w, _a in stages if w and hookcmd._basename(w[0]) in rules.SENDERS]
-        if not senders:
+        if not any(w and hookcmd.basename(w[0]) in rules.SENDERS for _c, w in stages):
             return
-        names: set = set()
-        for c, words, assigns in stages:
-            names |= self._names(words, v) | self._names(assigns, v)
-            sender = bool(words) and hookcmd._basename(words[0]) in rules.SENDERS
-            shows = bool(words) and hookcmd._basename(words[0]) in _SHOWS | {"gzip", "openssl"}
-            for op, t in c.redirs:
-                if t is None:
-                    continue
-                if op == "<<<":
-                    names |= self._names([t], v)
-                elif op == "<" and self.env_file_in(v.expand(t.plain)) and (sender or shows):
+        flow: set = set()                              # what runs through the pipe so far
+        for c, words in stages:
+            name = hookcmd.basename(words[0]) if words else ""
+            if name not in rules.SENDERS:
+                flow = self._stage(c, words, name, text, v, flow, shelltext.HANDS_ON) if name else set()
+                continue
+            names = flow | self._fed(c, text, v)
+            flow = set()                               # its answer is not what it sent
+            for w in rules.sent_words(name, words):
+                names |= self._carried(w.raw, v)
+                plain = v.expand(w.plain)
+                if ("://" not in plain or "file://" in plain) and \
+                        self.env_file_in(plain.replace("@", " ").replace("=", " ")):
                     names.add(rules.ENV_FILE)
-            for _delim, s, e in c.heredocs:
-                for n in self._names_in(text[s:e]):
-                    names |= self._held(n, v)
-            if (sender or shows) and any(self.env_file_in(v.expand(w.plain).replace("@", " ").replace("=", " "))
-                                         for w in words[1:]):
+            if any(op == "<" and t is not None and self.env_file_in(v.expand(t.plain)) for op, t in c.redirs):
                 names.add(rules.ENV_FILE)
-        if not names:
-            return
-        for _c, words in senders:
-            self.check_send(sorted(names), rules.targets(words, v), where, line)
+            if rules.ALL_VARS in names and not self.env_keys():
+                names.discard(rules.ALL_VARS)
+            if names:
+                self.check_send(sorted(names), rules.targets(words, v), where, line)
 
     # -- what is started
 
     def _follow(self, c, words, cwd, where, depth, here, v: rules.Vars):
         first = words[0]
-        name = hookcmd._basename(first)
+        name = hookcmd.basename(first)
         args = [v.expand(w.plain) for w in words[1:]]
         low = (name or "").lower()
         low = low[:-4] if low.endswith(".exe") else low
-        if low in ("cd", "pushd"):
+        if low in ("cd", "pushd", "popd"):
+            if low == "pushd":
+                self.pushed.append(cwd)
+            elif low == "popd":
+                return self.pushed.pop() if self.pushed else None
             return self._cd(words[1:], args, cwd, here)
         if low in _SHELLS:
             self._run_shell(c, args, cwd, where, depth, v)
@@ -445,13 +526,13 @@ class Walk:
 
     def _cd(self, words, args, cwd, here):
         if not args:
-            return os.path.expanduser("~")
+            return _home_path("~")
         d = _SCRIPT_DIR_RE.search(words[0].raw.replace('"', ""))
         if d and here:
             return os.path.normpath(here + (d.group("rest") or ""))
-        if "$" in args[0] or words[0].raw.startswith("`"):
-            return None
-        path = _native(os.path.expanduser(args[0]))
+        if args[0].startswith("-") or "$" in args[0] or words[0].raw.startswith("`"):
+            return None                        # `cd -`, `cd "$X"`: from here on the folder is not known
+        path = _native(_home_path(args[0]))
         if os.path.isabs(path):
             return path
         return None if cwd is None else os.path.normpath(os.path.join(cwd, path))
@@ -499,7 +580,19 @@ class Walk:
             return
 
     def _run_npm(self, tool, args, cwd, depth) -> bool:
-        plain = [a for a in args if not a.startswith("-")]
+        plain, k = [], 0
+        while k < len(args):
+            a = args[k]
+            opt, eq, value = a.partition("=")
+            if opt in _NPM_ELSEWHERE:
+                return True                    # another package of the project: which folder is not said
+            if opt in _NPM_FOLDER:
+                value = value if eq else args[k + 1] if k + 1 < len(args) else ""
+                cwd = os.path.join(cwd, value) if cwd is not None and "$" not in value else None
+                k += 0 if eq else 1
+            elif not a.startswith("-"):
+                plain.append(a)
+            k += 1
         if not plain:
             return False
         if plain[0] in ("run", "run-script") and len(plain) > 1:
@@ -524,6 +617,13 @@ def _native(path: str) -> str:
     return f"{m.group(1)}:{m.group(2) or '/'}" if m else path
 
 
+def _home_path(path: str) -> str:
+    try:
+        return os.path.expanduser(path)
+    except ValueError:                         # half an emoji after the `~`
+        return path
+
+
 def _file_bytes(path: str, limit: int, unwanted=None) -> bytes | None:
     """An ordinary file of at most `limit` bytes, or None. Never waits on a pipe or a
     device, and opens no network path (Windows would sign in to that server to look)."""
@@ -544,76 +644,8 @@ def _file_bytes(path: str, limit: int, unwanted=None) -> bytes | None:
     return raw if len(raw) <= limit else None
 
 
-def _plain_functions(text: str) -> str:
-    """`name() {` read as `{`, so that the commands inside a function are read too, and the
-    words of a list (`names=(env cat)`) taken out: they are not commands."""
-    text = re.sub(r"(?m)((?:^|[ \t;])[A-Za-z_]\w*\+?=)\(([^()]*)\)",
-                  lambda m: m.group(1) + "''" + re.sub(r"[^\n]", " ", m.group(2)), text)
-    return re.sub(r"(?m)^([ \t]*)(?:function[ \t]+)?([\w:-]+)[ \t]*\([ \t]*\)[ \t]*(?=\{|$)",
-                  lambda m: " " * (m.end() - m.start()), text)
-
-
-_WRAP = {"sudo": 0, "doas": 0, "nohup": 0, "command": 0, "builtin": 0, "exec": 0, "env": 0, "nice": 0,
-         "stdbuf": 0, "time": 0, "timeout": 1, "gtimeout": 1, "caffeinate": 0, "npx": 0, "bunx": 0, "dotenv": 0,
-         "setsid": 0, "xvfb-run": 0}
-_WRAP_RUN = {"uv": "run", "poetry": "run", "pipenv": "run", "pdm": "run", "hatch": "run", "rye": "run",
-             "pnpm": "exec", "yarn": "exec"}
-
-
-def _strip_wrappers(words: list) -> list:
-    """The words without shell keywords (`if`, `then`, `!`) and programs that only start another one."""
-    words = list(words)
-    while words:
-        name = hookcmd._basename(words[0])
-        if words[0].raw in _KEYWORDS:
-            words.pop(0)
-        elif name in _WRAP and len(words) > 1:
-            values = hookcmd._WRAPPER_VALUE_OPTS.get(name, ("-s", "-k", "-e", "-p") if name != "env" else ())
-            rest = words[1:]
-            while rest and rest[0].plain.startswith("-"):
-                opt = rest.pop(0).plain
-                if opt == "--":
-                    break
-                if opt in values and rest:
-                    rest.pop(0)
-            rest = rest[_WRAP[name]:]
-            if name == "env":
-                while rest and hookcmd._ASSIGN_RE.match(rest[0].raw):
-                    rest.pop(0)
-            if not rest:
-                return words
-            words = rest
-        elif name in _WRAP_RUN and len(words) > 2 and words[1].plain == _WRAP_RUN[name]:
-            rest = words[2:]
-            while rest and rest[0].plain.startswith("-"):
-                opt = rest.pop(0).plain
-                if opt in ("--with", "--python", "-p", "--extra", "--group", "--env-file", "--project") and rest:
-                    rest.pop(0)
-            words = rest
-        else:
-            break
-    return words
-
-
-def _unquoted_single(raw: str) -> str:
-    """The word without its single-quoted parts: `'$X'` is the text $X, not the variable."""
-    out, i, n, double = [], 0, len(raw), False
-    while i < n:
-        c = raw[i]
-        if c == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if c == '"':
-            double = not double
-        elif c == "'" and not double:
-            j = raw.find("'", i + 1)
-            i = n if j < 0 else j + 1
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
+_NPM_FOLDER = ("--prefix", "-C", "--dir", "--cwd")
+_NPM_ELSEWHERE = ("--filter", "-F", "--workspace", "-w", "--workspaces", "-ws", "--recursive", "-r")
 def _after_option(args: list, names: tuple) -> str | None:
     for k, a in enumerate(args[:-1]):
         if a.lower() in names:
