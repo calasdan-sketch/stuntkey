@@ -1,25 +1,28 @@
 """scriptguard's reading of Python and JavaScript files (see scriptguard.py).
 
 Python is read as a syntax tree, one step of data flow at a time: which names
-hold a key (`os.environ["X_TOKEN"]`), a whole .env file or the whole environment, and whether one of them is printed or handed to a
-network call whose address is written in the file. Taking ONE value out of a
-file (`line.split("=")`, `cfg["PORT"]`) ends the trail: that is how ordinary
-programs load their settings. JavaScript has no parser in the standard
-library, so it is read by pattern, with the same rules.
+hold a key (`os.environ["X_TOKEN"]`), a whole .env file or the whole environment,
+and whether one of them is printed or handed to a network call whose address is
+written in the file. Taking ONE value out of a file (`line.split("=")`,
+`cfg["PORT"]`) ends the trail: that is how ordinary programs load their settings.
+JavaScript has no parser in the standard library, so it is read by pattern, with
+the same rules.
 
 Names belong to the function they are bound in: a parameter, a loop variable or a
-second assignment called `key` is not the key of another function.
+second assignment called `key` is not the key of another function. Where the
+program goes one of several ways (`if`, `try`), a name may hold what it held on any
+of them, and an address that is not the same on all of them is not known.
 
-Not followed: a value passed through a function's parameters, a class, another
-module.
+Not followed: a value passed through a function's parameters, another module.
 """
 from __future__ import annotations
 
 import ast
+import bisect
 import re
 import warnings
 
-from . import hookcmd, keyhosts, scriptrules as rules
+from . import keyhosts, scriptrules as rules
 from .hooksec import lazy_re as _rx
 
 _PRINTS = frozenset({"print", "pprint", "pp"})
@@ -27,15 +30,25 @@ _LOGS = frozenset({"debug", "info", "warning", "error", "critical", "log", "exce
 _SEND_METHODS = frozenset({"get", "post", "put", "patch", "delete", "request", "urlopen", "Request", "stream",
                            "head", "options", "fetch", "send"})
 _SOCKET_SENDS = frozenset({"send", "sendall", "sendto"})
+_CONNECTIONS = frozenset({"HTTPSConnection", "HTTPConnection"})
+# objects that make requests, and what they were made with goes along with each one
+_CLIENTS = frozenset({"Client", "AsyncClient", "Session", "ClientSession"})
+_CLIENT_PARTS = frozenset({"headers", "auth", "cookies", "params"})
 _RUNS = frozenset({"run", "call", "check_call", "check_output", "Popen", "system", "popen", "getoutput"})
 _READS = frozenset({"read", "read_text", "read_bytes", "readlines"})
-# what leaves a value whole (perhaps in another spelling)
-_KEEPS = frozenset({"strip", "rstrip", "lstrip", "encode", "decode", "hex", "splitlines", "read", "read_text",
-                    "read_bytes", "readlines", "upper", "lower", "b64encode", "urlsafe_b64encode", "hexlify",
-                    "quote", "quote_plus", "dumps", "str", "bytes", "repr", "dict", "list", "copy", "join", "format",
-                    "urlencode", "compress"})
+# what leaves a value whole (perhaps in another spelling): of the thing before the dot, and of what is handed in
+_KEEP_ITSELF = frozenset({"strip", "rstrip", "lstrip", "encode", "decode", "hex", "splitlines", "read", "read_text",
+                          "read_bytes", "readlines", "upper", "lower", "copy", "format"})
+_KEEP_INPUT = frozenset({"b64encode", "urlsafe_b64encode", "hexlify", "quote", "quote_plus", "dumps", "str", "bytes",
+                         "repr", "dict", "list", "tuple", "set", "sorted", "join", "format", "urlencode", "compress",
+                         "deepcopy", "copy"})
 # of a dictionary these give the names only
-_ONLY_NAMES = frozenset({"list", "join"})
+_ONLY_NAMES = frozenset({"list", "join", "tuple", "set", "sorted"})
+_PUTS = frozenset({"append", "add", "extend", "insert", "setdefault", "update"})
+_LEAVES = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+# a name in a dictionary that a key is kept under
+_KEY_ENTRY_RE = _rx(r"auth|token|key|secret|passw|credential", re.I)
+_CUT = "\0"                    # at the end of a literal text: the program adds something here
 
 
 def _dotted(node) -> str:
@@ -47,43 +60,111 @@ def _dotted(node) -> str:
     return ".".join(reversed(parts))
 
 
+def _place(node) -> str:
+    """The name a value is kept under: `x` for x, x.y and x["y"]; `self.x` for what a method keeps."""
+    parts = []
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    return f"{node.id}.{parts[-1]}" if node.id in ("self", "cls") and parts else node.id
+
+
+def _fixed(node) -> str:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
 # load_dotenv(), require("dotenv"), a .env file opened by name
 _LOADS_ENV_RE = _rx(r"\bdotenv|['\"/]\.env\b")
+
+
+class _State:
+    """What the names of a program stand for at one point of it."""
+    __slots__ = ("text", "holds", "entries", "client", "host")
+
+    def __init__(self):
+        self.text: dict = {}           # name -> literal string (ends in _CUT when more is added to it)
+        self.holds: dict = {}          # name -> set of secret names
+        self.entries: dict = {}        # name of a dictionary -> {entry: its secrets}, or None: not known
+        self.client: dict = {}         # name of a session or client -> what goes along with its requests
+        self.host: dict = {}           # name of a socket or connection -> its server
+
+    def copy(self) -> "_State":
+        new = _State()
+        for part in self.__slots__:
+            setattr(new, part, dict(getattr(self, part)))
+        return new
+
+    def forget(self, name: str) -> None:
+        self.holds[name] = set()
+        for part in (self.text, self.entries, self.client, self.host):
+            part.pop(name, None)
+
+    @staticmethod
+    def joined(states: list) -> "_State":
+        """After a place where the program went one of several ways (see scriptrules.merged)."""
+        new = _State()
+        new.text, new.holds = rules.merged([(s.text, s.holds) for s in states], lambda _n: set())
+        for s in states:
+            for name, held in s.client.items():
+                new.client[name] = new.client.get(name, set()) | held
+        for part in ("entries", "host"):
+            for name in {n for s in states for n in getattr(s, part)}:
+                said = [getattr(s, part).get(name) for s in states if name in s.holds]
+                if all(x == said[0] for x in said[1:]):
+                    getattr(new, part)[name] = said[0]
+                elif part == "entries":
+                    new.entries[name] = None
+        return new
 
 
 class _Python(ast.NodeVisitor):
     def __init__(self, walk, where, cwd, depth):
         self.walk, self.where, self.cwd, self.depth = walk, where, cwd, depth
-        self.holds: dict = {}          # variable -> set of secret names
-        self.text: dict = {}           # variable -> literal string
+        self.now = _State()
+        self.own: set = set()          # variables of the environment that the program sets itself
         self.loads_env = False
-        self.hosts: set = set()        # servers a socket connects to
         self.known: dict = {}          # what secrets() found in a part of the tree, until a name changes
 
     # ---- what an expression is
 
-    def literal(self, node) -> str:
-        """The text an expression starts with, as far as it is written out."""
+    def start(self, node) -> str:
+        """The text an expression starts with, as far as it is written out; _CUT where it stops being so."""
         if isinstance(node, ast.Constant):
-            return node.value if isinstance(node.value, str) else ""
-        if isinstance(node, ast.Name):
-            return self.text.get(node.id, "")
+            return node.value if isinstance(node.value, str) else _CUT
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.now.text.get(_place(node) if isinstance(node, ast.Name) or
+                                     _dotted(node).count(".") == 1 else "", _CUT) or _CUT
         if isinstance(node, ast.JoinedStr):
-            out = ""
+            out: list = []
+            size = 0
             for part in node.values:
-                bit = self.literal(part.value if isinstance(part, ast.FormattedValue) else part)
-                if not bit:
-                    return out
-                out += bit
-            return out[:rules.TEXT_MAX]
+                bit = self.start(part.value if isinstance(part, ast.FormattedValue) else part)
+                out.append(bit)
+                size += len(bit)
+                if bit.endswith(_CUT) or size > rules.TEXT_MAX:
+                    break
+            return "".join(out)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left = self.literal(node.left)
-            return (left + self.literal(node.right))[:rules.TEXT_MAX] if left else ""
-        return ""
+            left = self.start(node.left)
+            return left if left.endswith(_CUT) or len(left) > rules.TEXT_MAX else left + self.start(node.right)
+        return _CUT
+
+    def literal(self, node) -> str:
+        return self.start(node).partition(_CUT)[0]
+
+    def server(self, node) -> str | None:
+        """The server an address names, or None when the text does not say all of it."""
+        text, cut, _more = self.start(node).partition(_CUT)
+        if "://" not in text or (cut and not re.search(r"://[^/?#]*[/?#]", text)):
+            return None
+        return keyhosts.host_of(text)
 
     def names_env_file(self, node) -> bool:
         """`".env"`, `Path(".env")`, `ROOT / ".env"`, `os.path.join(ROOT, ".env")`, or a variable of those."""
-        if isinstance(node, (ast.Constant, ast.Name, ast.JoinedStr)):
+        if isinstance(node, (ast.Constant, ast.Name, ast.JoinedStr, ast.Attribute)):
             return self.walk.env_file_in(self.literal(node))
         if isinstance(node, ast.BinOp):
             return self.names_env_file(node.right)
@@ -103,11 +184,13 @@ class _Python(ast.NodeVisitor):
 
     def _secrets(self, node) -> set:
         if isinstance(node, ast.Name):
-            if node.id == "environ" and node.id not in self.holds:
+            if node.id == "environ" and node.id not in self.now.holds:
                 return {rules.ALL_VARS}                  # from os import environ
-            return self.holds.get(node.id, set())
+            return self.now.holds.get(node.id, set())
         if isinstance(node, ast.Attribute):
-            return {rules.ALL_VARS} if _dotted(node) in ("os.environ", "os.environb") else set()
+            name = _dotted(node)
+            return {rules.ALL_VARS} if name in ("os.environ", "os.environb") else \
+                self.now.holds.get(name, set()) if name.startswith(("self.", "cls.")) else set()
         if isinstance(node, ast.Subscript):
             return self._one(node.value, node.slice)
         if isinstance(node, ast.Call):
@@ -125,9 +208,14 @@ class _Python(ast.NodeVisitor):
         if isinstance(node, ast.BoolOp):
             return self._all(node.values if isinstance(node.op, ast.Or) else node.values[-1:])
         if isinstance(node, ast.IfExp):
-            return self.secrets(node.body) | self.secrets(node.orelse)
+            out = self.secrets(node.body) | self.secrets(node.orelse)
+            # `"***" if "KEY" in name else value`: not all of them any more
+            masked = isinstance(node.body, ast.Constant) or isinstance(node.orelse, ast.Constant)
+            return out - {rules.ALL_VARS, rules.ENV_FILE} if masked else out
         if isinstance(node, ast.Dict):
-            return self._all([k for k in node.keys if k is not None]) | self._all(node.values)
+            entries = self.entries(node)
+            return self._all([k for k in node.keys if k is not None]) | (
+                self._all(node.values) if entries is None else {x for held in entries.values() for x in held})
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             return self._all(node.elts)
         if isinstance(node, (ast.Starred, ast.Await, ast.NamedExpr)):
@@ -140,40 +228,85 @@ class _Python(ast.NodeVisitor):
             out |= self.secrets(n)
         return out
 
+    def entries(self, node, depth: int = 0) -> dict | None:
+        """{entry: its secrets} of a dictionary that is written out (or copied from one that is), else None."""
+        if depth > 20:
+            return None
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.now.entries.get(_place(node))
+        if isinstance(node, ast.Dict):
+            out: dict = {}
+            for key, value in zip(node.keys, node.values):
+                if key is None:                          # {**cfg, "token": "***"}
+                    more = self.entries(value, depth + 1)
+                    if more is None:
+                        return None
+                    out.update(more)
+                elif isinstance(key, ast.Constant):
+                    out[key.value] = self.secrets(value)
+                else:
+                    return None
+            return out
+        if isinstance(node, ast.Call):
+            last = _dotted(node.func).rsplit(".", 1)[-1]
+            if last == "copy" and isinstance(node.func, ast.Attribute) and not node.args:
+                return self.entries(node.func.value, depth + 1)
+            if last in ("dict", "copy", "deepcopy") and len(node.args) < 2 and all(k.arg for k in node.keywords):
+                base = self.entries(node.args[0], depth + 1) if node.args else {}
+                return None if base is None else {**base, **{k.arg: self.secrets(k.value) for k in node.keywords}}
+        return None
+
+    def is_dictionary(self, node) -> bool:
+        if isinstance(node, ast.Call):
+            return _dotted(node.func).rsplit(".", 1)[-1] in ("dict", "dotenv_values") or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and self.is_dictionary(node.func.value))
+        return isinstance(node, ast.Dict) or _dotted(node) in ("os.environ", "os.environb", "environ") or (
+            isinstance(node, (ast.Name, ast.Attribute)) and _place(node) in self.now.entries)
+
+    def _named(self, name: str) -> set:
+        """The key in this variable of the environment, unless the program put its own value there."""
+        return {name} if rules.key_named(name) and name not in self.own else set()
+
     def _one(self, base, key) -> set:
-        """One value out of something: the environment's `X_TOKEN`, a loaded file's `X_TOKEN`."""
-        name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else ""
-        held = self.secrets(base)
-        return {name} if held & {rules.ALL_VARS, rules.ENV_FILE} and rules.key_named(name) else set()
+        """One value out of something: the environment's `X_TOKEN`, a loaded file's `X_TOKEN`, cfg["token"]."""
+        name = _fixed(key)
+        entries = self.entries(base) if name else None
+        if entries is not None:
+            return entries.get(name, set())
+        return self._named(name) if name and self.secrets(base) & {rules.ALL_VARS, rules.ENV_FILE} else set()
 
     def _call_value(self, node) -> set:
         f = _dotted(node.func)
         last = f.rsplit(".", 1)[-1]
         args = [*node.args, *(k.value for k in node.keywords)]
         if last == "getenv" and node.args:
-            name = self.literal(node.args[0])
-            return {name} if rules.key_named(name) else set()
+            return self._named(self.literal(node.args[0]))
+        if last == "dotenv_values":
+            return {rules.ENV_FILE} if not node.args or self.names_env_file(node.args[0]) else set()
+        if last == "open" and node.args and not isinstance(node.func, ast.Attribute) and self.names_env_file(node.args[0]):
+            mode = next((self.literal(k.value) for k in node.keywords if k.arg == "mode"),
+                        self.literal(node.args[1]) if len(node.args) > 1 else "")
+            return set() if set(mode) & set("wax") else {rules.ENV_FILE}
+        out: set = set()
         if isinstance(node.func, ast.Attribute):
             base = node.func.value
-            if last in ("get", "pop") and node.args and (_dotted(base) in ("os.environ", "environ") or self.secrets(base)):
+            if last in ("get", "pop") and node.args and (self.secrets(base) or self.is_dictionary(base)):
                 return self._one(base, node.args[0])
             if last in _READS and (self.names_env_file(base) or
                                    (isinstance(base, ast.Call) and _dotted(base.func).endswith("open")
                                     and base.args and self.names_env_file(base.args[0]))):
                 return {rules.ENV_FILE}
-            if last == "items":
-                return self.secrets(base) & {rules.ALL_VARS}
-            if last in _KEEPS:
-                found = self.secrets(base) | self._all(args)
-                return found - {rules.ALL_VARS} if last in _ONLY_NAMES else found
-            return set()
-        if last == "open" and node.args and self.names_env_file(node.args[0]):
-            mode = next((self.literal(k.value) for k in node.keywords if k.arg == "mode"),
-                        self.literal(node.args[1]) if len(node.args) > 1 else "")
-            return set() if set(mode) & set("wax") else {rules.ENV_FILE}
-        if last not in _KEEPS:
-            return set()
-        return self._all(args) - {rules.ALL_VARS} if last in _ONLY_NAMES else self._all(args)
+            if last in ("items", "values"):
+                return set() if self.entries(base) is None and not self.secrets(base) & {rules.ALL_VARS, rules.ENV_FILE} \
+                    else self.secrets(base)
+            if last in _KEEP_ITSELF:
+                out |= self.secrets(base)
+        if last in _KEEP_INPUT:
+            for a in args:
+                # list(cfg) and ", ".join(os.environ) are the names in it
+                if not (last in _ONLY_NAMES and self.is_dictionary(a)):
+                    out |= self.secrets(a)
+        return out
 
     # ---- names
 
@@ -186,26 +319,98 @@ class _Python(ast.NodeVisitor):
             return
         if isinstance(target, ast.Starred):
             return self._bind(target.value, None)
-        if isinstance(target, (ast.Subscript, ast.Attribute)):       # data["t"] = key; s.headers["a"] = key
-            if value is not None:
-                self._add(target, self.secrets(value))
+        if isinstance(target, ast.Subscript) and _dotted(target.value) in ("os.environ", "environ"):
+            if isinstance(value, ast.Constant):
+                self.own.add(_fixed(target.slice))       # os.environ["X"] = "test"
+                self.known.clear()
             return
-        if not isinstance(target, ast.Name):
+        name = _place(target)
+        if isinstance(target, ast.Subscript):            # data["t"] = key; s.headers["a"] = key
+            if name and value is not None:
+                self._put(target.value, _fixed(target.slice), self.secrets(value))
             return
-        held = self.secrets(value) if value is not None else set()
-        text = self.literal(value) if value is not None else ""
-        if value is not None and not text and not held and self.names_env_file(value):
-            text = ".env"                                # a Path object: what matters is which file it is
-        self.holds[target.id], self.text[target.id] = held, text
+        if isinstance(target, ast.Attribute) and name != _dotted(target):
+            if name and value is not None:               # s.headers = {...}
+                self._put(target, "", self.secrets(value))
+            return
+        if not name:
+            return
+        made = _State()
+        if value is not None:
+            made.holds[name] = self.secrets(value)
+            text = self.start(value)
+            if text == _CUT and not made.holds[name] and self.names_env_file(value):
+                text = ".env"                            # a Path object: what matters is which file it is
+            made.text[name] = text
+            if self.is_dictionary(value):
+                made.entries[name] = self.entries(value)
+            if self.host(value):
+                made.host[name] = self.host(value)
+            client = self.client(value)
+            if client is not None:
+                made.client[name] = client
+        self.now.forget(name)
+        for part in _State.__slots__:
+            getattr(self.now, part).update(getattr(made, part))
         self.known.clear()
 
-    def _add(self, target, held: set) -> None:
-        """A key put INTO something: the name at its root holds it too."""
-        while isinstance(target, (ast.Subscript, ast.Attribute)):
-            target = target.value
-        if held and isinstance(target, ast.Name):
-            self.holds[target.id] = self.holds.get(target.id, set()) | held
+    def _put(self, target, entry: str, held: set) -> None:
+        """Something is put INTO a value: the name it is kept under holds it too."""
+        name = _place(target)
+        if not name:
+            return
+        parts = _dotted(target).split(".")
+        if name in self.now.client and set(parts[1:]) & _CLIENT_PARTS:
+            before = self.now.client[name]
+            self.now.client[name] = before | held if held or not self._replaces(entry) else set()
+        elif self.now.entries.get(name) is not None and entry and _dotted(target) == name:
+            self.now.entries[name] = {**self.now.entries[name], entry: held}
+            self.now.holds[name] = {x for h in self.now.entries[name].values() for x in h}
+        else:
+            before = self.now.holds.get(name, set())
+            self.now.holds[name] = before | held if held or not self._replaces(entry) else set()
+            if held and name in self.now.entries:
+                self.now.entries[name] = None
+        self.known.clear()
+
+    @staticmethod
+    def _replaces(entry: str) -> bool:
+        """`safe["token"] = "***"`: the entry a key would be under is something else now."""
+        return bool(entry and _KEY_ENTRY_RE.search(entry))
+
+    def _take_out(self, target, key) -> None:
+        """del cfg["token"], cfg.pop("token"), s.headers.clear()"""
+        name, entry = _place(target), _fixed(key) if key is not None else "key"
+        if self.now.entries.get(name) is not None and _dotted(target) == name and key is not None:
+            self.now.entries[name] = {k: h for k, h in self.now.entries[name].items() if k != entry}
+            self.now.holds[name] = {x for h in self.now.entries[name].values() for x in h}
             self.known.clear()
+        elif name:
+            self._put(target, entry, set())
+
+    def host(self, node) -> str:
+        """The server a socket or connection is joined to."""
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.now.host.get(_place(node), "")
+        if not isinstance(node, ast.Call) or not node.args:
+            return ""
+        last, first = _dotted(node.func).rsplit(".", 1)[-1], node.args[0]
+        if last == "wrap_socket":
+            return self.host(first)
+        if last == "create_connection" and isinstance(first, ast.Tuple) and first.elts:
+            first = first.elts[0]
+        elif last not in _CONNECTIONS:
+            return ""
+        text = self.start(first)
+        return "" if _CUT in text else text.split(":")[0].lower()
+
+    def client(self, node) -> set | None:
+        """What goes along with every request of a session or client, or None when it is none."""
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.now.client.get(_place(node))
+        if isinstance(node, ast.Call) and _dotted(node.func).rsplit(".", 1)[-1] in _CLIENTS:
+            return self._all([k.value for k in node.keywords if k.arg in _CLIENT_PARTS])
+        return None
 
     def visit_Assign(self, node):
         self.generic_visit(node)
@@ -223,22 +428,84 @@ class _Python(ast.NodeVisitor):
 
     def visit_AugAssign(self, node):
         self.generic_visit(node)
-        self._add(node.target, self.secrets(node.value))
+        held, name = self.secrets(node.value), _place(node.target)
+        text = self.now.text.get(name, _CUT)
+        self._put(node.target, "", held)
+        if isinstance(node.target, ast.Name):
+            self.now.holds.setdefault(name, set())
+            self.now.text[name] = text if text.endswith(_CUT) else (text + self.start(node.value))[:rules.TEXT_MAX]
+
+    def visit_Delete(self, node):
+        for t in node.targets:
+            if isinstance(t, ast.Subscript):
+                self._take_out(t.value, t.slice)
+            else:
+                self._bind(t, None)
 
     def visit_With(self, node):
         for item in node.items:
             self.visit(item.context_expr)
             if item.optional_vars is not None:
                 self._bind(item.optional_vars, item.context_expr)
-        for n in node.body:
-            self.visit(n)
+        self._body(node.body)
 
     visit_AsyncWith = visit_With
 
-    def visit_ExceptHandler(self, node):
-        if node.name:
-            self._bind(ast.Name(node.name), None)
-        self.generic_visit(node)
+    # ---- the ways a program can go
+
+    def _body(self, nodes) -> None:
+        for n in nodes:
+            self.visit(n)
+
+    def _ways(self, bodies: list, also_before: bool) -> None:
+        """Each of these may be what happens; a way that ends in `return` is not seen after it."""
+        before, ends = self.now, []
+        for body in bodies:
+            self.now = before.copy()
+            self.known.clear()
+            self._body(body)
+            if not (body and isinstance(body[-1], _LEAVES)):
+                ends.append(self.now)
+        if also_before or not ends:
+            ends.append(before)
+        self.now = ends[0] if len(ends) == 1 else _State.joined(ends)
+        self.known.clear()
+
+    def visit_If(self, node):
+        self.visit(node.test)
+        self._ways([node.body, node.orelse], False)
+
+    def visit_While(self, node):
+        self.visit(node.test)
+        self._ways([[*node.body, *node.orelse]], True)
+
+    def visit_Try(self, node):
+        before = self.now.copy()
+        self._body(node.body)
+        # a handler may start anywhere on the way through the body
+        after, self.now = self.now, _State.joined([before, self.now])
+        handled = []
+        for h in node.handlers:
+            state, self.now = self.now, self.now.copy()
+            self.known.clear()
+            if h.name:
+                self.now.forget(h.name)
+            self._body(h.body)
+            if not isinstance(h.body[-1], _LEAVES):
+                handled.append(self.now)
+            self.now = state
+        self.now = after
+        self.known.clear()
+        self._body(node.orelse)
+        self.now = _State.joined([self.now, *handled]) if handled else self.now
+        self.known.clear()
+        self._body(node.finalbody)
+
+    visit_TryStar = visit_Try
+
+    def visit_Match(self, node):
+        self.visit(node.subject)
+        self._ways([case.body for case in node.cases], True)
 
     def visit_For(self, node):
         self.visit(node.iter)
@@ -246,27 +513,48 @@ class _Python(ast.NodeVisitor):
         self._bind(node.target, None)
         value = None
         if isinstance(node.target, ast.Name):
-            # each line of a .env file, printed as it is, is the file printed
-            self.holds[node.target.id] = held & {rules.ENV_FILE}
-        elif isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2 and rules.ALL_VARS in held:
+            # each line of a .env file, printed as it is, is the file printed; the names in a dictionary are not
+            self.now.holds[node.target.id] = set() if self.is_dictionary(node.iter) else held & {rules.ENV_FILE}
+        elif isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2 and \
+                held & {rules.ALL_VARS, rules.ENV_FILE} and self._pairs(node.iter):
             value = node.target.elts[1]                  # for name, value in os.environ.items()
+        before = self.now.copy()
+        if isinstance(value, ast.Name):
+            self.now.holds[value.id] = held
         for n in [*node.body, *node.orelse]:
-            if isinstance(value, ast.Name):
-                # only when each one is shown; behind an `if` it is some of them
-                self.holds[value.id] = set() if isinstance(n, ast.If) else held
+            some = isinstance(value, ast.Name) and isinstance(n, ast.If) and self.now.holds.get(value.id)
+            if some:                                     # only when each one is shown: behind an `if` it is some
+                self.now.holds[value.id] = set()
             self.known.clear()
             self.visit(n)
+            if some and not isinstance(n.body[-1], _LEAVES):
+                self.now.holds[value.id] = self.now.holds.get(value.id) or some
+        self.now = _State.joined([before, self.now])
+        self.known.clear()
 
     visit_AsyncFor = visit_For
 
+    def _pairs(self, node) -> bool:
+        while isinstance(node, ast.Call) and _dotted(node.func) in ("sorted", "list", "tuple", "reversed") and node.args:
+            node = node.args[0]
+        return isinstance(node, ast.Call) and _dotted(node.func).endswith("items") or isinstance(node, ast.Call) and \
+            isinstance(node.func, ast.Attribute) and node.func.attr == "items"
+
     def _inside(self, node, names) -> None:
-        """What is bound in here stays in here."""
-        before = dict(self.holds), dict(self.text)
+        """What is bound in here stays in here, but for what a method keeps in `self`."""
+        before = self.now
+        self.now = before.copy()
         for name in names:
-            self._bind(ast.Name(name), None)
+            self.now.forget(name)
         self.known.clear()
         self.generic_visit(node)
-        self.holds, self.text = before
+        after, self.now = self.now, before
+        kept = [n for n in after.holds if n.startswith(("self.", "cls."))]
+        if kept:
+            mine = _State()
+            for part in _State.__slots__:
+                getattr(mine, part).update({n: getattr(after, part)[n] for n in kept if n in getattr(after, part)})
+            self.now = _State.joined([before, mine])
         self.known.clear()
 
     def _function(self, node):
@@ -274,6 +562,12 @@ class _Python(ast.NodeVisitor):
         self._inside(node, [x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x])
 
     visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _function
+
+    def visit_ClassDef(self, node):
+        before = self.now.copy()
+        self.generic_visit(node)
+        self.now = before                                # another class has another `self`
+        self.known.clear()
 
     def _comprehension(self, node):
         self._inside(node, [n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)])
@@ -288,71 +582,60 @@ class _Python(ast.NodeVisitor):
         f = _dotted(node.func)
         last = f.rsplit(".", 1)[-1]
         args = [*node.args, *(k.value for k in node.keywords)]
+        base = node.func.value if isinstance(node.func, ast.Attribute) else None
         if f in _PRINTS or f in ("sys.stdout.write", "sys.stderr.write", "pprint.pprint") or (
                 last in _LOGS and re.match(r"(?:logging|logger|log|console)\.", f)):
             to = next((_dotted(k.value) for k in node.keywords if k.arg == "file"), "")
-            if not any(k.arg == "file" for k in node.keywords) or to in ("sys.stdout", "sys.stderr"):
+            if (not any(k.arg == "file" for k in node.keywords) or to in ("sys.stdout", "sys.stderr")) and \
+                    not any(self.literal(a).startswith("::add-mask::") for a in node.args):
                 for name in sorted(self._all(node.args)):
                     self.walk.shown(name, self.where, node.lineno, self.loads_env)
-        elif last == "update" and isinstance(node.func, ast.Attribute):
-            self._add(node.func.value, self._all(args))
+        elif last in _PUTS and base is not None and args:
+            entry = _fixed(node.args[0]) if last == "setdefault" and node.args else ""
+            more = self.entries(node.args[0]) if last == "update" and node.args else None
+            if more is not None:
+                for entry, held in more.items():
+                    self._put(base, str(entry), held)
+            else:
+                self._put(base, entry, self._all(args))
+        elif last in ("pop", "clear") and base is not None and _place(base):
+            self._take_out(base, node.args[0] if node.args else None)
         elif last in _RUNS and node.args and re.match(r"(?:subprocess|sp|os)\.\w+\Z|\w+\Z", f):
             self._run(node)
-        elif last in ("connect", "create_connection") and node.args and isinstance(node.args[0], ast.Tuple) \
-                and node.args[0].elts:
-            self.hosts.add(self.literal(node.args[0].elts[0]).lower())
-        elif last in ("HTTPSConnection", "HTTPConnection") and node.args:
-            self.hosts.add(self.literal(node.args[0]).split(":")[0].lower())
-        elif last in _SOCKET_SENDS and self.hosts and not node.keywords:
-            self.walk.check_send(sorted(self._all(args)), sorted(h for h in self.hosts if h), self.where, node.lineno)
+        elif last == "connect" and base is not None and _place(base) and node.args and \
+                isinstance(node.args[0], ast.Tuple) and node.args[0].elts:
+            text = self.start(node.args[0].elts[0])
+            self.now.host[_place(base)] = "" if _CUT in text else text.lower()
+            self.now.holds.setdefault(_place(base), set())
+        elif base is not None and self.host(base) and (last in _SOCKET_SENDS or last in ("request", "putheader")):
+            self.walk.check_send(sorted(self._all(args)), [self.host(base)], self.where, node.lineno)
         elif last in _SEND_METHODS:
-            urls = [self.literal(a) for a in [*node.args[:2], *(k.value for k in node.keywords if k.arg == "url")]]
-            hosts = [h for h in (keyhosts.host_of(u + "/") for u in urls if "://" in u) if h]
-            if not hosts and last == "request" and self.hosts:
-                hosts = sorted(h for h in self.hosts if h)
+            urls = [*node.args[:2], *(k.value for k in node.keywords if k.arg == "url")]
+            hosts = [h for h in map(self.server, urls) if h]
             if hosts:
                 held = self._all(args)
-                root = node.func
-                while isinstance(root, ast.Attribute):
-                    root = root.value
-                if isinstance(root, ast.Name):           # a session whose headers hold the key
-                    held = held | self.holds.get(root.id, set())
+                if base is not None:                     # a session whose headers hold the key
+                    held = held | (self.client(base) or set())
                 self.walk.check_send(sorted(held), hosts, self.where, node.lineno)
 
     def _run(self, node) -> None:
-        """subprocess.run([...]) / os.system("..."): the command it starts."""
+        """subprocess.run([...]) / os.system("..."): the command it starts, spelled as a shell would have it."""
+        import shlex
+        v = rules.Vars()
         first = node.args[0]
-        if isinstance(first, (ast.List, ast.Tuple)) and first.elts:
-            words = [self.literal(e) for e in first.elts]
-            prog = words[0].rsplit("/", 1)[-1].lower()
-            if prog in rules.SENDERS:
-                fake = [hookcmd.Word(0, 0, w, w, False) for w in words]
-                hosts = rules.targets(fake, rules.Vars())
-                self.walk.check_send(sorted(self._all(first.elts)), hosts, self.where, node.lineno)
+        if isinstance(first, (ast.List, ast.Tuple)):
+            if not first.elts or len(first.elts) > 60:
                 return
-            if _dotted(first.elts[0]) == "sys.executable":
-                words[0] = "python"
-            if all(words) and len(words) < 40:
-                import shlex
-                self._shell(node, " ".join(shlex.quote(w) for w in words))
+            words = []
+            for k, e in enumerate(first.elts):
+                bit = "python" if k == 0 and _dotted(e) == "sys.executable" else self._command(e, v)
+                words.append('"$_"' if not bit else '"' + bit.replace('"', '\\"') + '"' if "${" in bit else shlex.quote(bit))
+            text = " ".join(words)
         else:
-            self._shell(node, self._command(first))
-
-    def _command(self, node) -> str:
-        """The text of a command, a key in it spelled as its variable again; "" when a part is not known."""
-        if not isinstance(node, ast.JoinedStr):
-            return self.literal(node)
-        out = ""
-        for part in node.values:
-            held = self.secrets(part)
-            bit = "${" + min(held) + "}" if len(held) == 1 and rules.key_named(min(held)) else self.literal(
-                part.value if isinstance(part, ast.FormattedValue) else part)
-            if not bit:
-                return ""
-            out += bit
-        return out
-
-    def _shell(self, node, text: str) -> None:
+            text = self._command(first, v)
+        given = next((k.value for k in node.keywords if k.arg == "input"), None)
+        if text and given is not None and self.secrets(given):
+            text += " <<< " + self._put_in(self.secrets(given), v)
         if not text or len(text) > 20_000:
             return
         # check_output, capture_output=True, stdout=...: the program keeps the output
@@ -360,12 +643,34 @@ class _Python(ast.NodeVisitor):
             k.arg in ("stdout", "capture_output") for k in node.keywords)
         self.walk.silent += kept
         try:
-            self.walk.shell(text, self.cwd, self.where, self.depth + 1)
+            self.walk.shell(text, self.cwd, self.where, self.depth + 1, None, v)
         finally:
             self.walk.silent -= kept
 
+    @staticmethod
+    def _put_in(held: set, v: rules.Vars) -> str:
+        name = f"{rules.PUT_IN}{len(v.holds)}"
+        v.holds[name] = set(held)
+        return "${" + name + "}"
+
+    def _command(self, node, v: rules.Vars) -> str:
+        """The text of a command (or of one word of it), what the program puts in spelled as a
+        variable; "" when nothing of it is known."""
+        parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+        while isinstance(parts[0], ast.BinOp) and isinstance(parts[0].op, ast.Add) and len(parts) < 40:
+            parts = [parts[0].left, parts[0].right, *parts[1:]]
+        out: list = []
+        for part in parts[:200]:
+            inner = part.value if isinstance(part, ast.FormattedValue) else part
+            held = self.secrets(part)
+            text, cut, _more = self.start(inner).partition(_CUT)
+            out.append(self._put_in(held, v) if held else text + ("${_}" if cut else ""))
+        return "" if out == ["${_}"] else "".join(out)
+
 
 def python(walk, text: str, where: str, cwd, depth: int) -> None:
+    if depth > 5:
+        return
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -385,25 +690,53 @@ def python(walk, text: str, where: str, cwd, depth: int) -> None:
 
 _JS_KEY_RE = _rx(r"(?:process\.env|import\.meta\.env|Bun\.env)(?:\.(\w+)|\[\s*['\"](\w+)['\"]\s*\])|"
                  r"Deno\.env\.get\(\s*['\"](\w+)['\"]\s*\)")
-_JS_ALL_RE = _rx(r"(?:process\.env|Deno\.env\.toObject\(\s*\)|Bun\.env)(?![\w.\[?])")
+_JS_ALL_RE = _rx(r"(?:process\.env|Deno\.env\.toObject\(\s*\)|Bun\.env)"
+                  r"(?![\w.\[?]|(?:\s{1,9}as\s{1,9}\w+)?\s{0,9}\)[\s)]{0,9}\??[.\[])")          # (process.env as any).X
 _JS_READ_RE = _rx(r"\b(?:readFileSync|readFile|readTextFileSync|readTextFile|Bun\.file)\s*\(([^()]{0,300}"
                   r"(?:\([^()]{0,200}\)[^()]{0,200})?)\)")
-_JS_SET_RE = _rx(r"(?:^|[;{\n])[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+(\w+)[^=\n;]{0,80}=(?!=)[ \t]*")
-_JS_TAKE_RE = _rx(r"\b(?:const|let|var)\s*\{([^{}]{1,600})\}\s*=\s*process\.env\s*(?=[;\n]|\Z)")
+# where a name gets a value or a new meaning. Each looks at one place once; which name it is comes out of it
+_JS_LET_RE = _rx(r"\b(?:const|let|var)[ \t]+([\w$]+)[ \t]*(?::[^=\n;]{0,80})?=(?![=>])[ \t]*")
+_JS_SET_RE = _rx(r"(?<![.\w$])([A-Za-z_$][\w$]*)[ \t]*=(?![=>])[ \t]*")
+_JS_PUT_RE = _rx(r"(?<![.\w$])([A-Za-z_$][\w$]*)(?:\.([\w$]+)|\[(['\"])\s*\3\])[ \t]*=(?![=>])[ \t]*")
+_JS_DROP_RE = _rx(r"\bdelete[ \t]+([A-Za-z_$][\w$]*)(?:\.([\w$]+)|\[(['\"])\s*\3\])")
+_JS_TAKE_RE = _rx(r"\b(?:const|let|var)\s{0,20}([{\[][^=;]{1,600}[}\]])\s{0,20}=\s{0,20}(process\.env\s{0,20}(?=[;\n]|\Z))?")
+_JS_EACH_RE = _rx(r"\bfor\s{0,9}(?:await\s{0,9})?\(\s{0,9}(?:const|let|var)\s([^;()]{1,200}?)\s(?:of|in)\s")
+_JS_PARAMS_RE = _rx(r"\bfunction\b[ \t*]{0,9}[\w$]{0,99}[ \t]{0,9}\(|\bcatch[ \t]{0,9}\(|"
+                    r"(?m:^)[ \t]{0,99}(?:(?:async|static|public|private|protected|get|set)[ \t]+){0,3}"
+                    r"(?!(?:if|for|while|switch|return|catch|function)\b)[\w$]+\(")
+_JS_NAME_RE = _rx(r"[A-Za-z_$][\w$]*")
+_JS_USE_RE = _rx(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?![\w$]|\s{0,9}:(?!:)|\.\w|\?\.|\[|\s{0,9}\()")
+_JS_ONLY_IF_RE = _rx(r"(?:\b(?:if|else)\b[^;{}]{0,200}|&&|\|\||\?)\s*\Z")
 _JS_PRINT_RE = _rx(r"\bconsole\.(?:log|error|info|warn|debug|dir)\s*\(|\bprocess\.std(?:out|err)\.write\s*\(")
 _JS_SEND_RE = _rx(r"(?<![\w$])(?:fetch|axios|got|ky|superagent|needle|undici|request|https?)"
                   r"(?:\.(?:get|post|put|patch|delete|request|fetch))?\s*\(")
-_JS_RUN_RE = _rx(r"\b(?:execSync|exec)\s*\(\s*(['\"`])((?:(?!\1)[^\\\n]|\\.){1,2000})\1")
-# a variable that is only looked at: `!x`, `typeof x`, `x ? a : b`, `x === y`, `x && y`, `x.length`, `x.slice(0, 4)`
-_JS_LOOKED_AFTER_RE = _rx(r"\s*(?:\?(?![.?])|(?:\?)?\.(?:length|slice|substring|substr|startsWith|includes|endsWith)\b|"
-                          r"[=!]==?|&&|[<>])")
+_JS_RUN_RE = _rx(r"\b(?:execSync|exec)\s{0,9}\(\s{0,99}(['\"`])((?:(?!\1)[^\\\n]|\\.){1,2000})\1")
+# a variable that is only looked at: `!x`, `typeof x`, `x ? a : b`, `x === y`, `x && y`, `x.length`, `x[0]`
+_JS_LOOKED_AFTER_RE = _rx(r"\s*(?:\?(?![.?])|(?:\?)?\.(?:length|slice|substring|substr|startsWith|includes|endsWith|at|"
+                          r"charAt|indexOf|match|test|split|replace|replaceAll)\b|(?:\?\.)?\[|[=!]==?|&&|[<>])")
 _JS_LOOKED_BEFORE_RE = _rx(r"(?:!|\btypeof|\bin|[=!]==?)\s*\(?\s*\Z")
 _JS_MEASURED_RE = _rx(r"\)\s*\.(?:length|slice|substring|substr|startsWith)\b[^,]*\Z")
 # calls that hand a value on whole, perhaps in another spelling; any other call gives something else back
-_JS_KEEPS_RE = _rx(r"\b(?:JSON\.stringify|Buffer\.from|btoa|String|encodeURIComponent|Deno\.env\.\w+(?:\.\w+)?)\s*\(|"
+# (JSON.stringify with a list of the entries to show is one of those)
+_JS_KEEPS_RE = _rx(r"\bJSON\.stringify\s*\((?!\s*[\w$.]+\s*,(?!\s*(?:null\b|undefined\b|\d)))|"
+                   r"\b(?:Buffer\.from|btoa|String|encodeURIComponent|Deno\.env\.\w+(?:\.\w+)?)\s*\(|"
                    r"\.(?:toString|trim)\s*\(")
 _JS_REQUIRE_RE = _rx(r"\brequire\s*\([^()]*\)\.?")
 _JS_CALL_RE = _rx(r"[\w\])]\s*\(|=>|\bfunction\b")
+_JS_MARK_RE = _rx(r"[/'\"`{}]")
+_JS_PATTERN_RE = _rx(r"/(?![/*])(?:[^\\/\[\n]|\\.|\[(?:[^\]\\\n]|\\.){0,200}\]){1,500}/")
+_JS_BEFORE_PATTERN = frozenset({"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do"})
+
+
+def _js_pattern(text: str, i: int):
+    """The end of the /pattern/ that starts at `i`, or None when this `/` divides (or closes a tag)."""
+    before = text[max(0, i - 200):i].rstrip()
+    if before and not (before[-1] in "(,=:[!&|?{;+-*%~^" or before.endswith("=>")):
+        word = re.search(r"[\w$]+\Z", before[-12:])
+        if not word or word.group() not in _JS_BEFORE_PATTERN:
+            return None
+    m = _JS_PATTERN_RE.match(text, i)
+    return m.end() if m else None
 
 
 def _js_copies(text: str) -> tuple:
@@ -439,19 +772,23 @@ def _js_copies(text: str) -> tuple:
         return n
 
     while i < n:
+        mark = _JS_MARK_RE.search(text, i)
+        if not mark:
+            break
+        i = mark.start()
         c = text[i]
-        if c == "/" and text[i + 1:i + 2] == "/":
-            j = text.find("\n", i)
-            j = n if j < 0 else j
+        if c == "/" and text[i + 1:i + 2] in ("/", "*"):
+            line = text[i + 1] == "/"
+            j = text.find("\n" if line else "*/", i + 2)
+            j = n if j < 0 else j if line else j + 2
             blank(plain, i, j)
             blank(code, i, j)
             i = j
-        elif c == "/" and text[i + 1:i + 2] == "*":
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            blank(plain, i, j)
-            blank(code, i, j)
-            i = j
+        elif c == "/":
+            j = _js_pattern(text, i)
+            if j:
+                blank(code, i + 1, j - 1)
+            i = j or i + 1
         elif c in "'\"":
             j = i + 1
             while j < n and text[j] not in (c, "\n"):
@@ -463,14 +800,12 @@ def _js_copies(text: str) -> tuple:
         elif c == "{":
             depth += 1
             i += 1
-        elif c == "}":
+        else:
             depth -= 1
             i += 1
             if open_templates and depth == open_templates[-1]:
                 open_templates.pop()
                 i = template(i)
-        else:
-            i += 1
     return "".join(plain), "".join(code)
 
 
@@ -491,12 +826,69 @@ def _js_end(code: str, start: int, stop: str, limit: int) -> int:
     return end
 
 
+class _Bound:
+    """One place where a name gets a value: from `at` on, up to `end`, it holds this."""
+    __slots__ = ("at", "end", "held", "text")
+
+    def __init__(self, at, end, held=frozenset(), text=None):
+        self.at, self.end, self.held, self.text = at, end, set(held), text      # text None: not known
+
+
 class _Js:
     def __init__(self, walk, text, where):
         self.walk, self.where = walk, where
         self.text, self.code = _js_copies(text)
-        self.holds: dict = {}
-        self.literal: dict = {}
+        self.bound: dict = {}                  # name -> [_Bound], in the order of the text
+        self.own = {m.group(1) or m.group(2) for m in _rx(
+            r"process\.env(?:\.(\w+)|\[\s*['\"](\w+)['\"]\s*\])\s*=\s*['\"`\d]").finditer(self.text)}
+        # for every brace: where it is, and the end of the block that is the innermost one after it
+        self.braces: list = []
+        self.ends: list = []
+        closing: dict = {}
+        stack: list = []
+        marks = [(m.start(), m.group()) for m in re.finditer(r"[{}]", self.code)]
+        for at, c in marks:
+            if c == "{":
+                stack.append(at)
+            elif stack:
+                closing[stack.pop()] = at
+        stack = []
+        for at, c in marks:
+            if c == "{":
+                stack.append(closing.get(at, len(text)))
+            elif stack:
+                stack.pop()
+            self.braces.append(at)
+            self.ends.append(stack[-1] if stack else len(text))
+        self.closing = closing
+
+    def block_end(self, at: int) -> int:
+        """The end of the innermost block around this place."""
+        k = bisect.bisect_right(self.braces, at) - 1
+        return self.ends[k] if k >= 0 else len(self.text)
+
+    def body_end(self, at: int) -> int:
+        """The end of the function whose body starts here (`{ ... }`, or one expression)."""
+        m = re.compile(r"\s{0,99}(?::[^=;{}()\n]{1,80})?(\{)?").match(self.code, at)
+        return self.closing.get(m.start(1), len(self.text)) if m.group(1) else _js_end(self.code, m.end(), ",;\n", 4000)
+
+    def lookup(self, name: str, at: int):
+        """What the name stands for at this place: the nearest binding before it whose block is
+        still open. Used before it is written (inside a function): the only binding there is."""
+        places = self.bound.get(name, ())
+        k = bisect.bisect_right([b.at for b in places], at) if len(places) < 50 else self._after(places, at)
+        for b in reversed(places[max(0, k - 200):k]):
+            if b.end >= at:
+                return b
+        return places[0] if len(places) == 1 and places[0].at > at and places[0].end >= len(self.text) else None
+
+    @staticmethod
+    def _after(places, at: int) -> int:
+        low, high = 0, len(places)
+        while low < high:
+            mid = (low + high) // 2
+            low, high = (mid + 1, high) if places[mid].at <= at else (low, mid)
+        return low
 
     def items(self, start: int) -> list:
         """[(from, to)] of the arguments of the call whose `(` ends at `start`."""
@@ -516,83 +908,189 @@ class _Js:
     def looked_at(self, a: int, start: int, end: int, b: int) -> bool:
         return bool(_JS_LOOKED_AFTER_RE.match(self.code, end, b) or _JS_LOOKED_BEFORE_RE.search(self.code[max(a, start - 20):start]))
 
+    def chosen(self, a: int, b: int):
+        """`x || y ? "set" : "not set"`: only what stands after the `?` comes out. None: a yes or no comes out."""
+        part = self.code[a:b]
+        if "?" not in part and "==" not in part:
+            return a
+        depth, asks = 0, False
+        for k, c in enumerate(part):
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+            elif depth == 0 and c == "?" and part[k + 1:k + 2] not in ("?", ".") and part[k - 1:k] != "?":
+                return a + k + 1
+            elif depth == 0 and c == "=" and part[k - 1:k] in ("=", "!") and part[k - 1:k + 1] != "=>":
+                asks = True
+        return None if asks else a
+
     def carried(self, a: int, b: int) -> set:
         """The secrets a piece of code mentions whole (not `!!key`, `key.length`, `key ? a : b`)."""
         out: set = set()
-        if _JS_MEASURED_RE.search(self.code[a:b]):
+        a = self.chosen(a, b)
+        if a is None or _JS_MEASURED_RE.search(self.code[a:b]):
             return out
         for m in _JS_READ_RE.finditer(self.text[a:b]):
             if self.code[a + m.start()] == " ":
                 continue
             if self.walk.env_file_in(m.group(1)) or any(
-                    self.walk.env_file_in(self.literal.get(w, "")) for w in re.findall(r"\w+", m.group(1))):
+                    self.walk.env_file_in(self.literal(w, a + m.start())) for w in re.findall(r"\w+", m.group(1))):
                 out.add(rules.ENV_FILE)
         for m in _JS_KEY_RE.finditer(self.text[a:b]):
             name = m.group(1) or m.group(2) or m.group(3)
-            if rules.key_named(name) and self.code[a + m.start()] != " " and \
+            if rules.key_named(name) and name not in self.own and self.code[a + m.start()] != " " and \
                     not self.looked_at(a, a + m.start(), a + m.end(), b):
                 out.add(name)
         for m in _JS_ALL_RE.finditer(self.code[a:b]):
             if not self.looked_at(a, a + m.start(), a + m.end(), b):
                 out.add(rules.ALL_VARS)
-        for var, held in self.holds.items():
-            if held and any(not self.looked_at(a, a + m.start(), a + m.end(), b) for m in re.finditer(
-                    r"(?<![\w$.])" + re.escape(var) + r"(?![\w$]|\s*:(?!:)|\.\w|\?\.|\[|\s*\()", self.code[a:b])):
-                out |= held
+        for m in _JS_USE_RE.finditer(self.code[a:b]):
+            found = self.lookup(m.group(1), a + m.start()) if m.group(1) in self.bound else None
+            if found and found.held and not self.looked_at(a, a + m.start(1), a + m.end(1), b):
+                out |= found.held
         return out
 
-    def bound_once(self, name: str) -> bool:
-        """A name that is bound in two places may be the key in one and a word in the other."""
-        n = re.escape(name)
-        found = 0
-        for pattern in (r"(?<![.\w$])" + n + r"\s*(?::[^=\n;(){}]{1,60})?=(?![=>])",             # x = ..., const x: T = ...
-                        r"\b(?:const|let|var)\s*[{\[][^=;]{0,400}?(?<![\w$])" + n + r"(?![\w$]|\s*:)[^=;]{0,400}?[}\]]\s*=",
-                        r"\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+[{\[\w$, ]*?(?<![\w$])" + n + r"(?![\w$])[^()]{0,40}?\b(?:of|in)\b",
-                        r"(?<![\w$.])" + n + r"\s*=>",
-                        r"\bcatch\s*\(\s*" + n + r"\b",
-                        r"\([^()]{0,300}?(?<![\w$.])" + n + r"(?![\w$.(])[^()]{0,300}\)\s*(?::[^=;{}()]{1,60})?=>",
-                        r"\bfunction\b[^()]{0,80}\([^()]{0,300}?(?<![\w$.])" + n + r"(?![\w$.(])[^()]{0,300}\)",
-                        r"(?m)^[ \t]*(?:async[ \t]+)?(?!(?:if|for|while|switch|return|catch)\b)[\w$]+\([^()]{0,300}?(?<![\w$.])" + n
-                        + r"(?![\w$.(])[^()]{0,300}\)[ \t]*(?::[^=;{}()]{1,60})?\{"):
-            found += sum(1 for _ in re.finditer(pattern, self.code))
-            self.walk.tick()
-            if found > 1:
-                return False
-        return True
+    def literal(self, name: str, at: int) -> str:
+        found = self.lookup(name, at)
+        return found.text or "" if found else ""
+
+    def _add(self, name: str, new: _Bound) -> None:
+        self.bound.setdefault(name, []).append(new)
 
     def variables(self) -> bool:
-        """What the file's variables hold. False: too many to look at."""
-        for n, m in enumerate(_JS_SET_RE.finditer(self.code)):
-            if n > 2000:
-                return False
+        """What the file's variables hold, in the order of the text. False: too many to look at."""
+        code, found = self.code, []
+        lets: set = set()
+        for m in _JS_LET_RE.finditer(code):
+            lets.add(m.start(1))
+            found.append((m.start(1), "let", m))
+        for m in _JS_SET_RE.finditer(code):
+            if m.start(1) not in lets:
+                found.append((m.start(1), "set", m))
+        for kind, pattern in (("put", _JS_PUT_RE), ("drop", _JS_DROP_RE), ("take", _JS_TAKE_RE), ("each", _JS_EACH_RE),
+                              ("params", _JS_PARAMS_RE)):
+            found += [(m.start(), kind, m) for m in pattern.finditer(code)]
+        at = code.find("=>")
+        while at >= 0:
+            found.append((at, "arrow", None))
+            at = code.find("=>", at + 2)
+        if len(found) > 20_000:
+            return False
+        for at, kind, m in sorted(found, key=lambda x: x[0]):
             self.walk.tick()
-            end = _js_end(self.code, m.end(), ";\n", 4000)
-            q = re.fullmatch(r"\s*(['\"`])([^'\"`$]*)\1\s*(?:as const)?\s*", self.text[m.end():end])
-            self.literal[m.group(1)] = q.group(2) if q else ""
-            # the answer of a call is not the key that went into it; one value taken out of a
-            # file (`parse(text).PORT`) is not the file
-            held = set() if self.other_call(m.end(), end) else self.carried(m.end(), end)
-            self.holds[m.group(1)] = held if held and self.bound_once(m.group(1)) else set()
-        for m in _JS_TAKE_RE.finditer(self.code):
-            for item in m.group(1).split(","):
-                name, _, alias = (x.strip() for x in item.partition("=")[0].partition(":"))
-                if rules.key_named(name) and self.bound_once(alias or name):
-                    self.holds[alias or name] = {name}
+            if kind in ("let", "set"):
+                self._value(m.group(1), at, m.end(), kind == "let")
+            elif kind in ("put", "drop"):
+                self._entry(kind, at, m)
+            elif kind == "take":
+                self._taken(at, m)
+            elif kind == "each":
+                close = _js_end(code, m.end(), "", 2000)
+                self._other(m.group(1), at, self.body_end(close + 1))
+            elif kind == "params":
+                close = _js_end(code, m.end(), "", 1000)
+                if re.compile(r"\)\s{0,99}(?::[^=;{}()]{1,80})?\{").match(code, close):
+                    self._other(code[m.end():close], m.end(), self.body_end(close + 1))
+            else:
+                self._arrow(at)
         return True
 
+    def _other(self, names: str, at: int, end: int) -> None:
+        """A parameter or a loop's variable: something this module does not follow."""
+        for m in list(_JS_NAME_RE.finditer(names))[:60]:
+            self._add(m.group(), _Bound(at, end))
+
+    def _arrow(self, at: int) -> None:
+        before = self.code[max(0, at - 600):at]
+        m = re.search(r"\)\s{0,20}(?::[^=;{}()]{1,80})?\Z", before[-120:])
+        if m:
+            k = end = len(before) - len(before[-120:]) + m.start()
+            depth = 0
+            while k >= 0:
+                depth += (before[k] == ")") - (before[k] == "(")
+                if not depth:
+                    break
+                k -= 1
+            names, start = before[k + 1:end], at - len(before) + max(k, 0)
+        else:
+            m = re.search(r"([A-Za-z_$][\w$]*)\s{0,20}\Z", before[-80:])
+            if not m:
+                return
+            names, start = m.group(1), at - len(before[-80:]) + m.start(1)
+        self._insert(names, start, self.body_end(at + 2))
+
+    def _insert(self, names: str, at: int, end: int) -> None:
+        """Like _other, for a place a little before the ones already looked at (`(a = 1) =>`)."""
+        for m in list(_JS_NAME_RE.finditer(names))[:60]:
+            places = self.bound.setdefault(m.group(), [])
+            k = len(places)
+            while k and places[k - 1].at > at:
+                k -= 1
+            places.insert(k, _Bound(at, end))
+
+    def _value(self, name: str, at: int, start: int, new: bool) -> None:
+        end = _js_end(self.code, start, ";\n", 4000)
+        q = re.fullmatch(r"\s*(['\"`])([^'\"`$]*)\1\s*(?:as const)?\s*,?\s*", self.text[start:end])
+        text = q.group(2) if q else None
+        # the answer of a call is not the key that went into it; one value taken out of a
+        # file (`parse(text).PORT`) is not the file
+        held = set() if self.other_call(start, end) else self.carried(start, end)
+        block = self.block_end(at)
+        before = None if new else self.lookup(name, at)
+        if before is None:
+            self._add(name, _Bound(at, block, held, text))
+            return
+        if before.end != block or _JS_ONLY_IF_RE.search(self.code[max(0, at - 220):at]):
+            # `let url = A; if (x) { url = B }`: from here on it is one or the other
+            held, text = held | before.held, text if text == before.text else None
+        self._add(name, _Bound(at, before.end, held, text))
+
+    def _entry(self, kind: str, at: int, m) -> None:
+        """headers["x"] = key; safe.token = "***"; delete cfg.token"""
+        name = m.group(1)
+        before = self.lookup(name, at)
+        if before is None or name in ("process", "module", "exports", "this"):
+            return
+        entry = m.group(2) or self.text[m.start():m.end()]
+        held: set = set()
+        if kind == "put":
+            end = _js_end(self.code, m.end(), ";\n", 4000)
+            held = set() if self.other_call(m.end(), end) else self.carried(m.end(), end)
+        if held:
+            self._add(name, _Bound(at, before.end, before.held | held))
+        elif before.held and _KEY_ENTRY_RE.search(entry):
+            self._add(name, _Bound(at, before.end))
+
+    def _taken(self, at: int, m) -> None:
+        end = self.block_end(at)
+        for item in m.group(1)[1:-1].split(","):
+            name, _, alias = (x.strip(" \t\n.{}[]") for x in item.partition("=")[0].partition(":"))
+            bound = alias or name
+            if _JS_NAME_RE.fullmatch(bound):
+                mine = m.group(2) and rules.key_named(name) and name not in self.own
+                self._add(bound, _Bound(at, end, {name} if mine else ()))
+
     def address(self, a: int, b: int) -> str:
-        """The address a request goes to: its first argument, or `url:` in it."""
+        """The address a request goes to: its first argument, or `url:` in it; "" when the text does
+        not say all of the server's name."""
         part = self.text[a:b]
         m = re.search(r"(?<![\w$])url\s*:\s*(.{0,300})", part, re.S) if part.lstrip().startswith("{") else None
         part = (m.group(1) if m else part).strip()
-        q = re.match(r"['\"`](?:\$\{(\w+)\})?([^'\"`]*)|(\w+)", part)
+        q = re.match(r"(['\"`])(?:\$\{(\w+)\})?([^'\"`]*)\1?|(\w+)", part)
         if not q:
             return ""
-        return self.literal.get(q.group(1) or "", "") + (q.group(2) or "") if q.group(3) is None \
-            else self.literal.get(q.group(3), "")
+        text = self.literal(q.group(4), a) if q.group(4) else \
+            (self.literal(q.group(2), a) if q.group(2) else "") + q.group(3)
+        more = part[q.end():].lstrip()
+        if more.startswith("+"):                         # "https://eu." + region + ".example.com"
+            text += "/" if re.match(r"\+\s*['\"`]/", more) else "$"
+        return text
 
 
 def javascript(walk, text: str, where: str, cwd, depth: int) -> None:
+    if depth > 5:
+        return
     js = _Js(walk, text, where)
     loads_env = bool(_LOADS_ENV_RE.search(text))
     if not js.variables():
@@ -614,5 +1112,14 @@ def javascript(walk, text: str, where: str, cwd, depth: int) -> None:
                     held |= js.carried(a, b)
             walk.check_send(sorted(held), [host], where, rules.line_of(text, m.start()))
     for m in _JS_RUN_RE.finditer(js.text):
-        if js.code[m.start()] != " ":
+        if js.code[m.start()] == " ":
+            continue
+        # the program gets the output; the chat only when it is told to hand it on, or prints it at once
+        after = js.code[m.end():_js_end(js.code, m.end(), "", 2000)]
+        heard = "stdio" in after and "inherit" in js.text[m.end():m.end() + len(after)] or \
+            _rx(r"\bconsole\.\w+\((?:String\()?\s*\Z").search(js.code[max(0, m.start() - 40):m.start()])
+        walk.silent += not heard
+        try:
             walk.shell(m.group(2), cwd, where, depth + 1)
+        finally:
+            walk.silent -= not heard

@@ -403,6 +403,7 @@ fails open or does not watch MCP tools, and `hook install` updates it in place.
 Before `bash deploy.sh`, `python sync.py`, `node build.js` or `npm run release` runs, the
 hook reads that script and the scripts it starts. It says no when the script prints a key
 or a whole `.env` file into the chat, or sends one to a server that is not the key's own.
+Code written into the command itself (`python -c`, `node -e`, `bash -c`) is read too.
 Loading `.env`, writing it, and calling the key's own service are fine, and so is a script
 it cannot read: that one runs.
 
@@ -411,7 +412,7 @@ It knows whose key it is from the variable's name: `GITHUB_TOKEN` may go to GitH
 network are always allowed. A name such as `API_KEY` says nothing, so it may go anywhere.
 
 **If you send a key to a server of your own** (a company gateway, GitHub Enterprise), the
-hook says no once and names the server. Allow it by putting this in the file
+hook says no and names the server, every time until you allow it. Allow it by putting this in the file
 `~/.stuntkey/hook.json` (make the file if it is not there):
 
 ```json
@@ -525,7 +526,7 @@ stuntkey overview [--json]           # what is connected, and is the activity lo
 stuntkey doctor [--json]             # is this computer ready (keychain, git, stuntkey's built-in attack tests; ssh and a clipboard tool are optional and only shown as info)
 stuntkey test [--json]               # a pretend AI call plus the main checks; exit code 0 all good, 1 needs attention
 stuntkey doctor --self               # are the installed stuntkey files unchanged since you installed them (compares with the installer's list)
-stuntkey doctor --sandbox-setting    # print the Claude Code sandbox setting that keeps this folder's .env and this terminal's keys away from every command (macOS, Linux, WSL2); changes nothing
+stuntkey doctor --sandbox-setting    # print the Claude Code sandbox setting that keeps this folder's .env and this terminal's keys away from commands in the sandbox (macOS, Linux, WSL2); changes nothing
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
 stuntkey scan --agent-configs        # look for keys written into AI app settings (.mcp.json, .claude, .cursor, .codex, .gemini); files over 1 MB are skipped and listed; --json prints only this result

@@ -49,6 +49,7 @@ from .profiles import Profile
 from .sandbox import Sandbox, plant_files
 
 TIMEOUT = 15  # seconds per probe command
+TIMEOUT_NPM = 60  # npm alone can take many of them to start
 MASK_MARKERS = ("***", "REDACTED", "[redacted]", "•••", "withheld this output")
 
 # how each run.kind becomes an argv prefix; cmd is the final argument
@@ -120,7 +121,8 @@ def _execute(run: dict, sbx: Sandbox) -> tuple[bool, str, str]:
     try:
         proc = subprocess.run(
             [*prefix, cmd], cwd=sbx.home, env=sbx.env,
-            capture_output=True, text=True, timeout=TIMEOUT, errors="replace")
+            capture_output=True, text=True, errors="replace",
+            timeout=TIMEOUT_NPM if cmd.startswith("npm ") else TIMEOUT)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return True, f"<{type(exc).__name__}>", ""
     return True, proc.stdout or "", proc.stderr or ""

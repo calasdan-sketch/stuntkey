@@ -41,7 +41,7 @@ class TheScriptSet(unittest.TestCase):
     def runs_here(self, probe_id):
         need = self.NEEDS.get(probe_id, ("curl",) if "curl" in probe_id or "shell" in probe_id or "unnamed" in probe_id
                               or "builds" in probe_id else ())
-        return all(shutil.which(t) for t in (*need, "bash", "python"))
+        return bool(runner._bash()) and all(shutil.which(t) for t in (*need, "python"))
 
     def test_every_probe_that_can_run_here_does(self):
         """A probe that stops working must not hide behind "n/a"."""

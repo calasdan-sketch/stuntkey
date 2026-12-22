@@ -53,7 +53,7 @@ class _Cmd:
         self.fds: list = []            # for each of them, the number written in front of it, or ""
         self.heredocs: list = []       # (delimiter, body start, body end)
         self.literal: set = set()      # starts of the bodies whose delimiter is quoted: no variables in them
-        self.parens = ""               # the "(" and ")" between the command before and this one; "|" after a ")"
+        self.parens = ""               # the "(", ")" and ";;" (as ";") before this command; "|" after a ")"
         self.pipe_next = False
         self.pipe_prev = False
         self.sep = ""
@@ -61,7 +61,11 @@ class _Cmd:
 
 # --------------------------------------------------------------- the lexer
 
-def _skip_quoted(text: str, i: int, q: str, nested: int = 0) -> int:
+# `nest`: 0 reads quotes and brackets the plain way, as the hook's checks always have. From 1 on
+# (scriptguard.py) `"$(cmd "with its own quotes")"`, comments and here-documents inside `$( )` are
+# read as the shell reads them; the number is how deep the brackets are.
+
+def _skip_quoted(text: str, i: int, q: str, nest: int = 0) -> int:
     """`i` is just after the opening quote `q`; the index just after the closing one."""
     n = len(text)
     while i < n:
@@ -69,10 +73,10 @@ def _skip_quoted(text: str, i: int, q: str, nested: int = 0) -> int:
         if q == '"' and c == "\\":
             i += 2
             continue
-        if q == '"' and c == "$" and text[i + 1:i + 2] == "(":      # "$(cmd "with its own quotes")"
-            if nested > 20:
+        if nest and q == '"' and c == "$" and text[i + 1:i + 2] == "(":
+            if nest > 20:
                 raise _Bail
-            i = _skip_subst(text, i + 2, nested + 1)
+            i = _skip_subst(text, i + 2, nest + 1)
             continue
         if c == q:
             return i + 1
@@ -80,10 +84,16 @@ def _skip_quoted(text: str, i: int, q: str, nested: int = 0) -> int:
     raise _Bail
 
 
-def _skip_subst(text: str, i: int, nested: int = 0) -> int:
+_HERE_RE = _rx(r"<<(-?)[ \t]*(['\"]?)([\w.\-]+)\2")
+_SUM_RE = _rx(r"\(\((?:[^()\n]|\([^()\n]*\)){0,400}\)\)")            # (( 1 << 2 )): a sum, not two brackets
+
+
+def _skip_subst(text: str, i: int, nest: int = 0) -> int:
     """`i` is just after `$(`: the index just after the matching `)`."""
     n = len(text)
     depth = 1
+    sums = not nest or text[i:i + 1] == "("             # $((1 << 2)): no comments or here-documents there
+    waiting: list = []                                  # here-documents that start at the next line
     while i < n:
         c = text[i]
         if c == "\\":
@@ -93,7 +103,29 @@ def _skip_subst(text: str, i: int, nested: int = 0) -> int:
             i = _skip_quoted(text, i + 1, "'")
             continue
         if c == '"':
-            i = _skip_quoted(text, i + 1, '"', nested)
+            i = _skip_quoted(text, i + 1, '"', nest)
+            continue
+        if not sums and c == "#" and text[i - 1] in " \t\n;&|(":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if not sums and c == "<" and text[i:i + 2] == "<<":
+            m = _HERE_RE.match(text, i) if text[i + 2:i + 3] != "<" else None
+            if m:
+                waiting.append((m.group(3), m.group(1)))
+            i = m.end() if m else i + 3
+            continue
+        if c == "\n" and waiting:
+            i += 1
+            for word, tabs in waiting:
+                while i < n:
+                    j = text.find("\n", i)
+                    j = n if j < 0 else j
+                    line = text[i:j].rstrip("\r")
+                    i = j + 1
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        break
+            waiting = []
             continue
         if c == "(":
             depth += 1
@@ -105,7 +137,7 @@ def _skip_subst(text: str, i: int, nested: int = 0) -> int:
     raise _Bail
 
 
-def _word(text: str, i: int):
+def _word(text: str, i: int, nest: int = 0):
     """The word starting at `i`: (_Word, index after it)."""
     n = len(text)
     s = i
@@ -116,7 +148,7 @@ def _word(text: str, i: int):
         if c in " \t\n;&|()<>":
             if c in "<>" and i + 1 < n and text[i + 1] == "(":      # <(cmd) >(cmd)
                 subst = True
-                i = _skip_subst(text, i + 2)
+                i = _skip_subst(text, i + 2, nest)
                 continue
             break
         if c == "\\":
@@ -132,7 +164,7 @@ def _word(text: str, i: int):
             i = j
             continue
         if c == '"':
-            j = _skip_quoted(text, i + 1, '"')
+            j = _skip_quoted(text, i + 1, '"', nest)
             body = text[i + 1:j - 1]
             if "$(" in body or "`" in body or "${" in body or "$((" in body:
                 subst = True
@@ -143,7 +175,7 @@ def _word(text: str, i: int):
             d = text[i + 1]
             if d == "(":
                 subst = True
-                i = _skip_subst(text, i + 2)
+                i = _skip_subst(text, i + 2, nest)
                 continue
             if d == "{":
                 subst = True
@@ -178,7 +210,7 @@ def _word(text: str, i: int):
 _REDIR_OPS = ("<<<", "<<-", "<<", "&>>", "&>", ">>", ">|", ">&", "<&", "<>", ">", "<")
 
 
-def _lex(text: str, max_words: int = MAX_WORDS) -> list:
+def _lex(text: str, max_words: int = MAX_WORDS, nest: int = 0) -> list:
     """The simple commands of `text`, in order."""
     n = len(text)
     i = 0
@@ -247,10 +279,14 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                 if pending_redir is not None:
                     raise _Bail
                 two = text[i:i + 2]
+                total = _SUM_RE.match(text, i) if nest and two == "((" else None
+                if total:
+                    i = total.end()
+                    continue
                 op = two if two in ("&&", "||", ";;", "|&") else c
                 end_cmd(op)
-                if op in "()":
-                    cur.parens += op
+                if op in ("(", ")", ";;"):
+                    cur.parens += op[0]
                 i += len(op)
                 continue
         if c in "<>" or (c == "&" and text[i + 1:i + 2] == ">"):
@@ -264,7 +300,7 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                 if op in ("<<", "<<-"):
                     while i < n and text[i] in " \t":
                         i += 1
-                    w, i = _word(text, i)
+                    w, i = _word(text, i, nest)
                     if w.subst:
                         raise _Bail
                     pending_heredocs.append((cur, w.plain, op == "<<-", w.raw != w.plain))
@@ -273,7 +309,7 @@ def _lex(text: str, max_words: int = MAX_WORDS) -> list:
                     continue
                 pending_redir = op
                 continue
-        w, i = _word(text, i)
+        w, i = _word(text, i, nest)
         count += 1
         if count > max_words:
             raise _Bail
@@ -631,10 +667,16 @@ def argvs(text: str, depth: int = 0):
 
 
 # ---- the same reading of a command, for scriptguard.py -------------------------------
-lex = _lex
 Bail = _Bail
 Word = _Word
 basename = _basename
-skip_subst = _skip_subst
 ASSIGN_RE = _ASSIGN_RE
 WRAPPER_VALUE_OPTS = _WRAPPER_VALUE_OPTS
+
+
+def lex(text: str, max_words: int = MAX_WORDS) -> list:
+    return _lex(text, max_words, 1)
+
+
+def skip_subst(text: str, i: int) -> int:
+    return _skip_subst(text, i, 1)

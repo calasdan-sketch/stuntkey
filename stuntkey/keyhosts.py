@@ -33,15 +33,18 @@ from .hooksec import lazy_re as _rx
 _GATEWAYS = ("gateway.ai.cloudflare.com", "ai-gateway.vercel.sh", "helicone.ai", "portkey.ai")
 # many tools speak OpenAI's language to another AI service, with that service's key in OPENAI_API_KEY
 _LIKE_OPENAI = ("openrouter.ai", "groq.com", "together.ai", "together.xyz", "deepseek.com", "mistral.ai", "x.ai",
-                "fireworks.ai", "perplexity.ai", "deepinfra.com", "cerebras.ai", "googleapis.com", "nvidia.com")
+                "fireworks.ai", "perplexity.ai", "deepinfra.com", "cerebras.ai", "googleapis.com", "nvidia.com",
+                "router.huggingface.co", "models.github.ai", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+                "moonshot.ai", "moonshot.cn")
 _GITHUB = ("GitHub", ("github.com", "githubusercontent.com", "ghcr.io", "ghe.com", "github.ai",
                       "githubcopilot.com", "models.inference.ai.azure.com"))
 _AWS = ("AWS", ("amazonaws.com", "amazonaws.com.cn", "aws.amazon.com", "api.aws",
                 # storage services that take the AWS tools and AWS-named keys
                 "cloudflarestorage.com", "digitaloceanspaces.com", "backblazeb2.com", "wasabisys.com",
-                "linodeobjects.com", "storage.googleapis.com"))
+                "linodeobjects.com", "storage.googleapis.com", "your-objectstorage.com", "scw.cloud", "vultrobjects.com"))
 _CLOUDFLARE = ("Cloudflare", ("cloudflare.com", "cloudflarestorage.com"))
-_GOOGLE = ("Google", ("googleapis.com", *_GATEWAYS))
+# not all of google.com: anybody can put a page of their own on script.google.com
+_GOOGLE = ("Google", ("googleapis.com", "www.google.com", "maps.google.com", *_GATEWAYS))
 _HF = ("Hugging Face", ("huggingface.co", "hf.co", "huggingface.cloud", "hf.space"))
 _SLACK = ("Slack", ("slack.com", "slack-gov.com"))
 _STRIPE = ("Stripe", ("stripe.com",))

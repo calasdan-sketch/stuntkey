@@ -104,7 +104,8 @@ def _hits(text: str, prints, forms) -> set:
 
 
 def scan(home: str | None = None, project: str | None = None, seconds: float = SECONDS, environ=None) -> dict:
-    """{"files": looked at, "findings": [{file, lines, kinds}], "not_reached": n, "unreadable": n}"""
+    """{"files": looked at, "chats": saved chats there are, "findings": [{file, lines, kinds}],
+    "not_reached": n, "unreadable": n}"""
     from . import hook, projectmask, scrub
     prints = scrub.load_fingerprints()
     values = projectmask.env_values(environ) + projectmask.values(project or os.getcwd(), hook.TEMPLATE_SUFFIXES)
@@ -112,12 +113,13 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     forms |= {json.dumps(f)[1:-1] for f in forms}            # as a JSON record spells it
     until = time.monotonic() + seconds
     todo = files(roots(home, environ))
+    chats = len(todo)
     if os.path.isfile(own_log(home)):
         todo.insert(0, own_log(home))
     found, looked, unreadable = [], 0, 0
     for n, path in enumerate(todo):
-        if time.monotonic() > until:
-            return {"files": looked, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
+        if time.monotonic() >= until:
+            return {"files": looked, "chats": chats, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
         kinds: set = set()
         lines: set = set()
         done = True
@@ -130,7 +132,7 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
                             kinds |= hit
                             if hit:
                                 lines.add(number)
-                    if time.monotonic() > until:
+                    if time.monotonic() >= until:
                         done = False
                         break
         except OSError:
@@ -140,8 +142,8 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
         if kinds:
             found.append({"file": path, "lines": len(lines), "kinds": [KINDS[k] for k in sorted(kinds)]})
         if not done:
-            return {"files": looked, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
-    return {"files": looked, "findings": found, "not_reached": 0, "unreadable": unreadable}
+            return {"files": looked, "chats": chats, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
+    return {"files": looked, "chats": chats, "findings": found, "not_reached": 0, "unreadable": unreadable}
 
 
 def render(result: dict, home: str | None = None) -> str:
@@ -170,6 +172,8 @@ def render(result: dict, home: str | None = None) -> str:
                 "       (Claude Code deletes old chats by itself: the setting is cleanupPeriodDays.)"]
     else:
         out.append("  No key found in them.")
+    if not result.get("chats", 1):
+        out.append("  No saved chats are where Claude Code, Codex and Gemini keep them, so this says nothing about chats.")
     if late:
         out.append(f"  NOT LOOKED AT, or only in part: {late} older file{'' if late == 1 else 's'} (time limit). "
                    "Give it longer with --seconds 600.")

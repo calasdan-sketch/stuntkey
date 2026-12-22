@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 
-from . import hookcmd, keyhosts
+from . import keyhosts, shelltext
 from .hooksec import lazy_re as _rx
 
 ENV_FILE = ".env file"         # the "name" of a secret that is a whole keys file
 ALL_VARS = "every variable"
+PUT_IN = "_put_in_"            # scriptcode.py names a value like this that a program writes into a command
 TEXT_MAX = 4_000               # of a variable's text: `a=$a$a` forty times is a memory bomb
 
 SENDERS = frozenset({"curl", "wget", "http", "https", "xh", "curlie", "nc", "ncat", "netcat", "socat", "telnet"})
@@ -23,7 +24,9 @@ _SHOWN_ID_RE = _rx(r"_(?:CLIENT|APP|ACCOUNT|ACCESS_KEY)_S?ID\Z")
 VAR_RE = _rx(r"\$env:(?P<ps>\w+)|\$\{(?P<br>[A-Za-z_]\w*)(?P<mod>[^{}\n]{0,200})\}|\$(?P<pl>[A-Za-z_]\w*)|"
              r"%(?P<bat>[A-Za-z_]\w*)%", re.I)
 # what leaves only a part of the value: `:+set`, `:0:4`, `%%-*`, `##*-`, `//?/*`
-CUT_RE = _rx(r":?\+|:[ \t]*-?\d|%%?[^}]*\*|##?[^}]*\*|//?[?.\[]")
+CUT_RE = _rx(r":?\+|:(?!0*\Z)[ \t]*(?:\(?[ \t]*-?\d|\$|\Z)|%%?[^}]*[*?]|##?[^}]*[*?]|/[/#%]?[^/}]*[?.\[*]")
+# `${T:-$GITHUB_TOKEN}`, `${A:+-H "x: $TOKEN"}`: what is used instead
+_OTHER_RE = _rx(r":?[-=+?]")
 _NAME_RE = _rx(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 _BARE_HOST_RE = _rx(r"(?:[A-Za-z0-9](?:[\w-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?::\d+)?(?:/\S*)?\Z")
 _LITERAL_IP_RE = _rx(r"\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/\S*)?\Z")
@@ -67,8 +70,13 @@ def _place(where: str) -> str:
     return f"{_shown(where)}, which this command runs, would" if where else "it would"
 
 
+def _shown_host(host: str) -> str:
+    """The server for a message. A long piece of its name may BE a key (https://<key>.example.com)."""
+    return _shown(".".join("..." if len(x) > 20 else x for x in host.split(".")[-6:]), 60)
+
+
 def refuse_send(name: str, host: str, where: str, line: int) -> None:
-    host = _shown(host)
+    host = _shown_host(host)
     at = f" (line {line})" if where and line else ""
     if name in (ENV_FILE, ALL_VARS):
         what = "a whole .env file" if name == ENV_FILE else "every environment variable, keys included,"
@@ -100,18 +108,33 @@ def key_named(name: str) -> bool:
 
 def names_in(text: str) -> list:
     """The variables a text uses whole, in order (`$X`, `${X:-y}`, `$env:X`, `%X%`)."""
-    out: list = []
+    out: dict = {}
     for m in VAR_RE.finditer(re.sub(r"\\\$", " ", text) if "\\$" in text else text):
-        if m.group("br") and CUT_RE.match(m.group("mod") or ""):
-            continue
-        name = m.group("ps") or m.group("br") or m.group("pl") or m.group("bat")
-        if name not in out:
-            out.append(name)
-    return out
+        mod = m.group("mod") or ""
+        if "$" in mod and _OTHER_RE.match(mod):
+            out.update(dict.fromkeys(names_in(mod)))
+        if not (m.group("br") and CUT_RE.match(mod)):
+            out[m.group("ps") or m.group("br") or m.group("pl") or m.group("bat")] = None
+    return list(out)
 
 
 def line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
+
+
+def merged(states: list, own) -> tuple:
+    """(text, holds) after a place where the program went one of several ways, each state being
+    (text, holds) at the end of one. A name may hold what it held on any of them. Its text is only
+    known when all say the same: `if ...; then URL=a; else URL=b; fi` leaves URL unknown. A name
+    that some of them never set keeps what the others say. `own`: what a name nobody set holds."""
+    text: dict = {}
+    holds: dict = {}
+    for name in {n for _t, h in states for n in h}:
+        said = {t.get(name) for t, h in states if name in h}
+        if len(said) == 1 and None not in said:
+            text[name] = said.pop()
+        holds[name] = {x for _t, h in states for x in (h[name] if name in h else own(name))}
+    return text, holds
 
 
 class Vars:
@@ -121,14 +144,52 @@ class Vars:
         self.text: dict = {}           # name -> literal text
         self.holds: dict = {}          # name -> set of secret names it was filled from
         self.loads_env = False         # the script reads a .env file into its variables
+        self.local: set | None = None  # inside a function: the names it declared `local`
+        self.lines_of: set | None = None    # inside `while read x ... done < .env`: the names it reads into
+
+    @staticmethod
+    def own(name: str) -> set:
+        """A variable the script did not set is the environment's."""
+        return {name} if key_named(name) else set()
+
+    def state(self) -> tuple:
+        return dict(self.text), dict(self.holds)
+
+    def back_to(self, state: tuple) -> None:
+        self.text, self.holds = dict(state[0]), dict(state[1])
+
+    def copy(self) -> "Vars":
+        new = Vars()
+        new.back_to((self.text, self.holds))
+        new.loads_env = self.loads_env
+        return new
+
+    def held(self, name: str) -> set:
+        return self.holds[name] if name in self.holds else self.own(name)
+
+    def forget(self, name: str, held: set | None = None) -> None:
+        self.holds[name] = held or set()
+        self.text.pop(name, None)
 
     def expand(self, word: str) -> str:
-        def put(m):
-            name = m.group("br") or m.group("pl")
-            if not name or (m.group("mod") or ""):
-                return m.group()
-            return self.text.get(name, m.group())
-        return VAR_RE.sub(put, word)[:TEXT_MAX] if "$" in word else word
+        if "$" not in word:
+            return word
+        out, size, at = [], 0, 0
+        for m in VAR_RE.finditer(word):
+            name, mod = m.group("br") or m.group("pl"), m.group("mod") or ""
+            bit = m.group()
+            if name and (not mod or re.match(r":?-", mod)):
+                # `${URL:-https://example.com}`: the usual value, when the script says nothing else
+                other = mod.partition("-")[2]
+                bit = self.text.get(name, other if mod and name not in self.holds and "$" not in other else bit)
+            out += (word[at:m.start()], bit)
+            size += m.start() - at + len(bit)
+            at = m.end()
+            if size > TEXT_MAX:
+                break
+        else:
+            out.append(word[at:])
+        return "".join(out)[:TEXT_MAX]
 
 
 def _options(name: str, args: list) -> list:
@@ -168,9 +229,40 @@ def sent_words(name: str, words: list) -> list:
     return [w for w, (_a, what) in zip(words[1:], kinds) if what not in _ANSWER_OPTS]
 
 
+def requests(words: list) -> list:
+    """`curl <one request> --next <another>`: the words of each, the program's name in front."""
+    out: list = [[words[0]]]
+    for w in words[1:]:
+        if w.plain == "--next":
+            out.append([words[0]])
+        else:
+            out[-1].append(w)
+    return out
+
+
+# options that send a file; of the first kind only the part after an `@` or `<` is a file's name
+_BODY_OPTS = frozenset({"-d", "-F", "--data", "--data-binary", "--data-ascii", "--data-urlencode", "--json", "--form"})
+_FILE_OPTS = frozenset({"-T", "--upload-file", "--post-file", "--body-file"})
+
+
+def sent_files(name: str, words: list, v: Vars) -> list:
+    """The files a sender's words say to send (`-d @x`, `-F file=@x`, `-T x`, `file://x`)."""
+    out = []
+    for a, what in _options(name, [v.expand(w.plain) for w in words[1:]]):
+        if "file://" in a:
+            out.append(a.split("file://", 1)[1])
+        elif what in _FILE_OPTS:
+            out.append(a)
+        elif what in _BODY_OPTS or (name in ("http", "https", "xh") and what == "address"):
+            m = re.match(r"[^@<=]{0,80}=?[@<]([^;]+)", a)
+            if m and "://" not in m.group(1):
+                out.append(m.group(1))
+    return out
+
+
 def targets(words, v: Vars) -> list:
     """The servers a sender's words name, as far as the text says."""
-    name = hookcmd.basename(words[0])
+    name = shelltext.name_of(words[0])
     args = [v.expand(w.plain) for w in words[1:]]
     if name in _RAW_SENDERS:
         for a in args:

@@ -94,6 +94,24 @@ class Transcripts(unittest.TestCase):
         self.chat("long.jsonl", "a " * ((transcriptscan.CHUNK - 40) // 2) + STORED + " b" * 9000)
         self.assertEqual(self.run_cli()[0], 1)
 
+    def test_other_folders_and_the_newest_first(self):
+        old = self.chat("old.jsonl", "fine", ("elsewhere", "projects", "p"))
+        self.chat("new.jsonl", "fine", ("codexhome", "sessions"))
+        os.utime(old, (1, 1))
+        where = {"CLAUDE_CONFIG_DIR": os.path.join(self.home, "elsewhere"), "CODEX_HOME": os.path.join(self.home, "codexhome")}
+        got = transcriptscan.files(transcriptscan.roots(self.home, where))
+        self.assertEqual([os.path.basename(p) for p in got], ["new.jsonl", "old.jsonl"])
+
+    def test_one_that_cannot_be_opened_is_not_clean(self):
+        self.chat("a.jsonl", "fine")
+        with mock.patch.object(transcriptscan, "_pieces", side_effect=OSError):
+            code, out = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("Could not be opened: 1", out)
+
+    def test_no_chats_at_all_is_said(self):
+        self.assertIn("No saved chats", self.run_cli()[1])
+
     def test_out_of_time_is_not_clean(self):
         self.chat("a.jsonl", "fine")
         code, out = self.run_cli("--seconds", "0.0000001")

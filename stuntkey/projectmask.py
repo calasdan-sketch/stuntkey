@@ -73,29 +73,43 @@ def values(cwd: str, templates=frozenset()) -> list[str]:
 # Stricter than the .env rule above, because an environment is full of ordinary words:
 # the name must END like a key's name (GIT_AUTHOR_NAME, SSH_AUTH_SOCK and CACHE_KEY do
 # not) or be one of the usual names in keyhosts.py, and the value must look made by a
-# machine, not a path, an address, a word or a few words with dashes between them.
+# machine, not a path, an address, a word, a few words with dashes between them, or the
+# PLACE a key is kept (`arn:aws:secretsmanager:...`, `op://vault/item`, `secrets/app.json`).
+# So a password a person made up (`hunter2hunter2`) is not masked, and the docs say so.
 ENV_NAME_RE = re.compile(
-    r"(?:\A|_)(?:(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|SERVICE|LICENSE|DEPLOY|APP|ADMIN)_?KEY|"
-    r"TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASS|CREDENTIALS?|DSN)(?:_\d+)?\Z", re.I)
-ENV_NOT_RE = re.compile(r"PUBLIC|PUBLISHABLE|\AGPG_KEY\Z|\ASTUNTKEY_|(?:\A|_)(?:CACHE|SORT|PARTITION|I18N|CSRF)_|"
+    r"(?:\A|_)(?:(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|SERVICE|LICENSE|DEPLOY|APP|ADMIN|ROLE)_?KEY|"
+    r"TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?|DSN)(?:_\d+)?\Z", re.I)
+# OPENAI_KEY, STRIPE_KEY: any other name with KEY at its end, when the value is long and random
+ENV_ANY_KEY_RE = re.compile(r"_KEY\Z", re.I)
+ENV_NOT_RE = re.compile(r"PUBLIC|PUBLISHABLE|\AGPG_KEY\Z|\A(?:OLD)?PWD\Z|\ASTUNTKEY_|"
+                        r"(?:\A|_)(?:CACHE|SORT|PARTITION|PRIMARY|FOREIGN|I18N|CSRF)_|"
                         r"_(?:CLIENT|APP|ACCOUNT|ACCESS_KEY)_S?ID\Z", re.I)
 ENV_VALUE_MIN = 12
 ENV_VALUES_MAX = 64
-_WORDY_RE = re.compile(r"[A-Za-z]*\d{0,5}\Z")
+_WORDY_RE = re.compile(r"[A-Za-z]*\d{0,5}\Z|\d+\Z")
+_KEPT_AT_RE = re.compile(r"arn:|projects/|secrets?/|config/|keys?/|certs?/|alias/|[a-z][\w+.-]*:/|@Microsoft\.|\w+:secret/|"
+                         r".*\.(?:json|pem|key|crt|cer|p12|pfx|jks|txt|ya?ml|env|pub|asc|gpg)\Z", re.I)
 
 
-def _looks_made(value: str) -> bool:
+def _random(part: str, least: int) -> bool:
+    """A piece that no person would type: long enough, letters and digits mixed, not a word and a number."""
+    if len(part) < least or _WORDY_RE.match(part) or not re.search(r"\d", part) or not re.search(r"[A-Za-z]", part):
+        return re.search(r"[a-z][A-Z]{2,}[a-z]", part) is not None and len(part) >= 16
+    return len(set(part)) >= 6
+
+
+def _looks_made(value: str, least: int = 8) -> bool:
     """Random-looking text, not a path, a plain address, a number or words."""
-    if re.search(r"\s", value) or re.match(r"[/~.]|[A-Za-z]:[\\/]", value) or PLAIN_URL_RE.match(value):
+    if re.search(r"\s", value) or re.match(r"[/~.$]|[A-Za-z]:[\\/]", value) or PLAIN_URL_RE.match(value):
         return False
     if URL_RE.search(value):
         return True
-    kinds = sum(bool(re.search(p, value)) for p in (r"[a-z]", r"[A-Z]", r"\d"))
-    if kinds < 2 or len(set(value)) < 8:
+    if _KEPT_AT_RE.match(value) or re.fullmatch(r"0x[0-9A-Fa-f]+|[0-9A-F]{8,16}", value):    # (a GPG key's number)
         return False
-    # `node-modules-v18-Linux`, `homePage.titleText`, `your-api-key-1`: words, some with a number after them
-    parts = re.split(r"[-_./:@+=]", value)
-    return not (len(parts) > 1 and all(_WORDY_RE.match(x) and len(x) < 20 for x in parts))
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.I):
+        return True
+    # with a `+` or `=` in it the text is base64, and a `/` there is one more letter
+    return any(_random(x, least) for x in re.split(r"[-_.:@]" if re.search(r"[+=]", value) else r"[-_./:@]", value))
 
 
 def env_names(environ=None) -> dict:
@@ -106,8 +120,10 @@ def env_names(environ=None) -> dict:
     for var, value in env.items():
         if len(out) >= ENV_VALUES_MAX:
             break
-        if (ENV_VALUE_MIN <= len(value) <= 8192 and (ENV_NAME_RE.search(var) or var in keyhosts.OWNERS)
-                and not ENV_NOT_RE.search(var) and _looks_made(value)):
+        if not ENV_VALUE_MIN <= len(value) <= 8192 or ENV_NOT_RE.search(var):
+            continue
+        if _looks_made(value) if ENV_NAME_RE.search(var) or var in keyhosts.OWNERS else \
+                ENV_ANY_KEY_RE.search(var) and len(value) >= 20 and _looks_made(value, 16):
             out[var] = value
     return out
 

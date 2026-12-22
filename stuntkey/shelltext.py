@@ -22,109 +22,217 @@ _KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while"
 DECLARES = frozenset({"export", "local", "declare", "readonly", "typeset"})
 
 
-_FUNCTION_RE = _rx(r"(?m)^([ \t]*)(?:function[ \t]+)?([\w:-]+)[ \t]*\([ \t]*\)[ \t]*(?=\{|$)")
-_ARRAY_RE = _rx(r"(?m)((?:^|[ \t;])[A-Za-z_]\w*\+?=)\(([^()]*)\)")
+_FUNCTION_RE = _rx(r"(?m)(?:^|(?<=;))([ \t]*)(?:(?:function[ \t]+)?([\w:-]+)[ \t]*\([ \t]*\)|function[ \t]+([\w:-]+))"
+                   r"[ \t]*(?=[{(]|$)")
+_ARRAY_RE = _rx(r"(?m)(?:^|(?<=[ \t;]))([A-Za-z_]\w*\+?=)\(([^()]*)\)")
 
 
 def plain_functions(text: str):
-    """(text, [(where a function starts, its name)]): `name() {` read as `{`, so that the
-    commands inside a function are read too, and the words of a list (`names=(env cat)`)
-    taken out: they are not commands. Nothing moves."""
-    text = _ARRAY_RE.sub(lambda m: m.group(1) + "''" + re.sub(r"[^\n]", " ", m.group(2)), text)
-    functions = [(m.start(), m.group(2)) for m in _FUNCTION_RE.finditer(text)]
-    return _FUNCTION_RE.sub(lambda m: " " * (m.end() - m.start()), text), functions
+    """(text, [(where a function starts, its name)], {where a list starts: its words}):
+    `name() {` read as `{`, so that the commands inside a function are read too, and the
+    words of a list (`args=(-H "$X")`) taken out: they are not commands. Nothing moves."""
+    lists: dict = {}
+
+    def empty(m):
+        lists[m.start(1)] = m.group(2)
+        return m.group(1) + "''" + re.sub(r"[^\n]", " ", m.group(2))
+
+    text = _ARRAY_RE.sub(empty, text)
+    functions = [(m.start(), m.group(2) or m.group(3)) for m in _FUNCTION_RE.finditer(text)]
+    return _FUNCTION_RE.sub(lambda m: " " * (m.end() - m.start()), text), functions, lists
+
+
+def name_of(word) -> str:
+    """The program a word starts: `/usr/bin/curl`, `curl.exe` and `curl` are one program."""
+    name = hookcmd.basename(word) or ""
+    return re.sub(r"\.(?:exe|cmd|bat|com)\Z", "", name, flags=re.I) if "." in name else name
 
 
 def program(c) -> str:
     words = strip_wrappers(c.words)
-    while words and hookcmd.ASSIGN_RE.match(words[0].raw):
-        words.pop(0)
-    return (hookcmd.basename(words[0]) or "") if words else ""
+    k = 0
+    while k < len(words) and hookcmd.ASSIGN_RE.match(words[k].raw):
+        k += 1
+    return name_of(words[k]) if k < len(words) else ""
 
 
 def to_file(c) -> bool:
     """Is this command's output (not its error output) sent to a file?"""
-    return any((op.startswith("&>") or (op.startswith(">") and fd in ("", "1")))
-               and not (t is not None and t.plain in ("1", "2", "/dev/stdout", "/dev/stderr", "/dev/tty"))
+    return any((op.startswith("&>") or (op.startswith(">") and fd in ("", "1"))) and not _seen(op, t)
                for (op, t), fd in zip(c.redirs, c.fds))
 
 
-def reaches_chat(group) -> bool:
-    """Is the output of the first program of this pipe still there at its end?"""
-    if any(to_file(c) for c in group):
+def _seen(op: str, t) -> bool:
+    """`>&2`, `>/dev/tty`, `> >(tee log)`: not a file, somebody still sees it."""
+    if t is None:
         return False
-    return all(program(c) in SHOWS | {"tee"} and not only_a_piece(program(c), strip_wrappers(c.words))
-               for c in group[1:])
+    return t.plain in ("/dev/stdout", "/dev/stderr", "/dev/tty") or (op == ">&" and t.plain in ("1", "2")) or \
+        (t.raw.startswith(">(") and "tee" in t.raw)
 
 
-def quiet(cmds: list, functions: list) -> tuple:
-    """([...], labels). For each command: does what it prints go somewhere else than the chat, because the
-    block around it (`{ ... } > file`, `( ... ) | docker login`, a loop, a function that is
-    only called as `$(name)`) sends it there? `labels`: the numbers of the commands before
-    which a `)` ends the label of a `case`, and closes nothing."""
-    quiet = [False] * len(cmds)
-    stack: list = []
-    blocks: list = []                      # (first command, last command) of each { } block
-    labels: set = set()
-    last = None                            # the "( )" block that has just been closed
+class Block:
+    """`( )`, `{ }`, `if`, a loop or `case`, from its first command to the one that closes it."""
+    __slots__ = ("kind", "closer", "start", "end", "function", "label")
 
-    def rest_of_pipe(k):
-        end = k
-        while cmds[end].pipe_next and end + 1 < len(cmds):
-            end += 1
-        return cmds[k:end + 1]
+    def __init__(self, kind, closer, start, function=""):
+        self.kind, self.closer, self.start, self.end, self.function = kind, closer, start, -1, function
+        self.label = start + 1             # in a `case`: the command its next label starts at
 
-    def hide(start, end):
-        for n in range(start, end + 1):
-            quiet[n] = True
 
-    for k, c in enumerate(cmds):
-        for p in c.parens:
-            if p == "(":
-                stack.append((")", k))
-            elif p == ")" and stack and stack[-1][0] == "esac":
-                labels.add(k)                  # `printenv)` in a `case` is a word, not a command
-                hide(k - 1, k - 1)
-            elif p == ")":
-                while stack and stack[-1][0] != ")":
-                    stack.pop()
-                if stack:
-                    last = (stack.pop()[1], k - 1)
-            elif p == "|" and last and (program(c) not in SHOWS or not reaches_chat(rest_of_pipe(k))):
-                hide(*last)
-        if c.parens.endswith(")") and last and not c.words and to_file(c):      # ( ... ) > file
-            hide(*last)
-        for w in c.words:
-            if w.raw in _OPENS:
-                stack.append((_OPENS[w.raw], k))
-                if w.raw in ("for", "case", "select"):
+class Layout:
+    """How the commands of a script stand together.
+
+    quiet[k]   what command k prints goes somewhere else than the chat, because the block around it
+               sends it there (`{ ... } > file`, `( ... ) | docker login`, a function that is only called
+               as `$(name)`, everything after `exec > log`)
+    reach[k]   what command k prints is still there at the end of its own pipe
+    events[k]  what happens just before command k: ("open", block), ("branch", block), ("else", block),
+               ("close", block)
+    One pass over the commands: a script made of forty thousand blocks takes no longer than another."""
+
+    def __init__(self, cmds: list, text: str, functions: list):
+        n = len(cmds)
+        names = [program(c) for c in cmds]
+        filed = [to_file(c) for c in cmds]
+        passes = [name in SHOWS or name == "tee" for name in names]
+        for k, c in enumerate(cmds):
+            if passes[k] and c.pipe_prev and only_a_piece(names[k], strip_wrappers(c.words)):
+                passes[k] = False
+        self.reach = reach = [False] * n
+        for k in range(n - 1, -1, -1):
+            more = cmds[k].pipe_next and k + 1 < n
+            reach[k] = not filed[k] and (not more or (passes[k + 1] and reach[k + 1]))
+        self.events: dict = {}
+        self.names = names
+        self.marks = [0] * (n + 1)
+        self._blocks(cmds, text, functions, names, filed, passes)
+        self.quiet = self._hidden(n)
+        if any(self.function_blocks):
+            self._only_called(n)
+            self.quiet = self._hidden(n)
+
+    def hide(self, start: int, end: int) -> None:
+        if start <= end:
+            self.marks[start] += 1
+            self.marks[end + 1] -= 1
+
+    def _hidden(self, n: int) -> list:
+        out, level = [], 0
+        for k in range(n):
+            level += self.marks[k]
+            out.append(level > 0)
+        return out
+
+    def _blocks(self, cmds, text, functions, names, filed, passes) -> None:
+        stack: list = []
+        self.function_blocks: list = []
+        self.owner: list = []                  # the function each command stands in, or None
+        inside: list = []                      # the functions that are open
+        nth = 0
+        last = None                            # the "( )" block that has just been closed
+        muted: list = []                       # [first command, how many "(" were open] after `exec > log`
+        brackets = 0
+
+        def event(k, what, block):
+            self.events.setdefault(k, []).append((what, block))
+
+        def opens(k, kind, closer, at, between):
+            nonlocal nth
+            name = ""
+            while nth < len(functions) and functions[nth][0] <= at:
+                pos, found = functions[nth]
+                nth += 1
+                name = found if at - pos < 2000 and text[pos:at].strip() == between else ""
+            block = Block(kind, closer, k, name)
+            stack.append(block)
+            if name:
+                inside.append(block)
+                self.function_blocks.append(block)
+            event(k, "open", block)
+
+        def closes(k):
+            nonlocal brackets
+            block = stack.pop()
+            block.end = k
+            if block.kind == "(":
+                brackets -= 1
+                while muted and muted[-1][1] > brackets:
+                    self.hide(muted.pop()[0], k - 1)
+            if block.function and inside and inside[-1] is block:
+                inside.pop()
+            event(k, "close", block)
+            return block
+
+        for k, c in enumerate(cmds):
+            at = c.words[0].s if c.words else -1
+            label = bool(stack) and stack[-1].kind == "case" and stack[-1].label == k
+            for p in c.parens:
+                top = stack[-1] if stack else None
+                if p == ";":
+                    if top is not None and top.kind == "case":
+                        top.label = k
+                        label = True
+                        event(k, "branch", top)
+                elif p == "(":
+                    if not label:              # `(start)` in a `case` is a label too
+                        brackets += 1
+                        opens(k, "(", ")", at, "(")
+                    label = False
+                elif p == ")" and top is not None and top.kind == "case":
+                    self.hide(top.label, k - 1)        # `printenv)` there is a word, not a command
+                elif p == ")":
+                    if any(b.kind == "(" for b in stack[-50:]):
+                        while stack and stack[-1].kind != "(":
+                            closes(k)
+                        if stack:
+                            last = closes(k)
+                elif p == "|" and last and not (passes[k] and self.reach[k]):
+                    self.hide(last.start, last.end - 1)
+            if c.parens.endswith(")") and last and not c.words and filed[k]:            # ( ... ) > file
+                self.hide(last.start, last.end - 1)
+            for w in c.words:
+                if w.raw in _OPENS:
+                    kind = "{" if w.raw == "{" else w.raw if w.raw in ("if", "case") else "loop"
+                    opens(k, kind, _OPENS[w.raw], w.s, "")
+                    if w.raw in ("for", "case", "select"):
+                        break
+                elif stack and w.raw == stack[-1].closer and w.raw != ")":
+                    block = closes(k)
+                    if not self.reach[k]:
+                        self.hide(block.start, k)
+                elif w.raw in ("else", "elif"):
+                    if stack and stack[-1].kind == "if":
+                        event(k, "else" if w.raw == "else" else "branch", stack[-1])
+                elif w.raw not in _KEYWORDS:
                     break
-            elif stack and w.raw == stack[-1][0] and w.raw != ")":
-                start = stack.pop()[1]
-                if w.raw == "}":
-                    blocks.append((start, k))
-                if not reaches_chat(rest_of_pipe(k)):
-                    hide(start, k)
-            elif w.raw not in _KEYWORDS:
-                break
-    if functions:
-        inside = {}                        # function name -> its block
-        for pos, name in functions:
-            near = [b for b in blocks if cmds[b[0]].words[0].s >= pos]
-            if near:
-                inside[name] = min(near, key=lambda b: (b[0], -b[1]))
-        calls = [(k, program(c)) for k, c in enumerate(cmds)]
-        calls = [(k, n) for k, n in calls if n in inside and not quiet[k] and reaches_chat(rest_of_pipe(k))]
+            if names[k] == "exec" and len(strip_wrappers(c.words)) == 1:
+                back = any(op == ">&" and fd in ("", "1") for (op, _t), fd in zip(c.redirs, c.fds))
+                if filed[k] and not back:
+                    muted.append((k + 1, brackets))
+                elif muted and back:                   # `exec 1>&3`: the output comes back
+                    self.hide(muted.pop()[0], k - 1)
+            self.owner.append(inside[-1] if inside else None)
+        for start, _n in muted:
+            self.hide(start, len(cmds) - 1)
+
+    def _only_called(self, n: int) -> None:
+        """A function whose answer nobody prints is as quiet as its callers: it is heard when it is
+        called where it can be heard, or by a function that is."""
+        by_name = {b.function: b for b in self.function_blocks}
+        calls: dict = {}
+        for k in range(n):
+            if self.names[k] in by_name and not self.quiet[k] and self.reach[k]:
+                calls.setdefault(self.owner[k], set()).add(self.names[k])
         heard: set = set()
-        for _ in range(6):                 # a function called by a function that is called ...
-            new = {n for k, n in calls if all(not b[0] <= k <= b[1] or f in heard for f, b in inside.items())}
-            if new <= heard:
-                break
-            heard |= new
-        for name, block in inside.items():
-            if name not in heard:
-                hide(*block)
-    return quiet, labels
+        todo = [None]
+        while todo:
+            for name in calls.get(todo.pop(), ()):
+                if name not in heard:
+                    heard.add(name)
+                    todo.append(by_name[name])
+        for b in self.function_blocks:
+            if b.function not in heard:
+                self.hide(b.start, b.end if b.end >= 0 else n - 1)
 
 
 def substitutions(raw: str):
@@ -170,15 +278,33 @@ def substitutions(raw: str):
 
 
 def only_a_piece(name: str, words) -> bool:
-    """`head -c 4`, `openssl dgst`, `tr -c ...`: what comes out is not the value any more."""
+    """`head -c 4`, `openssl dgst`, `tr -c ...`, `tr A-Za-z x`, `printf %.4s`: what comes out is not the
+    value any more."""
     args = [w.plain for w in words[1:]]
     if name in ("head", "tail"):
-        return any(a.startswith(("-c", "--bytes")) for a in args)
+        for k, a in enumerate(args):
+            if a.startswith(("-c", "--bytes")):
+                number = a.lstrip("-bytesc=") or (args[k + 1] if k + 1 < len(args) else "")
+                return not re.fullmatch(r"\+\d+|\d{3,}\w*|(?:1[7-9]|[2-9]\d)|\d+[A-Za-z]+", number)
+        return False
     if name == "openssl":
         return not args or args[0] not in ("base64", "enc")
     if name == "tr":
-        return any(a.startswith("-") and "c" in a for a in args)
+        if any(a.startswith("-") and "c" in a for a in args):
+            return True
+        sets = [a for a in args if not a.startswith("-") or a == "-"]
+        return len(sets) == 2 and len(sets[1]) == 1 and bool(re.search(r"\w-\w|\[:(?:alnum|alpha|graph|print)", sets[0]))
+    if name == "printf":
+        return bool(args and re.search(r"%-?\d*\.\d{1,2}s", args[0]))
     return False
+
+
+def inner_text(word) -> str:
+    """The text a program gets for a word like `"print(\\"x\\")"`: quotes and backslashes taken off."""
+    raw = word.raw
+    if len(raw) > 1 and raw[0] == raw[-1] == '"':
+        return re.sub(r"\\([\"\\$`])", r"\1", raw[1:-1])
+    return word.plain
 
 
 _WRAP = {"sudo": 0, "doas": 0, "nohup": 0, "command": 0, "builtin": 0, "exec": 0, "env": 0, "nice": 0,
@@ -188,13 +314,21 @@ _WRAP_RUN = {"uv": "run", "poetry": "run", "pipenv": "run", "pdm": "run", "hatch
              "pnpm": "exec", "yarn": "exec"}
 
 
+def clean_env(words: list) -> bool:
+    """`env -i ... program`: the program gets none of the variables."""
+    k = next((k for k, w in enumerate(words[:20]) if name_of(w) == "env"), None)
+    return k is not None and any(w.plain in ("-", "-i", "--ignore-environment") for w in words[k + 1:k + 3])
+
+
 def strip_wrappers(words: list) -> list:
     """The words without shell keywords (`if`, `then`, `!`) and programs that only start another one."""
     words = list(words)
-    while words:
-        name = hookcmd.basename(words[0])
+    for _ in range(20):                    # `sudo sudo sudo ...` a thousand times is no command
+        if not words:
+            break
+        name = name_of(words[0])
         if words[0].raw in _KEYWORDS:
-            words.pop(0)
+            words = words[1:]
         elif name in _WRAP and len(words) > 1:
             values = hookcmd.WRAPPER_VALUE_OPTS.get(name, ("-s", "-k", "-e", "-p") if name != "env" else ())
             rest = words[1:]
