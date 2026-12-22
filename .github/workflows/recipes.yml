@@ -29,7 +29,7 @@ jobs:
         id: check
         run: |
           set +e
-          python -m stuntkey doctor-recipes --timeout 15 > "$RUNNER_TEMP/report.txt"
+          python -m stuntkey doctor-recipes --live --timeout 15 > "$RUNNER_TEMP/report.txt"
           echo "code=$?" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/report.txt"
       - name: Open or update the one rot issue
