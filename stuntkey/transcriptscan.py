@@ -111,14 +111,16 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     values = projectmask.env_values(environ) + projectmask.values(project or os.getcwd(), hook.TEMPLATE_SUFFIXES)
     forms = {f.decode("utf-8", "replace") for v in values for f in scrub.forms(v)}
     forms |= {json.dumps(f)[1:-1] for f in forms}            # as a JSON record spells it
-    until = time.monotonic() + seconds
+    # perf_counter, not monotonic: on Windows monotonic moves in steps of about 16 ms, so a short
+    # limit was not seen to have passed and the scan said "clean" for chats it had not read
+    until = time.perf_counter() + seconds
     todo = files(roots(home, environ))
     chats = len(todo)
     if os.path.isfile(own_log(home)):
         todo.insert(0, own_log(home))
     found, looked, unreadable = [], 0, 0
     for n, path in enumerate(todo):
-        if time.monotonic() >= until:
+        if time.perf_counter() >= until:
             return {"files": looked, "chats": chats, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
         kinds: set = set()
         lines: set = set()
@@ -132,7 +134,7 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
                             kinds |= hit
                             if hit:
                                 lines.add(number)
-                    if time.monotonic() >= until:
+                    if time.perf_counter() >= until:
                         done = False
                         break
         except OSError:
