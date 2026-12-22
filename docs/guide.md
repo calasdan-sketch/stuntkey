@@ -436,7 +436,8 @@ does not stop:
   (names only), a subagent in another session without the hook, and a file
   you `@`-mention in your prompt (Claude Code inserts it without a tool call
   - add a `Read` deny rule for that);
-- anything when the hook fails and you installed it with `--fail-open`.
+- anything when the hook fails and you installed it with `--fail-open` (`--fail-closed` is
+  the default).
 
 And it blocks some harmless things: a virtual environment folder named
 `.env` (`source .env/bin/activate`), and a command that merely names the
