@@ -88,6 +88,30 @@ class WhatIsShown(Case):
                 (self.refused if seen and "| tr" not in text else self.allowed)("bash s.sh")
 
 
+    def test_a_piece_counted_from_the_first_letter(self):
+        # `${NAME::4}` names no start: the first four letters, the same piece as `${NAME:0:4}`
+        for text, whole in (("${GITHUB_TOKEN::4}", False), ("${GITHUB_TOKEN:0:4}", False), ("${GITHUB_TOKEN: -4}", False),
+                            ("${GITHUB_TOKEN:0}", True), ("${GITHUB_TOKEN}", True)):
+            with self.subTest(text):
+                self.assertEqual(scriptrules.names_in(text), ["GITHUB_TOKEN"] if whole else [])
+
+
+class TimeLimit(Case):
+    def test_many_variables_and_many_ifs_stay_inside_the_time(self):
+        # each `if` copies what every variable holds: thousands of both took longer than the hook is given
+        n = 7000
+        ifs = "\n".join(f"v{i}=1" for i in range(n)) + "\n" + "\n".join(f"if v{i}:\n pass" for i in range(n)) + "\n"
+        # each entry put into a dictionary copies the ones already in it
+        puts = "d = {}\n" + "\n".join(f'd["k{i}"]=1' for i in range(2 * n)) + "\n"
+        for name, text in (("ifs.py", ifs), ("puts.py", puts)):
+            self.assertLess(len(text), scriptguard.MAX_BYTES)          # a bigger file is not read at all
+            self.write(name, text)
+            start = time.monotonic()
+            self.allowed("python " + name)                  # what could not be read in time is let through
+            with self.subTest(name):
+                self.assertLess(time.monotonic() - start, scriptguard.TIME_BUDGET + 2.5)
+
+
 class TheAnswer(Case):
     def test_a_key_in_the_servers_name_is_not_repeated(self):
         long = "ghp" + "aB3dE5fG7hJ9kL1mN3pQ5rS7"

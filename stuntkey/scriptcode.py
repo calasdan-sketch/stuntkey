@@ -99,6 +99,9 @@ class _State:
 
     def forget(self, name: str) -> None:
         self.holds[name] = set()
+        if name in self.client:                # what was set on the headers of an earlier `s`
+            for slot in [n for n in self.entries if n.startswith(name + ".")]:
+                del self.entries[slot]
         for part in (self.text, self.entries, self.client, self.host):
             part.pop(name, None)
 
@@ -127,6 +130,7 @@ class _Python(ast.NodeVisitor):
         self.own: set = set()          # variables of the environment that the program sets itself
         self.loads_env = False
         self.known: dict = {}          # what secrets() found in a part of the tree, until a name changes
+        self.masked: set = set()       # inside a loop: the names it masked entry by entry (`safe[k] = "***"`)
 
     # ---- what an expression is
 
@@ -204,6 +208,10 @@ class _Python(ast.NodeVisitor):
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Mod) and re.search(r"%\.\d", self.literal(node.left)):
                 return set()
+            if isinstance(node.op, ast.BitOr):
+                entries = self.entries(node)
+                if entries is not None:                  # two dictionaries: the right one's entries count
+                    return {x for held in entries.values() for x in held}
             return self.secrets(node.left) | self.secrets(node.right)
         if isinstance(node, ast.BoolOp):
             return self._all(node.values if isinstance(node.op, ast.Or) else node.values[-1:])
@@ -247,6 +255,9 @@ class _Python(ast.NodeVisitor):
                 else:
                     return None
             return out
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):       # cfg | {"token": "***"}
+            left, right = self.entries(node.left, depth + 1), self.entries(node.right, depth + 1)
+            return None if left is None or right is None else {**left, **right}
         if isinstance(node, ast.Call):
             last = _dotted(node.func).rsplit(".", 1)[-1]
             if last == "copy" and isinstance(node.func, ast.Attribute) and not node.args:
@@ -257,6 +268,8 @@ class _Python(ast.NodeVisitor):
         return None
 
     def is_dictionary(self, node) -> bool:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self.is_dictionary(node.left) and self.is_dictionary(node.right)
         if isinstance(node, ast.Call):
             return _dotted(node.func).rsplit(".", 1)[-1] in ("dict", "dotenv_values") or (
                 isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and self.is_dictionary(node.func.value))
@@ -327,11 +340,20 @@ class _Python(ast.NodeVisitor):
         name = _place(target)
         if isinstance(target, ast.Subscript):            # data["t"] = key; s.headers["a"] = key
             if name and value is not None:
-                self._put(target.value, _fixed(target.slice), self.secrets(value))
+                entry = _fixed(target.slice)
+                if not entry and isinstance(value, ast.Constant) and isinstance(value.value, str) and \
+                        _dotted(target.value) == name and not isinstance(target.slice, ast.Constant):
+                    # safe[k] = "***" under a name that is worked out: the loop that masks a copy
+                    self._take_out(target.value, target.slice)
+                else:
+                    self._put(target.value, entry, self.secrets(value))
             return
         if isinstance(target, ast.Attribute) and name != _dotted(target):
             if name and value is not None:               # s.headers = {...}
-                self._put(target, "", self.secrets(value))
+                if name in self.now.client and target.attr in _CLIENT_PARTS and _dotted(target).count(".") == 1:
+                    self._set_part(name, _dotted(target), value)
+                else:
+                    self._put(target, "", self.secrets(value))
             return
         if not name:
             return
@@ -359,9 +381,16 @@ class _Python(ast.NodeVisitor):
         name = _place(target)
         if not name:
             return
+        self.walk.tick()                                 # a dictionary's entries are copied for each one put in
         parts = _dotted(target).split(".")
         if name in self.now.client and set(parts[1:]) & _CLIENT_PARTS:
             before = self.now.client[name]
+            if entry:                                    # the same header set again: what it held before is gone
+                slot = _dotted(target)
+                known = self.now.entries.get(slot) or {}
+                before = before - known.get(entry, set())
+                self.now.entries[slot] = {**known, entry: held}
+                self.now.holds.setdefault(slot, set())
             self.now.client[name] = before | held if held or not self._replaces(entry) else set()
         elif self.now.entries.get(name) is not None and entry and _dotted(target) == name:
             self.now.entries[name] = {**self.now.entries[name], entry: held}
@@ -373,6 +402,16 @@ class _Python(ast.NodeVisitor):
                 self.now.entries[name] = None
         self.known.clear()
 
+    def _set_part(self, name: str, slot: str, value) -> None:
+        """s.headers = {...}: what was put into the old headers one by one is gone. What the
+        session was made with is not known to have been there, so it stays."""
+        known = self.now.entries.get(slot) or {}
+        was = {x for held in known.values() for x in held}
+        self.now.client[name] = (self.now.client[name] - was) | self.secrets(value)
+        self.now.entries[slot] = self.entries(value) or {}
+        self.now.holds.setdefault(slot, set())
+        self.known.clear()
+
     @staticmethod
     def _replaces(entry: str) -> bool:
         """`safe["token"] = "***"`: the entry a key would be under is something else now."""
@@ -381,7 +420,16 @@ class _Python(ast.NodeVisitor):
     def _take_out(self, target, key) -> None:
         """del cfg["token"], cfg.pop("token"), s.headers.clear()"""
         name, entry = _place(target), _fixed(key) if key is not None else "key"
-        if self.now.entries.get(name) is not None and _dotted(target) == name and key is not None:
+        if name and _dotted(target) == name and (key is None or (not entry and not isinstance(key, ast.Constant))):
+            # cfg.clear(): nothing is in it any more. `del cfg[k]`, `cfg.pop(k)` with a name that is
+            # worked out: which entry goes is not known, and taking entries out is how a copy is made safe.
+            self.now.holds[name] = set()
+            if self.now.entries.get(name) is not None:
+                self.now.entries[name] = {} if key is None else {k: set() for k in self.now.entries[name]}
+            if key is not None:
+                self.masked.add(name)                    # for the loop this stands in (see visit_For)
+            self.known.clear()
+        elif self.now.entries.get(name) is not None and _dotted(target) == name and key is not None:
             self.now.entries[name] = {k: h for k, h in self.now.entries[name].items() if k != entry}
             self.now.holds[name] = {x for h in self.now.entries[name].values() for x in h}
             self.known.clear()
@@ -430,6 +478,11 @@ class _Python(ast.NodeVisitor):
         self.generic_visit(node)
         held, name = self.secrets(node.value), _place(node.target)
         text = self.now.text.get(name, _CUT)
+        more = self.entries(node.value) if isinstance(node.op, ast.BitOr) else None
+        if more is not None and self.now.entries.get(name) is not None and _dotted(node.target) == name:
+            for entry, part in more.items():             # cfg |= {"token": "***"}: entries by name
+                self._put(node.target, str(entry), part)
+            return
         self._put(node.target, "", held)
         if isinstance(node.target, ast.Name):
             self.now.holds.setdefault(name, set())
@@ -461,6 +514,7 @@ class _Python(ast.NodeVisitor):
         """Each of these may be what happens; a way that ends in `return` is not seen after it."""
         before, ends = self.now, []
         for body in bodies:
+            self.walk.tick()                             # each way copies what every name holds
             self.now = before.copy()
             self.known.clear()
             self._body(body)
@@ -468,6 +522,7 @@ class _Python(ast.NodeVisitor):
                 ends.append(self.now)
         if also_before or not ends:
             ends.append(before)
+        self.walk.tick()
         self.now = ends[0] if len(ends) == 1 else _State.joined(ends)
         self.known.clear()
 
@@ -480,6 +535,7 @@ class _Python(ast.NodeVisitor):
         self._ways([[*node.body, *node.orelse]], True)
 
     def visit_Try(self, node):
+        self.walk.tick()
         before = self.now.copy()
         self._body(node.body)
         # a handler may start anywhere on the way through the body
@@ -508,19 +564,24 @@ class _Python(ast.NodeVisitor):
         self._ways([case.body for case in node.cases], True)
 
     def visit_For(self, node):
+        self.walk.tick()
         self.visit(node.iter)
         held = self.secrets(node.iter)
         self._bind(node.target, None)
         value = None
         if isinstance(node.target, ast.Name):
             # each line of a .env file, printed as it is, is the file printed; the names in a dictionary are not
-            self.now.holds[node.target.id] = set() if self.is_dictionary(node.iter) else held & {rules.ENV_FILE}
+            each = set() if self.is_dictionary(node.iter) else held & {rules.ENV_FILE}
+            self.now.holds[node.target.id] = each
+            if each:
+                value, held = node.target, each          # a line shown behind an `if` is some of the file (below)
         elif isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2 and \
                 held & {rules.ALL_VARS, rules.ENV_FILE} and self._pairs(node.iter):
             value = node.target.elts[1]                  # for name, value in os.environ.items()
         before = self.now.copy()
         if isinstance(value, ast.Name):
             self.now.holds[value.id] = held
+        outer, self.masked = self.masked, set()
         for n in [*node.body, *node.orelse]:
             some = isinstance(value, ast.Name) and isinstance(n, ast.If) and self.now.holds.get(value.id)
             if some:                                     # only when each one is shown: behind an `if` it is some
@@ -530,6 +591,11 @@ class _Python(ast.NodeVisitor):
             if some and not isinstance(n.body[-1], _LEAVES):
                 self.now.holds[value.id] = self.now.holds.get(value.id) or some
         self.now = _State.joined([before, self.now])
+        for name in self.masked:                         # masked entry by entry in the loop: after it, all of it is
+            self.now.holds[name] = set()
+            if self.now.entries.get(name) is not None:
+                self.now.entries[name] = {k: set() for k in self.now.entries[name]}
+        self.masked |= outer
         self.known.clear()
 
     visit_AsyncFor = visit_For
@@ -542,6 +608,7 @@ class _Python(ast.NodeVisitor):
 
     def _inside(self, node, names) -> None:
         """What is bound in here stays in here, but for what a method keeps in `self`."""
+        self.walk.tick()
         before = self.now
         self.now = before.copy()
         for name in names:
@@ -593,6 +660,9 @@ class _Python(ast.NodeVisitor):
         elif last in _PUTS and base is not None and args:
             entry = _fixed(node.args[0]) if last == "setdefault" and node.args else ""
             more = self.entries(node.args[0]) if last == "update" and node.args else None
+            if last == "update" and (more is not None or not node.args) and all(k.arg for k in node.keywords):
+                # cfg.update(token="***"): entries by name, like a dictionary written out
+                more = {**(more or {}), **{k.arg: self.secrets(k.value) for k in node.keywords}}
             if more is not None:
                 for entry, held in more.items():
                     self._put(base, str(entry), held)

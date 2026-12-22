@@ -1877,3 +1877,73 @@ cfg.retries = 3, cfg.token = process.env.GITHUB_TOKEN;
 let n = 0, t = process.env.GITHUB_TOKEN;
 n = 5, t = 'done';
 console.log(cfg.retries, n);
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"], "port": 8080}
+cfg.update(token="***")
+print(cfg)
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"], "port": 8080}
+safe = cfg | {"token": "***"}
+print(safe)
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"]}
+cfg |= {"token": "***"}
+print(cfg)
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"]}
+cfg.clear()
+print(cfg)
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"], "port": 1}
+cfg.pop("token")
+print(cfg)
+===== py
+import os
+cfg = {"token": os.environ["GITHUB_TOKEN"], "user": "dan"}
+safe = dict(cfg)
+for k in safe:
+    if "token" in k:
+        safe[k] = "***"
+print(safe)
+===== py
+import os, requests
+s = requests.Session()
+s.headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+s.get("https://api.github.com/user")
+s.headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
+s.get("https://api.openai.com/v1/models")
+===== py
+import os, requests
+s = requests.Session()
+s.headers.update({"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]})
+s.get("https://api.github.com/user")
+s.headers.update({"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]})
+s.get("https://api.openai.com/v1/models")
+===== py
+import os, requests
+s = requests.Session()
+s.headers.update({"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]})
+s.get("https://api.github.com/user")
+s.headers = {}
+s.get("https://status.example.com/ping")
+===== py
+import os, requests
+s = requests.Session()
+s.headers["Authorization"] = os.environ["GITHUB_TOKEN"]
+s.get("https://api.github.com/user")
+s.headers.clear()
+s.get("https://status.example.com/ping")
+===== py
+for line in open(".env.example"):
+    if line.startswith("PORT="):
+        print(line.strip())
+===== py
+with open(".env") as f:
+    for line in f:
+        if line.startswith("PORT="):
+            print(line.strip())

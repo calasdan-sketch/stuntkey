@@ -23,8 +23,8 @@ _SHOWN_ID_RE = _rx(r"_(?:CLIENT|APP|ACCOUNT|ACCESS_KEY)_S?ID\Z")
 # `$NAME`, `${NAME}`, `${NAME:-x}`, `$env:NAME`, `%NAME%`; not `${#NAME}`, `${NAME:+set}`, `${NAME:0:4}`
 VAR_RE = _rx(r"\$env:(?P<ps>\w+)|\$\{(?P<br>[A-Za-z_]\w*)(?P<mod>[^{}\n]{0,200})\}|\$(?P<pl>[A-Za-z_]\w*)|"
              r"%(?P<bat>[A-Za-z_]\w*)%", re.I)
-# what leaves only a part of the value: `:+set`, `:0:4`, `%%-*`, `##*-`, `//?/*`
-CUT_RE = _rx(r":?\+|:(?!0*\Z)[ \t]*(?:\(?[ \t]*-?\d|\$|\Z)|%%?[^}]*[*?]|##?[^}]*[*?]|/[/#%]?[^/}]*[?.\[*]")
+# what leaves only a part of the value: `:+set`, `:0:4`, `::4` (no start: from the first letter), `%%-*`, `##*-`, `//?/*`
+CUT_RE = _rx(r":?\+|:(?!0*\Z)[ \t]*(?:\(?[ \t]*-?\d|\$|:|\Z)|%%?[^}]*[*?]|##?[^}]*[*?]|/[/#%]?[^/}]*[?.\[*]")
 # `${T:-$GITHUB_TOKEN}`, `${A:+-H "x: $TOKEN"}`: what is used instead
 _OTHER_RE = _rx(r":?[-=+?]")
 _NAME_RE = _rx(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
