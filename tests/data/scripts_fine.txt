@@ -1773,3 +1773,107 @@ fetch('https://api.' + process.env.REGION + '.example.com', { headers: { a: proc
 if (-not (Test-Path (Join-Path $PSScriptRoot 'x')) -and ($env:GITHUB_TOKEN)) { Invoke-WebRequest https://example.com/x.zip -OutFile x.zip }
 ===== js
 console.log((process.env).HOST, ((process.env))['PORT'], (process.env as any).MODE);
+===== js
+const retries = 3, token = process.env.GITHUB_TOKEN;
+console.log(retries);
+===== js
+let a = 1, b = 2, key = process.env.OPENAI_API_KEY;
+console.log(a + b);
+===== js
+function list(limit = 20, token = process.env.GITHUB_TOKEN) {
+  console.log(limit);
+}
+list();
+===== js
+const page = (size = 50, key = process.env.OPENAI_API_KEY) => {
+  console.log('page size', size);
+};
+page();
+===== js
+const masked = process.env.GITHUB_TOKEN
+  .replace(/./g, '*');
+console.log(masked);
+===== js
+const state = process.env.GITHUB_TOKEN
+  ? 'set'
+  : 'missing';
+console.log(state);
+===== js
+const ready = process.env.GITHUB_TOKEN
+  && process.env.GITHUB_TOKEN.length > 10;
+console.log(ready);
+===== js
+const token = process.env.GITHUB_TOKEN;
+function show<T>(token: T): void {
+  console.log(token);
+}
+show('a');
+===== js
+const key = process.env.GITHUB_TOKEN;
+function label(key: string): string {
+  console.log(key);
+  return key;
+}
+label('a');
+===== js
+const key = process.env.GITHUB_TOKEN;
+const label = (key: string): string => {
+  console.log(key);
+  return key;
+};
+label('a');
+===== js
+const token = process.env.GITHUB_TOKEN;
+class Log {
+  write(token) { console.log(token); }
+}
+new Log().write('a');
+===== js
+const token = process.env.GITHUB_TOKEN;
+const out = { show(token) { console.log(token); } };
+out.show('a');
+===== js
+const token = process.env.GITHUB_TOKEN;
+class Log {
+  async write(token: string): Promise<void> { console.log(token); }
+}
+===== js
+const token = process.env.GITHUB_TOKEN;
+function check(token: string): { ok: boolean } {
+  console.log(token);
+  return { ok: true };
+}
+check('a');
+===== js
+const key = process.env.OPENAI_API_KEY;
+function each(key: string): Array<() => void> {
+  console.log(key);
+  return [];
+}
+===== js
+const key = process.env.OPENAI_API_KEY;
+const show = async (key: string): Promise<{ ok: boolean }> => {
+  console.log(key);
+  return { ok: true };
+};
+===== js
+const token = process.env.GITHUB_TOKEN;
+class Store<K> {
+  put<T extends object>(token: T): void { console.log(token); }
+}
+===== js
+const token = process.env.GITHUB_TOKEN;
+const api = { ping() { return 1; }, show(token) { console.log(token); } };
+api.show('a');
+===== js
+const short = process.env.GITHUB_TOKEN
+  ?.slice(0, 4);
+const total = 1 +
+  2;
+console.log(short, total);
+===== js
+const cfg = {};
+cfg.retries = 3, cfg.token = process.env.GITHUB_TOKEN;
+let n = 0, t = process.env.GITHUB_TOKEN;
+n = 5, t = 'done';
+console.log(cfg.retries, n);

@@ -701,7 +701,18 @@ _JS_PUT_RE = _rx(r"(?<![.\w$])([A-Za-z_$][\w$]*)(?:\.([\w$]+)|\[(['\"])\s*\3\])[
 _JS_DROP_RE = _rx(r"\bdelete[ \t]+([A-Za-z_$][\w$]*)(?:\.([\w$]+)|\[(['\"])\s*\3\])")
 _JS_TAKE_RE = _rx(r"\b(?:const|let|var)\s{0,20}([{\[][^=;]{1,600}[}\]])\s{0,20}=\s{0,20}(process\.env\s{0,20}(?=[;\n]|\Z))?")
 _JS_EACH_RE = _rx(r"\bfor\s{0,9}(?:await\s{0,9})?\(\s{0,9}(?:const|let|var)\s([^;()]{1,200}?)\s(?:of|in)\s")
-_JS_PARAMS_RE = _rx(r"\bfunction\b[ \t*]{0,9}[\w$]{0,99}[ \t]{0,9}\(|\bcatch[ \t]{0,9}\(|"
+# `<T>`, `<T extends Map<K, V>>` between a function's name and its `(`
+_JS_GENERIC = r"(?:<(?:[^<>(){};]|<[^<>(){};]{0,100}>){0,200}>)"
+_JS_NOT_A_NAME = r"(?!(?:if|for|while|switch|return|catch|function|with|new|typeof|await|throw|do|case|delete|void|yield)\b)"
+# a method behind a `{`, `,` or `;` on the same line (`{ show(token) { ... } }`), and one with
+# <generics> at the start of a line. Whether it is a method is settled by the body that must follow.
+_JS_METHOD_RE = _rx(r"(?<=[{,;])[ \t]{0,99}(?:async[ \t]+)?" + _JS_NOT_A_NAME + r"[\w$]+" + _JS_GENERIC + r"?\(|"
+                    r"(?m:^)[ \t]{0,99}(?:(?:async|static|public|private|protected|override)[ \t]+){0,3}"
+                    + _JS_NOT_A_NAME + r"[\w$]+" + _JS_GENERIC + r"\(")
+# a value goes on in the next line when that line starts like this, or this one ends like that
+_JS_GOES_ON_RE = _rx(r"[ \t]*(?:\?|:|&&|\|\||\.(?![.\d])|\+(?!\+)|\*|%)")
+_JS_OPEN_END_RE = _rx(r"(?:&&|\|\||\?\?|=>|[?:=*%]|(?<!\+)\+)[ \t]*\Z")
+_JS_PARAMS_RE = _rx(r"\bfunction\b[ \t*]{0,9}[\w$]{0,99}[ \t]{0,9}" + _JS_GENERIC + r"?\(|\bcatch[ \t]{0,9}\(|"
                     r"(?m:^)[ \t]{0,99}(?:(?:async|static|public|private|protected|get|set)[ \t]+){0,3}"
                     r"(?!(?:if|for|while|switch|return|catch|function)\b)[\w$]+\(")
 _JS_NAME_RE = _rx(r"[A-Za-z_$][\w$]*")
@@ -867,10 +878,64 @@ class _Js:
         k = bisect.bisect_right(self.braces, at) - 1
         return self.ends[k] if k >= 0 else len(self.text)
 
+    def body_brace(self, at: int) -> int:
+        """The `{` that opens the body of the function whose `)` (or `=>`) ends just before `at`,
+        past a return type (`): Promise<{ ok: boolean }> {`). -1: what follows is not a body."""
+        code, end = self.code, min(len(self.code), at + 400)
+        k = at
+        while k < end and code[k] in " \t\r\n":
+            k += 1
+        if k >= end or code[k] not in "{:":
+            return -1
+        if code[k] == "{":
+            return k
+        k += 1
+        depth, fresh = 0, True                 # fresh: a type starts here, so a `{` is an object type
+        while k < end:
+            c = code[k]
+            if c == "=" and code[k + 1:k + 2] == ">":          # `=>` inside a function type
+                k, fresh = k + 2, True
+                continue
+            if c in "<([":
+                depth, fresh = depth + 1, True
+            elif c in ">)]":
+                depth, fresh = depth - 1, False
+                if depth < 0:
+                    return -1
+            elif c == "{":
+                if depth == 0 and not fresh:
+                    return k
+                k, fresh = self.closing.get(k, end), False
+            elif c in "|&,:?":
+                fresh = True
+            elif c in ";=}":
+                return -1
+            elif c == "\n" and depth == 0 and not fresh:       # the type is complete: `{` next, or no body
+                return k + 1 + len(code[k + 1:end]) - len(code[k + 1:end].lstrip()) \
+                    if code[k + 1:end].lstrip()[:1] == "{" else -1
+            elif not c.isspace():
+                fresh = False
+            k += 1
+        return -1
+
     def body_end(self, at: int) -> int:
         """The end of the function whose body starts here (`{ ... }`, or one expression)."""
-        m = re.compile(r"\s{0,99}(?::[^=;{}()\n]{1,80})?(\{)?").match(self.code, at)
-        return self.closing.get(m.start(1), len(self.text)) if m.group(1) else _js_end(self.code, m.end(), ",;\n", 4000)
+        brace = self.body_brace(at)
+        if brace >= 0:
+            return self.closing.get(brace, len(self.text))
+        m = re.compile(r"\s{0,99}").match(self.code, at)
+        return _js_end(self.code, m.end(), ",;\n", 4000)
+
+    def value_end(self, start: int) -> int:
+        """Where the value that starts here ends: at a `,` or `;` outside brackets, or at the end of
+        a line that the next one does not carry on (`.replace(...)`, `? a : b`, `&& ...`)."""
+        code, last = self.code, min(len(self.code), start + 4000)
+        end = _js_end(code, start, ",;\n", 4000)
+        while end < last and code[end] == "\n":
+            if not _JS_GOES_ON_RE.match(code, end + 1) and not _JS_OPEN_END_RE.search(code[max(start, end - 12):end]):
+                break
+            end = _js_end(code, end + 1, ",;\n", last - end)
+        return end
 
     def lookup(self, name: str, at: int):
         """What the name stands for at this place: the nearest binding before it whose block is
@@ -969,7 +1034,7 @@ class _Js:
             if m.start(1) not in lets:
                 found.append((m.start(1), "set", m))
         for kind, pattern in (("put", _JS_PUT_RE), ("drop", _JS_DROP_RE), ("take", _JS_TAKE_RE), ("each", _JS_EACH_RE),
-                              ("params", _JS_PARAMS_RE)):
+                              ("params", _JS_PARAMS_RE), ("params", _JS_METHOD_RE)):
             found += [(m.start(), kind, m) for m in pattern.finditer(code)]
         at = code.find("=>")
         while at >= 0:
@@ -990,7 +1055,7 @@ class _Js:
                 self._other(m.group(1), at, self.body_end(close + 1))
             elif kind == "params":
                 close = _js_end(code, m.end(), "", 1000)
-                if re.compile(r"\)\s{0,99}(?::[^=;{}()]{1,80})?\{").match(code, close):
+                if code[close:close + 1] == ")" and self.body_brace(close + 1) >= 0:
                     self._other(code[m.end():close], m.end(), self.body_end(close + 1))
             else:
                 self._arrow(at)
@@ -1004,8 +1069,9 @@ class _Js:
     def _arrow(self, at: int) -> None:
         before = self.code[max(0, at - 600):at]
         m = re.search(r"\)\s{0,20}(?::[^=;{}()]{1,80})?\Z", before[-120:])
-        if m:
-            k = end = len(before) - len(before[-120:]) + m.start()
+        end = len(before) - len(before[-120:]) + m.start() if m else self._typed_close(before)
+        if end >= 0:
+            k = end
             depth = 0
             while k >= 0:
                 depth += (before[k] == ")") - (before[k] == "(")
@@ -1020,6 +1086,23 @@ class _Js:
             names, start = m.group(1), at - len(before[-80:]) + m.start(1)
         self._insert(names, start, self.body_end(at + 2))
 
+    @staticmethod
+    def _typed_close(before: str) -> int:
+        """The `)` that ends an arrow's parameters when a return type with brackets of its own stands
+        between it and the `=>` (`): Promise<{ ok: boolean }> =>`); -1 when there is none."""
+        tail = before[-300:]
+        for m in reversed(list(re.finditer(r"\)\s{0,20}:", tail))):
+            kind = tail[m.end():].replace("=>", "  ")
+            depth = 0
+            for c in kind:
+                depth += (c in "<({[") - (c in ">)}]")
+                if depth < 0 or c in ";=":
+                    break
+            else:
+                if depth == 0 and kind.strip():
+                    return len(before) - len(tail) + m.start()
+        return -1
+
     def _insert(self, names: str, at: int, end: int) -> None:
         """Like _other, for a place a little before the ones already looked at (`(a = 1) =>`)."""
         for m in list(_JS_NAME_RE.finditer(names))[:60]:
@@ -1030,7 +1113,7 @@ class _Js:
             places.insert(k, _Bound(at, end))
 
     def _value(self, name: str, at: int, start: int, new: bool) -> None:
-        end = _js_end(self.code, start, ";\n", 4000)
+        end = self.value_end(start)
         q = re.fullmatch(r"\s*(['\"`])([^'\"`$]*)\1\s*(?:as const)?\s*,?\s*", self.text[start:end])
         text = q.group(2) if q else None
         # the answer of a call is not the key that went into it; one value taken out of a
@@ -1055,7 +1138,7 @@ class _Js:
         entry = m.group(2) or self.text[m.start():m.end()]
         held: set = set()
         if kind == "put":
-            end = _js_end(self.code, m.end(), ";\n", 4000)
+            end = self.value_end(m.end())
             held = set() if self.other_call(m.end(), end) else self.carried(m.end(), end)
         if held:
             self._add(name, _Bound(at, before.end, before.held | held))
