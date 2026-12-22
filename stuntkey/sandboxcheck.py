@@ -3,11 +3,16 @@ settings (`sandbox.credentials`). Read only: it opens settings files, never
 changes them, and never prints a value (only variable NAMES and file PATHS the
 person already wrote there).
 
-FROM-DOCS (https://code.claude.com/docs/en/sandboxing, fetched 2026-12-01):
+FROM-DOCS (https://code.claude.com/docs/en/sandboxing, fetched 2026-12-01 and 2026-12-22):
   * `sandbox.credentials` has two lists, `files` and `envVars`; each entry has
     a mode of "deny" or "mask". It affects the sandbox's Bash commands only
     (the page points to CLAUDE_CODE_SUBPROCESS_ENV_SCRUB for all subprocesses).
-  * there is no built-in credential deny list: only the entries listed apply.
+  * since Claude Code 2.1.341 the sandbox hides a few common places by itself (~/.ssh,
+    ~/.aws, ~/.azure ...). A project's .env, npm, GitHub CLI and Docker credentials and
+    every environment variable are NOT among them (sandbox-reference, fetched 2026-12-22).
+  * programs that a sandboxed command starts run in the sandbox too, so an entry here
+    also holds for a script the agent runs, which reading the command cannot promise.
+  * Bash sandboxing runs on macOS, Linux and WSL2, not on Windows itself.
   * "mask" gives a command a placeholder (a sentinel) that the sandbox proxy
     swaps for the real value on requests to allowed hosts; it needs
     `network.tlsTerminate` (an experimental setting).
@@ -22,7 +27,7 @@ import json
 import os
 
 DOCS_URL = "https://code.claude.com/docs/en/sandboxing"
-DOCS_FETCHED = "2026-12-01"
+DOCS_FETCHED = "2026-12-22"
 
 
 def _load(path: str):
@@ -74,6 +79,27 @@ def scan_settings(project: str | None = None, home: str | None = None) -> dict:
     return out
 
 
+def suggestion(project: str | None = None, environ=None) -> str:
+    """The settings entry that keeps THIS project's .env and THIS terminal's keys away from
+    every command the agent runs, scripts included. Names and paths only, never a value."""
+    from . import hook, projectmask
+    env = os.environ if environ is None else environ
+    project = os.path.abspath(project or os.getcwd())
+    try:
+        files = sorted(n for n in os.listdir(project) if hook.is_env_name(n))
+    except OSError:
+        files = []
+    held = set(projectmask.env_values(env))
+    names = sorted(k for k, v in env.items() if v in held and projectmask.ENV_NAME_RE.search(k)
+                   and not k.startswith("CLAUDE_"))
+    creds: dict = {}
+    if files:
+        creds["files"] = [{"path": os.path.join(project, n), "mode": "deny"} for n in files[:8]]
+    if names:
+        creds["envVars"] = [{"name": n, "mode": "deny"} for n in names[:20]]
+    return json.dumps({"sandbox": {"enabled": True, "credentials": creds}}) if creds else ""
+
+
 def advisory(project: str | None = None, home: str | None = None) -> tuple[str, str]:
     """(detail, fix) for one doctor row. Always informational."""
     found = scan_settings(project, home)["sources"]
@@ -83,12 +109,15 @@ def advisory(project: str | None = None, home: str | None = None) -> tuple[str, 
              "not the sandbox is on, and the sandbox setting only reaches Bash commands "
              "that run inside it (FROM-DOCS, " + DOCS_URL + ", fetched " + DOCS_FETCHED + ")")
     if not credentialed:
+        entry = suggestion(project)
         return ("Claude Code's sandbox.credentials is not set in the settings files "
                 "checked (~/.claude/settings.json, .claude/settings.json, "
                 ".claude/settings.local.json). Managed settings and --settings are not read. "
                 "Layering: " + layer + ".",
                 "Optional: `sandbox.credentials` can deny or mask named variables for "
-                "sandboxed Bash commands; see " + DOCS_URL)
+                "sandboxed Bash commands" + (" and the scripts they start (macOS, Linux and WSL2 only). For "
+                                             "this folder, in ~/.claude/settings.json: " + entry if entry else "")
+                + "; see " + DOCS_URL)
     parts = []
     notes = []
     for label, v in credentialed.items():

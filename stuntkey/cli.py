@@ -343,6 +343,13 @@ def _build_parser() -> argparse.ArgumentParser:
                          ".cursor, Codex) in this project and your home folder, for "
                          "text shaped like a key. Shows the file and a masked form, "
                          "never the key. With --json, only this result is printed.")
+    sc.add_argument("--transcripts", action="store_true",
+                    help="Look only in the saved chats of your AI coding tools (Claude Code, "
+                         "Codex, Gemini) for a key that was printed there: a key stuntkey "
+                         "stores, a known key format, or a key from this terminal's "
+                         "environment or this folder's .env. Shows the file, never the key.")
+    sc.add_argument("--seconds", type=float, default=None, metavar="N",
+                    help="With --transcripts: how long it may take (default 60).")
 
     wr = sub.add_parser(
         "wrap", help="Move keys out of an AI plug-in's settings file into your safe store.",
@@ -1379,6 +1386,13 @@ def _main(argv: list[str] | None = None) -> int:
         paths = list(args.path) if isinstance(args.path, list) else [args.path]
         args.paths = paths or ["."]
         args.path = args.paths[0]
+        if getattr(args, "transcripts", False):
+            if args.sarif:
+                print("error: --transcripts cannot be combined with --sarif. Use --json or "
+                      "plain text.", file=sys.stderr)
+                return 2
+            from . import transcriptscan
+            return transcriptscan.cmd(args)
         from . import scan as scan_mod
         # only the recipes shipped in the package, unless --my-recipes: a recipe
         # of your own names the hosts keys are sent to and brings its own regex

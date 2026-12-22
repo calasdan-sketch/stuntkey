@@ -327,7 +327,7 @@ class SandboxDoctorRow(unittest.TestCase):
         detail, fix = sandboxcheck.advisory(self.proj, self.home)
         self.assertIn("not set", detail)
         self.assertIn("FROM-DOCS", detail)
-        self.assertIn("2026-12-01", detail)
+        self.assertIn("2026-12-22", detail)
 
     def test_user_settings_with_deny_and_mask(self):
         self.settings(self.home, {"sandbox": {"enabled": True, "network": {"tlsTerminate": {}},

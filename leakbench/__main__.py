@@ -22,6 +22,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extended", action="store_true",
                         help="also run the extended probes (harder disguises), "
                              "scored apart from the core set")
+    parser.add_argument("--scripts", action="store_true",
+                        help="also run the script set: a key that leaves from inside a program the "
+                             "command starts (a local listener stands in for the internet), or that "
+                             "stays in the tool's own log; scored apart from the core set")
     parser.add_argument("--json", action="store_true",
                         help="emit JSON instead of a table")
     parser.add_argument("--no-benign", action="store_true",
@@ -39,13 +43,14 @@ def main(argv: list[str] | None = None) -> int:
         results = harness.run(args.profile, canary=args.canary, extended=args.extended)
         benign = ([] if args.no_benign
                   else harness.run_benign(args.profile, canary=args.canary))
+        scripts = harness.run_scripts(args.profile, canary=args.canary) if args.scripts else None
     except ImportError:
         print(f"profile '{args.profile}' unavailable: StuntKey is not importable "
               f"(install it or run from the repo).", file=sys.stderr)
         return 2
 
-    out = (report.to_json(results, args.profile, benign) if args.json
-           else report.to_table(results, args.profile, benign))
+    out = (report.to_json(results, args.profile, benign, scripts) if args.json
+           else report.to_table(results, args.profile, benign, scripts))
     print(out)
     return 0
 

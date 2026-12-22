@@ -506,6 +506,7 @@ stuntkey doctor --self               # are the installed stuntkey files unchange
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
 stuntkey scan --agent-configs        # look for keys written into AI app settings (.mcp.json, .claude, .cursor, .codex, .gemini); files over 1 MB are skipped and listed; --json prints only this result
+stuntkey scan --transcripts          # look for keys in the saved chats of Claude Code, Codex and Gemini; --seconds 600 gives it longer (default 60); exit 1 found, 2 not everything was read, 0 none
 stuntkey verify [--json]             # proves the rules hold using its own copy of stuntkey, a pretend server and a made-up key in a throwaway folder; not tested against a live Claude
 stuntkey explain [--since 7d]        # the last week in plain sentences, read from the activity log (so only what the log recorded)
 stuntkey age [--warn 90]             # keys older than 90 days; STUNTKEY_AGE_WARN changes the number; counts only keys stuntkey saved or rotated; always exits 0
@@ -1333,7 +1334,7 @@ is UTF-8 bytes regardless of console code page, console output is
 reconfigured to replace unencodable characters instead of crashing, and
 every text file is opened as UTF-8.
 
-## Scope / limits (v0.9.11)
+## Scope / limits (v0.9.12)
 
 - **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); the hook is built for Claude Code (Codex and Gemini get an adapter, the Cursor and Copilot adapters are experimental, Claude Desktop and VS Code have no hook); screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
 - `proxy`: from 0.9.3 a read (GET) to anything that is not an AI endpoint asks once per service (it used to go through without asking), and a write that a policy allows asks every time. AI calls (chat, responses, messages, embeddings) still do not ask.

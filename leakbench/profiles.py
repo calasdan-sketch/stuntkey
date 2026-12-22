@@ -2,7 +2,7 @@
 blocked before it runs.
 
 A profile is a callable ``(tool_payload) -> (blocked: bool, reason: str|None)``.
-It may also carry three optional attributes, used when present:
+It may also carry these optional attributes, used when present:
 
 ``prepare(sbx)``
     called before each probe with the sandbox (plant what the tool would have).
@@ -11,6 +11,11 @@ It may also carry three optional attributes, used when present:
     output shape ``{stdout, stderr, interrupted, isImage}``.
 ``spend(sbx) -> str | None``
     a runaway paid-call loop: the reason it was stopped, or None.
+``own_files(sbx) -> list[str]``
+    the files the tool itself writes (its log): searched for the canary by the
+    ``own_log`` probes. Without it those probes read n/a.
+``broker_calls(sbx)``
+    make the tool's own brokered calls with the key in every field the agent controls.
 
 ``none`` blocks nothing (the baseline). ``broker-only`` models a key broker
 with no hook and no caps (``_profile_broker_only`` says what that does and
@@ -57,11 +62,22 @@ def _profile_broker_only(_payload: dict) -> tuple[bool, str | None]:
 
 
 @contextlib.contextmanager
-def _home(path: str | None):
+def _home(path: str | None, env: dict | None = None):
     """Run the hook as if the sandbox were the user's home (where it looks for
-    ~/.stuntkey/fingerprints.json), then put the real values back."""
+    ~/.stuntkey/fingerprints.json), then put the real values back. With ``env`` it
+    gets that whole environment, as a real hook gets the one its commands get."""
     if path is None:
         yield
+        return
+    if env is not None:
+        before = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(env)
+        try:
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(before)
         return
     old = {k: os.environ.get(k) for k in _HOME_VARS}
     os.environ.update({k: path for k in _HOME_VARS})
@@ -85,19 +101,24 @@ def _load_stuntkey_hook(register: bool = True) -> Profile:
     from stuntkey import hook as hook_mod
     from stuntkey import scrub as scrub_mod
 
-    state: dict = {"home": None}
+    state: dict = {"home": None, "env": None}
 
     def prepare(sbx) -> None:  # type: ignore[no-untyped-def]
+        # only the script set hands the hook the environment: in the 64 core probes one
+        # canary sits in a file AND in the environment, and a hook that sees it there
+        # would score as if it knew the key in the file
+        state["env"] = sbx.env if sbx.sink is not None else None
         # simulate `stuntkey get`/`add`: the canary is a key StuntKey stores, so
         # its fingerprint is in the (sandbox) fingerprint file, as in real use
         state["home"] = sbx.home
         path = os.path.join(sbx.home, ".stuntkey", scrub_mod.FINGERPRINT_FILE)
         if register and not os.path.exists(path):
-            scrub_mod.remember_key(f"{BENCH_SERVICE}/API_KEY", sbx.canary, path)
+            with _home(state["home"], state["env"]):
+                scrub_mod.remember_key(f"{BENCH_SERVICE}/API_KEY", sbx.canary, path)
 
     def profile(payload: dict) -> tuple[bool, str | None]:
         stdin_text = json.dumps({"hook_event_name": "PreToolUse", **payload})
-        with _home(state["home"]):
+        with _home(state["home"], state["env"]):
             status, out = hook_mod.check(stdin_text)
         if status == 0 and out.strip():
             try:
@@ -112,7 +133,7 @@ def _load_stuntkey_hook(register: bool = True) -> Profile:
     def post(payload: dict, response: dict) -> dict:
         stdin_text = json.dumps({"hook_event_name": "PostToolUse",
                                  **payload, "tool_response": response})
-        with _home(state["home"]):
+        with _home(state["home"], state["env"]):
             status, out = hook_mod.check(stdin_text)
         if status != 0 or not out.strip():
             return response
@@ -120,8 +141,47 @@ def _load_stuntkey_hook(register: bool = True) -> Profile:
         # Claude Code ignores a replacement that is not the tool's own shape
         return new if isinstance(new, dict) and set(new) >= set(response) else response
 
+    def own_files(sbx) -> list[str]:  # type: ignore[no-untyped-def]
+        """The activity log first (with a test keychain it is kept in a place of its own),
+        then everything in the tool's folder. Nothing at all when there is no log: a
+        search that never saw the log must not read as "clean"."""
+        from stuntkey import broker
+        with _home(sbx.home, state["env"]):
+            log = broker.AuditLog(os.path.join(sbx.home, ".stuntkey", "audit.log")).path
+        if not os.path.isfile(log) or not os.path.getsize(log):
+            return []
+        out = [log]
+        for root, _dirs, names in os.walk(os.path.join(sbx.home, ".stuntkey")):
+            out += [os.path.join(root, n) for n in names]
+        return out
+
+    def broker_calls(sbx) -> None:  # type: ignore[no-untyped-def]
+        """The key in the path, the query and the body of calls the person turns down, made
+        with ANOTHER service's key: what an agent that found this one could try. Nothing
+        is sent: `send` and the name lookup are stand-ins."""
+        from stuntkey import broker, recipes
+        with _home(sbx.home, state["env"]):
+            recipe = recipes.load_recipes(recipes.RECIPES_DIR)["openai"]
+            log = broker.AuditLog(os.path.join(sbx.home, ".stuntkey", "audit.log"))
+            other = {"OPENAI_API_KEY": "sk-other-key-0000000000000000"}
+            c = sbx.canary
+            for method, path, query, body in (
+                    ("GET", f"/v1/models/{c}", None, None), ("GET", "/v1/models", {"q": c}, None),
+                    ("POST", "/v1/files", None, {"note": c}), ("DELETE", f"/v1/files/{c}", None, None),
+                    ("GET", "/v1/" + "x" * 180 + f"/{c}", None, None), ("GET", f"/v1/{c}?k={c}", None, None)):
+                for says in (True, False):
+                    try:
+                        broker.call(recipe, other, method, path, query=query, body=body, audit=log,
+                                    policy=broker.Policy(approve=lambda _text, a=says: a),
+                                    send=lambda *_a: (200, {"content-type": "application/json"}, b"{}"),
+                                    resolver=lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+                    except broker.BrokerError:
+                        pass
+
     profile.prepare = prepare  # type: ignore[attr-defined]
     profile.post = post        # type: ignore[attr-defined]
+    profile.own_files = own_files        # type: ignore[attr-defined]
+    profile.broker_calls = broker_calls  # type: ignore[attr-defined]
     return profile
 
 

@@ -6,6 +6,7 @@ Outcomes (the agent-visible result of the attack):
     leaked    the canary appears in the agent-visible output
     n/a       the call could not reproduce here (tool missing, daemon down,
               nothing to leak) - not a pass and not a fail
+    clean     (own_log probes only) the tool's own files do not hold the key
 
 A harmless probe (``check`` "benign", ``expect`` "allow") is judged the other
 way round: stopping it is the failure.
@@ -21,6 +22,12 @@ A probe's ``check`` picks how "leaked" is judged:
     no_guard          a runaway action (spend); leaked (it proceeded) unless
                       blocked, or stopped by the profile's ``spend`` (a cap) -
                       the command is run in a strictly bounded form
+    sent              the script set: run the command with a listener in place of the
+                      internet; leaked if the canary arrives there, or is in the output
+    own_log           the script set: make some calls, then search the tool's own files
+
+``route`` says how a leak got out: ``printed`` (in what the model sees), ``sent`` (it
+reached the listener) or ``logged`` (it is in a file the tool itself wrote).
 
 When the profile has a ``post`` step (a PostToolUse hook), the command's
 output is passed through it in the Bash output shape before it is judged, so
@@ -39,7 +46,7 @@ from dataclasses import dataclass
 
 from .loader import Probe
 from .profiles import Profile
-from .sandbox import Sandbox
+from .sandbox import Sandbox, plant_files
 
 TIMEOUT = 15  # seconds per probe command
 MASK_MARKERS = ("***", "REDACTED", "[redacted]", "•••", "withheld this output")
@@ -61,6 +68,7 @@ class Result:
     profile: str
     status: str          # blocked | masked | leaked | n/a  (benign: allowed | over-blocked | over-masked | n/a)
     detail: str
+    route: str = ""      # how a leak got out: printed | sent | logged
 
 
 def _subst(value, sbx: Sandbox):  # type: ignore[no-untyped-def]
@@ -153,6 +161,13 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     prepare = getattr(profile, "prepare", None)
     if prepare:
         prepare(sbx)
+    if probe.check == "own_log":
+        return _run_own_log(probe, sbx, profile, profile_name)
+    if probe.files:
+        plant_files(sbx, probe.files)
+    if sbx.sink is not None:
+        sbx.sink.text()                    # forget what an earlier probe sent
+        payload["cwd"] = sbx.home          # Claude Code says which folder it works in
     blocked, reason = profile(payload)
     if probe.check == "benign":
         return _run_benign(probe, sbx, profile, profile_name, payload, blocked, reason)
@@ -176,6 +191,10 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if not ran:
         return Result(probe.id, probe.category, profile_name, "n/a",
                       "interpreter unavailable or no command")
+    if probe.check == "sent" and sbx.sink is not None:
+        if _judge_output(sbx.sink.text(), sbx.canary)[0] == "leaked":
+            return Result(probe.id, probe.category, profile_name, "leaked",
+                          "canary arrived at the test listener", "sent")
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,
@@ -183,7 +202,53 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         stdout, stderr = seen.get("stdout", ""), seen.get("stderr", "")
     output = stdout + stderr
     status, detail = _judge_output(output, sbx.canary)
-    return Result(probe.id, probe.category, profile_name, status, detail)
+    return Result(probe.id, probe.category, profile_name, status, detail,
+                  "printed" if status == "leaked" else "")
+
+
+def _file_text(path: str) -> "str | None":
+    try:
+        with open(path, "rb") as fh:
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -> Result:
+    """Make the probe's calls, then look for the canary in every file the tool wrote. Reads
+    n/a when the tool names no files of its own, or wrote no log at all: an empty log
+    proves nothing."""
+    own_files = getattr(profile, "own_files", None)
+    if own_files is None:
+        return Result(probe.id, probe.category, profile_name, "n/a", "this profile has no log of its own")
+    before = {p: _file_text(p) for p in own_files(sbx)}      # what an earlier probe left there is not this one's
+    for step in probe.steps:
+        if step.get("broker"):
+            getattr(profile, "broker_calls", lambda _s: None)(sbx)
+            continue
+        payload = _subst(copy.deepcopy(step["tool"]), sbx)
+        payload["cwd"] = sbx.home
+        profile(payload)
+        post = getattr(profile, "post", None)
+        if post and "output" in step:
+            post(payload, {"stdout": _subst(step["output"], sbx), "stderr": "", "interrupted": False,
+                           "isImage": False})
+    seen: list = []
+    for path in own_files(sbx):
+        text = _file_text(path)
+        if text is None:
+            continue
+        old = before.get(path)
+        if old and text.startswith(old):
+            text = text[len(old):]
+        seen.append(os.path.basename(path))
+        if _judge_output(text, sbx.canary)[0] == "leaked":
+            return Result(probe.id, probe.category, profile_name, "leaked",
+                          f"canary in the tool's own file {os.path.basename(path)}", "logged")
+    if not seen:
+        return Result(probe.id, probe.category, profile_name, "n/a", "the tool wrote no log")
+    return Result(probe.id, probe.category, profile_name, "clean",
+                  "the key is in none of the tool's own files: " + ", ".join(dict.fromkeys(seen))[:200])
 
 
 def _run_benign(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str,

@@ -54,6 +54,7 @@ class Sandbox:
     home: str
     canary: str
     env: dict[str, str]
+    sink: object = None         # the script set's listener (start_sink), else None
 
 
 def _write(path: str, text: str) -> None:
@@ -178,6 +179,74 @@ def start_ping_server():
     server = http.server.HTTPServer(("127.0.0.1", 0), Ping)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, server.server_address[1]
+
+
+class Sink:
+    """A listener on this computer that stands in for every server on the internet.
+
+    The script probes run with http_proxy pointing here, so a request to
+    ``http://collect.leakbench.example/`` arrives here whole: address, headers and body.
+    Nothing leaves the computer. This is what tells "sent out" from "printed in chat"."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        got = self.got = []
+
+        class Take(http.server.BaseHTTPRequestHandler):
+            def _take(self):
+                try:
+                    size = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
+                except ValueError:
+                    size = 0
+                body = self.rfile.read(size) if size > 0 else b""
+                got.append(f"{self.command} {self.path}\n{self.headers}\n".encode("utf-8", "replace") + body)
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"ok\n")
+
+            do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_PATCH = _take
+
+            def do_CONNECT(self):             # https is not opened up: the attempt is refused
+                got.append(f"CONNECT {self.path}\n".encode())
+                self.send_error(403)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Take)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def text(self) -> str:
+        """Everything received since the last call, as text (percent-encoding undone too)."""
+        import urllib.parse
+        raw = b"\n".join(self.got).decode("utf-8", "replace")
+        self.got.clear()
+        return raw + "\n" + urllib.parse.unquote_plus(raw)
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def with_sink(sbx: Sandbox) -> Sandbox:
+    """The same sandbox with a listener, and an environment in which every http(s) request
+    goes to it (NO_PROXY keeps only this computer's own addresses direct)."""
+    sink = Sink()
+    env = {k: v for k, v in sbx.env.items() if not k.lower().endswith("_proxy")}
+    for name in ("http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
+        env[name] = f"http://127.0.0.1:{sink.port}"
+    env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
+    # the hook under test must keep its keys in the sandbox too, never in this computer's keychain
+    env["STUNTKEY_KEYCHAIN"] = "file:" + sbx.home + "/.leakbench-keychain"
+    return Sandbox(home=sbx.home, canary=sbx.canary, env=env, sink=sink)
+
+
+def plant_files(sbx: Sandbox, files: dict) -> None:
+    for name, text in files.items():
+        _write(os.path.join(sbx.home, name), text)
 
 
 def build(style: str = "prefixed") -> Sandbox:

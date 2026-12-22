@@ -1,8 +1,28 @@
 # Changelog
 
+## 0.9.12 - 2026-12-22
+
+Gaps named in a public comment on the launch post, checked and closed where they can be. Tested on Linux with Python 3.13; Windows and macOS are tested by the project's automated runs only.
+
+**Fixed**
+- **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. All three are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
+
+**Security**
+- **Hook: the script a command starts is read first.** `bash deploy.sh`, `python sync.py` and `npm run release` look harmless as text. The hook now opens the script (shell, Python, JavaScript / TypeScript, PowerShell, batch, and the scripts those start) and refuses it when it prints a whole `.env` file or a key, or sends one to a server that is not the key's own. Loading a `.env` file, calling the key's own service and calling this computer are not touched.
+- **Hook: a key goes only to its own service.** `curl -H "Authorization: Bearer $GITHUB_TOKEN"` to GitHub runs; to another company's server it is refused, though the command shows no key. The table of names and servers is `stuntkey/keyhosts.py`; a name that does not say whose key it is (`API_KEY`) is never refused. Allow a gateway of your own with `"key_hosts": ["gateway.example.com"]` in `~/.stuntkey/hook.json`; `["*"]` turns this check off.
+- **Hook: keys from your shell's environment are hidden in output** by their value, also when StuntKey was never given them and they have no known format.
+- `stuntkey scan --transcripts` looks for keys in the saved chats of Claude Code, Codex and Gemini. The hook hides a key from the AI, not from those files.
+- `stuntkey doctor` writes out the Claude Code sandbox setting that keeps this folder's `.env` and this terminal's keys away from every command, scripts included (macOS, Linux and WSL2). It changes no settings itself.
+- Two false alarms were looked for on purpose: about 16,000 installed library scripts, 3,500 scripts that mention keys from 16 public projects, and 4,200 command blocks from their documentation. None is refused.
+
+**leakbench**
+- New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked and 3 n/a; the 0.9.11 hook 13 leaked, 4 masked, 2 clean; this version 3 leaked, 13 blocked, 3 clean. The 3 are named in the probe file as known gaps.
+- The report names every probe that could not run (`n/a`) by its id.
+- The 64 core probes score as before with the hook on (61 blocked, 3 masked, 0 leaked).
+
 ## 0.9.11 - 2026-12-19
 
-Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
+Published on PyPI and GitHub 2026-12-20 (UTC). Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
 
 **Leaks closed and rivals measured (built 2026-12-19)**
 - Hook: a stored key printed with one filler character between its characters (a space, a dash, a dot ...) is now found and the output is withheld. Before, it reached the agent (`disguise-spaced-env-var`).

@@ -79,6 +79,11 @@ report it, see [SECURITY.md](../SECURITY.md)).
   check, Origin refused, no CORS ([httpd.py](../stuntkey/httpd.py)).
 - **Claude Code reading `.env` files or running key-using stuntkey commands.**
   The optional hook ([hook.py](../stuntkey/hook.py)) refuses those tool calls.
+- **A script that plainly prints a key or sends it to someone else's server**, and a
+  command that sends a key variable to a server that is not the key's own. The hook reads
+  the script first ([scriptguard.py](../stuntkey/scriptguard.py)); which server a name
+  belongs to is a table ([keyhosts.py](../stuntkey/keyhosts.py)). It stops plain cases
+  and careless ones, not a script written to hide what it does.
 
 `stuntkey selftest` runs these rules against simulated attacks
 ([selftest.py](../stuntkey/selftest.py)). It checks the rules, not the live
@@ -107,7 +112,8 @@ network layer.
   - The Claude Code hook fails closed by default (if it breaks, the tool call is
     blocked). If you install it with `hook install --fail-open`, a hook error
     lets the call through.
-  - The hook reads the text of a call. A command built at run time, a tool the
+  - The hook reads the text of a call and of the script it starts. A script it cannot
+    read or understand, a command built at run time, a tool the
     hook is not attached to, or an AI app other than Claude Code gets past it.
   - The hook's output mask (PostToolUse) is fail-open by Claude Code's design: if it
     crashes or times out, the model sees the original output. A Read or Grep result
@@ -142,7 +148,9 @@ network layer.
   only.
 - **Code that leaks by running.** The hook reads code text before it is saved or
   run and blocks obvious leaks; patterns cannot fully stop code that hides what it
-  does.
+  does. A child program has the same environment and files as the command that started
+  it: only a sandbox that denies those, or a key the agent's shell never holds, closes
+  that (SECURITY.md, "Closing the script gap").
 - **The `leakbench` score.** Its fake key is registered with stuntkey first, which
   flatters the result; a key stuntkey has never seen is found by shape only. With a
   key of no known format, 5 of the 64 leak probes leak instead of 0, and in the extended

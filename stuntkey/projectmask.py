@@ -61,3 +61,44 @@ def values(cwd: str, templates=frozenset()) -> list[str]:
                     NAME_RE.search(var) or URL_RE.search(value)):
                 out.append(value)
     return out
+
+
+# ---- the keys in this program's own environment ------------------------------------
+#
+# Claude Code starts the hook with the same environment it gives the commands it runs
+# (documented: "a hook process inherits the parent environment"). So a key exported in
+# the person's shell is here too, and a script that prints it can be masked by VALUE,
+# whatever the key looks like and even when stuntkey was never given it.
+#
+# Stricter than the .env rule above, because an environment is full of ordinary words:
+# the name must END like a key's name (GIT_AUTHOR_NAME and SSH_AUTH_SOCK do not), and the
+# value must look made by a machine, not a path, an address or a word.
+ENV_NAME_RE = re.compile(
+    r"(?:\A|_)(?:API_?KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|KEY|TOKEN|PAT|SECRET|PASSWORD|PASSWD|PASS|"
+    r"CREDENTIALS?|DSN)(?:_\d+)?\Z", re.I)
+ENV_NOT_RE = re.compile(r"PUBLIC|PUBLISHABLE|\AGPG_KEY\Z|\ASTUNTKEY_", re.I)
+ENV_VALUE_MIN = 12
+ENV_VALUES_MAX = 64
+
+
+def _looks_made(value: str) -> bool:
+    """Random-looking text, not a path, a plain address, a number, a word or a sentence."""
+    if re.search(r"\s", value) or re.match(r"[/~.]|[A-Za-z]:[\\/]", value) or PLAIN_URL_RE.match(value):
+        return False
+    if URL_RE.search(value):
+        return True
+    kinds = sum(bool(re.search(p, value)) for p in (r"[a-z]", r"[A-Z]", r"\d"))
+    return kinds >= 2 and len(set(value)) >= 8
+
+
+def env_values(environ=None) -> list[str]:
+    """The key values in the environment, for the output mask. Never written anywhere."""
+    env = os.environ if environ is None else environ
+    out: list[str] = []
+    for var, value in env.items():
+        if len(out) >= ENV_VALUES_MAX:
+            break
+        if (ENV_VALUE_MIN <= len(value) <= 8192 and value not in out
+                and ENV_NAME_RE.search(var) and not ENV_NOT_RE.search(var) and _looks_made(value)):
+            out.append(value)
+    return out

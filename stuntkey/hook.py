@@ -1790,6 +1790,25 @@ def decide_endless_loop(payload) -> "_Reason | None":
     return None
 
 
+def decide_script(payload) -> "_Reason | None":
+    """None, or the reason (scriptguard) for a command that would print a key or send it to
+    a server that is not its own, by itself or through a script it starts."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in SHELL_TOOLS:
+        return None
+    cwd = None
+    for text in touched_text(payload):
+        if len(text) > MAX_COMMAND:
+            continue
+        _tick()
+        from . import scriptguard
+        if cwd is None:
+            cwd = _payload_cwd(payload)
+        why = scriptguard.check(text, cwd, find_env_files, powershell=payload.get("tool_name") == "PowerShell")
+        if why:
+            return _Reason(str(why))
+    return None
+
+
 def decide_store_access(payload) -> str | None:
     """None, or what a shell command would do to stuntkey's store by a path
     that does not spell its name: `~` or `$HOME` and `..` worked out, symlinks
@@ -2368,8 +2387,7 @@ def decide_outbound_key(payload) -> str | None:
 # something over the network. decide_outbound_key above knows only the keys the person
 # stored; this one needs no stored key, so it also catches a key the agent found or was
 # handed. Narrow on purpose: shell commands that name a network sender, and MCP tool calls.
-_SENDER_RE = _rx(r"(?<![\w-])(?:curl|wget|http|https|xh|nc|ncat|netcat|socat|scp|sftp|ftp|"
-                 r"Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?![\w-])", re.I, hint=None)
+_SENDER_RE = hooksec.SENDER_RE
 WRITTEN_OUT_REASON = (
     "stuntkey blocked this because a key is written out in the call (it has a vendor's key "
     "format) and the call sends it over the network. A key typed into a command has already "
@@ -2785,7 +2803,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
                 or decide_mcp_paths(payload) or decide_secret_read(payload)
                 or decide_grep_probe(payload) or decide_outbound_key(payload)
                 or decide_written_out_key(payload)
-                or decide_git_guard(payload) or decide_endless_loop(payload))
+                or decide_git_guard(payload) or decide_endless_loop(payload)
+                or decide_script(payload))
         if what:
             return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
         return 0, ""
@@ -2913,8 +2932,8 @@ def _mask_text(value: str, prints, secrets, deadline: float):
     return new, n
 
 
-# The secret-looking values of the project's own keys files (projectmask.py),
-# for the one tool call being checked. Set by post_check, read by _mask_text.
+# The secret-looking values of the project's own keys files and of this program's own
+# environment (projectmask.py), for the one tool call being checked. Set by post_check, read by _mask_text.
 _PROJECT_VALUES: list = []
 # Their forms (scrub.forms), built ONCE per tool call. Not a scrub.Scrubber per text: its
 # constructor builds every prefix of every form (for streaming), which grows with the square of a
@@ -2927,12 +2946,12 @@ def _load_project_values(payload) -> None:
     _PROJECT_VALUES[:] = []
     _PROJECT_FORMS[:] = []
     try:
+        from . import projectmask, scrub as scrub_mod
         cwd = payload.get("cwd")
-        if isinstance(cwd, str) and cwd:
-            from . import projectmask, scrub as scrub_mod
-            _PROJECT_VALUES[:] = projectmask.values(cwd, TEMPLATE_SUFFIXES)
-            found = {f for v in _PROJECT_VALUES for f in scrub_mod.forms(v)}
-            _PROJECT_FORMS[:] = sorted(found, key=len, reverse=True)
+        found = projectmask.values(cwd, TEMPLATE_SUFFIXES) if isinstance(cwd, str) and cwd else []
+        found += [v for v in projectmask.env_values() if v not in found]
+        _PROJECT_VALUES[:] = found
+        _PROJECT_FORMS[:] = sorted({f for v in found for f in scrub_mod.forms(v)}, key=len, reverse=True)
     except Exception:                          # noqa: BLE001
         _PROJECT_VALUES[:] = []
         _PROJECT_FORMS[:] = []
