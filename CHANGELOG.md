@@ -24,7 +24,7 @@ Gaps named in a public comment on the launch post, checked and closed where they
 - Script reading, the rest of the third review. Ordinary scripts that were refused and now run:
   - A value that is one of two keys (`${A:-$B}`, `a or b`, `x ? a : b`, one key on each way through an `if`) is refused only when neither may go to that server.
   - A program started with its own value for a key's variable (`X=test python t.py`, `export X=dummy`, `unset X`, `env -u X`, `subprocess.run(env=...)`) is read as not holding the key. The same for tests that set the variable themselves (`monkeypatch.setenv`, `patch.dict`, `vi.stubEnv`, `Object.assign`).
-  - `case` inside a substitution, `mapfile`, `let`, `sort -uo`, a Python message behind `if not token`, and an Anthropic key sent to api.z.ai.
+  - `case` inside a substitution, `mapfile`, `let`, `getopts`, `sort -uo`, a Python message behind `if not token`, and an Anthropic key sent to api.z.ai.
   - PowerShell: a keys file read inside a block or in front of a pipe, `IsNullOrEmpty`, and `try`/`catch` on one line. These have no sample script in the tests yet.
 - Script reading, leaks that were missed and are now refused: in Python a loop or comprehension over every value of the environment or of a keys file, `add_header` followed by `urlopen`, and a variable of the module that is filled further down; in JavaScript loops over the environment, `config.token`, `let key;` filled inside an `if`, and `headers.set`; in shell `mapfile` from a keys file, the command of a `trap`, and a variable set in a sourced script.
 - A refusal for a command that a script starts (`subprocess.run`, `execSync`, `bash -c`) names the line of the script, not line 1.

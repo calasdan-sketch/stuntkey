@@ -249,6 +249,7 @@ class WhatAShellNameHolds(Case):
 
     def test_names_that_get_another_value(self):
         for text, name in (('let "SECRET_KEY = 5 * 3"', "SECRET_KEY"), ("let API_TOKEN++", "API_TOKEN"),
+                           ('while getopts "t:" API_KEY; do :; done', "API_KEY"),
                            ("mapfile -t DB_PASSWORD < names.txt", "DB_PASSWORD"),
                            ("readarray -n 3 -t API_KEY < names.txt", "API_KEY")):
             with self.subTest(text):

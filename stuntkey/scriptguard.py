@@ -369,6 +369,9 @@ class Walk:
         if block.kind == "{" and not block.function:
             return cwd
         if what == "open":
+            asks = shelltext.strip_wrappers(script.cmds[block.start].words) if block.kind == "loop" else []
+            if len(asks) > 2 and asks[0].plain == "getopts":
+                v.forget(asks[2].plain)                # `while getopts "t:" X`: asked at least once, so X is set after it
             frame = _Frame(block, v.state(), cwd, v.local, v.lines_of)
             frames.append(frame)
             if block.function:
