@@ -44,7 +44,7 @@ _KEEP_INPUT = frozenset({"b64encode", "urlsafe_b64encode", "hexlify", "quote", "
                          "deepcopy", "copy"})
 # of a dictionary these give the names only
 _ONLY_NAMES = frozenset({"list", "join", "tuple", "set", "sorted"})
-_PUTS = frozenset({"append", "add", "extend", "insert", "setdefault", "update"})
+_PUTS = frozenset({"append", "add", "extend", "insert", "setdefault", "update", "add_header", "add_unredirected_header"})
 _LEAVES = (ast.Return, ast.Raise, ast.Continue, ast.Break)
 # a name in a dictionary that a key is kept under
 _KEY_ENTRY_RE = _rx(r"auth|token|key|secret|passw|credential", re.I)
@@ -82,7 +82,7 @@ _LOADS_ENV_RE = _rx(r"\bdotenv|['\"/]\.env\b")
 
 class _State:
     """What the names of a program stand for at one point of it."""
-    __slots__ = ("text", "holds", "entries", "client", "host")
+    __slots__ = ("text", "holds", "entries", "client", "host", "given")
 
     def __init__(self):
         self.text: dict = {}           # name -> literal string (ends in _CUT when more is added to it)
@@ -90,6 +90,7 @@ class _State:
         self.entries: dict = {}        # name of a dictionary -> {entry: its secrets}, or None: not known
         self.client: dict = {}         # name of a session or client -> what goes along with its requests
         self.host: dict = {}           # name of a socket or connection -> its server
+        self.given: dict = {}          # name of a dictionary -> the entries the program put its own value in
 
     def copy(self) -> "_State":
         new = _State()
@@ -102,7 +103,7 @@ class _State:
         if name in self.client:                # what was set on the headers of an earlier `s`
             for slot in [n for n in self.entries if n.startswith(name + ".")]:
                 del self.entries[slot]
-        for part in (self.text, self.entries, self.client, self.host):
+        for part in (self.text, self.entries, self.client, self.host, self.given):
             part.pop(name, None)
 
     @staticmethod
@@ -120,6 +121,8 @@ class _State:
                     getattr(new, part)[name] = said[0]
                 elif part == "entries":
                     new.entries[name] = None
+        for name in {n for s in states for n in s.given}:
+            new.given[name] = frozenset.intersection(*(s.given.get(name, frozenset()) for s in states))
         return new
 
 
@@ -131,6 +134,7 @@ class _Python(ast.NodeVisitor):
         self.loads_env = False
         self.known: dict = {}          # what secrets() found in a part of the tree, until a name changes
         self.masked: set = set()       # inside a loop: the names it masked entry by entry (`safe[k] = "***"`)
+        self.names_of: dict = {}       # inside a loop over the environment's names: its variable -> what each stands in
 
     # ---- what an expression is
 
@@ -154,6 +158,8 @@ class _Python(ast.NodeVisitor):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left = self.start(node.left)
             return left if left.endswith(_CUT) or len(left) > rules.TEXT_MAX else left + self.start(node.right)
+        if isinstance(node, ast.Call) and node.args and _dotted(node.func).rsplit(".", 1)[-1] == "Request":
+            return self.start(node.args[0])              # urllib's Request(url): the address it was made with
         return _CUT
 
     def literal(self, node) -> str:
@@ -213,10 +219,13 @@ class _Python(ast.NodeVisitor):
                 if entries is not None:                  # two dictionaries: the right one's entries count
                     return {x for held in entries.values() for x in held}
             return self.secrets(node.left) | self.secrets(node.right)
-        if isinstance(node, ast.BoolOp):
-            return self._all(node.values if isinstance(node.op, ast.Or) else node.values[-1:])
+        if isinstance(node, ast.BoolOp):                 # `a or b` is one of them, `a and b` is b
+            return rules.either([self.secrets(v) for v in node.values]) if isinstance(node.op, ast.Or) else \
+                self.secrets(node.values[-1])
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            return self._made_of(node)
         if isinstance(node, ast.IfExp):
-            out = self.secrets(node.body) | self.secrets(node.orelse)
+            out = rules.either([self.secrets(node.body), self.secrets(node.orelse)])
             # `"***" if "KEY" in name else value`: not all of them any more
             masked = isinstance(node.body, ast.Constant) or isinstance(node.orelse, ast.Constant)
             return out - {rules.ALL_VARS, rules.ENV_FILE} if masked else out
@@ -235,6 +244,37 @@ class _Python(ast.NodeVisitor):
         for n in nodes:
             out |= self.secrets(n)
         return out
+
+    def _made_of(self, node) -> set:
+        """What a comprehension is made of when it goes over every value of the environment, or
+        every line of a keys file, and keeps each one. Behind an `if` it is only some of them."""
+        before, known = self.now, self.known
+        self.now, self.known = before.copy(), {}
+        try:
+            for g in node.generators:
+                held = self.secrets(g.iter) & {rules.ALL_VARS, rules.ENV_FILE}
+                for n in ast.walk(g.target):
+                    if isinstance(n, ast.Name):
+                        self.now.forget(n.id)
+                value = self._each(g.target, g.iter, held)
+                if value is not None and not g.ifs:
+                    self.now.holds[value.id] = held
+            return self._all([node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt])
+        finally:
+            self.now, self.known = before, known
+
+    def _each(self, target, iterable, held: set):
+        """The name that holds each value of what a loop goes over: the second of a pair of name
+        and value, or the one name of a loop over lines or values. None: it holds the names only,
+        or nothing of it."""
+        if not held:
+            return None
+        if isinstance(target, ast.Name):
+            return None if self.is_dictionary(iterable) else target
+        if isinstance(target, ast.Tuple) and len(target.elts) == 2 and self._pairs(iterable) and \
+                isinstance(target.elts[1], ast.Name):
+            return target.elts[1]
+        return None
 
     def entries(self, node, depth: int = 0) -> dict | None:
         """{entry: its secrets} of a dictionary that is written out (or copied from one that is), else None."""
@@ -267,6 +307,30 @@ class _Python(ast.NodeVisitor):
                 return None if base is None else {**base, **{k.arg: self.secrets(k.value) for k in node.keywords}}
         return None
 
+    def _own_values(self, node, depth: int = 0) -> frozenset:
+        """The entries of a dictionary, as far as it is written out, that hold a value of the
+        program's own and not what the environment has under that name."""
+        if depth > 20:
+            return frozenset()
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.now.given.get(_place(node), frozenset())
+        out: set = set()
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if key is None:
+                    out |= self._own_values(value, depth + 1)
+                elif _fixed(key):
+                    (out.discard if self.secrets(value) else out.add)(_fixed(key))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            out = self._own_values(node.left, depth + 1) | self._own_values(node.right, depth + 1)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and not node.args:
+                return self._own_values(node.func.value, depth + 1)
+            if node.args:
+                out |= self._own_values(node.args[0], depth + 1)
+            out |= {k.arg for k in node.keywords if k.arg and not self.secrets(k.value)}
+        return frozenset(out)
+
     def is_dictionary(self, node) -> bool:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             return self.is_dictionary(node.left) and self.is_dictionary(node.right)
@@ -278,7 +342,7 @@ class _Python(ast.NodeVisitor):
 
     def _named(self, name: str) -> set:
         """The key in this variable of the environment, unless the program put its own value there."""
-        return {name} if rules.key_named(name) and name not in self.own else set()
+        return {name} if rules.key_named(name) and name not in self.own and self.walk.gets(name) else set()
 
     def _one(self, base, key) -> set:
         """One value out of something: the environment's `X_TOKEN`, a loaded file's `X_TOKEN`, cfg["token"]."""
@@ -286,6 +350,8 @@ class _Python(ast.NodeVisitor):
         entries = self.entries(base) if name else None
         if entries is not None:
             return entries.get(name, set())
+        if isinstance(key, ast.Name) and key.id in self.names_of:
+            return self.secrets(base) & self.names_of[key.id]      # each name in turn: every value
         return self._named(name) if name and self.secrets(base) & {rules.ALL_VARS, rules.ENV_FILE} else set()
 
     def _call_value(self, node) -> set:
@@ -293,6 +359,8 @@ class _Python(ast.NodeVisitor):
         last = f.rsplit(".", 1)[-1]
         args = [*node.args, *(k.value for k in node.keywords)]
         if last == "getenv" and node.args:
+            if isinstance(node.args[0], ast.Name) and node.args[0].id in self.names_of:
+                return self.names_of[node.args[0].id] & {rules.ALL_VARS}
             return self._named(self.literal(node.args[0]))
         if last == "dotenv_values":
             return {rules.ENV_FILE} if not node.args or self.names_env_file(node.args[0]) else set()
@@ -366,6 +434,7 @@ class _Python(ast.NodeVisitor):
             made.text[name] = text
             if self.is_dictionary(value):
                 made.entries[name] = self.entries(value)
+                made.given[name] = self._own_values(value)
             if self.host(value):
                 made.host[name] = self.host(value)
             client = self.client(value)
@@ -382,6 +451,9 @@ class _Python(ast.NodeVisitor):
         if not name:
             return
         self.walk.tick()                                 # a dictionary's entries are copied for each one put in
+        if entry and _dotted(target) == name:
+            was = self.now.given.get(name, frozenset())
+            self.now.given[name] = was - {entry} if held else was | {entry}
         parts = _dotted(target).split(".")
         if name in self.now.client and set(parts[1:]) & _CLIENT_PARTS:
             before = self.now.client[name]
@@ -420,6 +492,8 @@ class _Python(ast.NodeVisitor):
     def _take_out(self, target, key) -> None:
         """del cfg["token"], cfg.pop("token"), s.headers.clear()"""
         name, entry = _place(target), _fixed(key) if key is not None else "key"
+        if name and entry and key is not None and _dotted(target) == name:
+            self.now.given[name] = self.now.given.get(name, frozenset()) | {entry}
         if name and _dotted(target) == name and (key is None or (not entry and not isinstance(key, ast.Constant))):
             # cfg.clear(): nothing is in it any more. `del cfg[k]`, `cfg.pop(k)` with a name that is
             # worked out: which entry goes is not known, and taking entries out is how a copy is made safe.
@@ -496,11 +570,21 @@ class _Python(ast.NodeVisitor):
                 self._bind(t, None)
 
     def visit_With(self, node):
+        kept = 0
         for item in node.items:
-            self.visit(item.context_expr)
+            call = item.context_expr
+            self.visit(call)
             if item.optional_vars is not None:
-                self._bind(item.optional_vars, item.context_expr)
-        self._body(node.body)
+                self._bind(item.optional_vars, call)
+            # with redirect_stdout(buffer): what is printed in here goes there, not to the screen
+            kept += isinstance(call, ast.Call) and bool(call.args) and \
+                _dotted(call.func).rsplit(".", 1)[-1] == "redirect_stdout" and \
+                _dotted(call.args[0]) not in ("sys.stdout", "sys.stderr")
+        self.walk.silent += kept
+        try:
+            self._body(node.body)
+        finally:
+            self.walk.silent -= kept
 
     visit_AsyncWith = visit_With
 
@@ -510,12 +594,15 @@ class _Python(ast.NodeVisitor):
         for n in nodes:
             self.visit(n)
 
-    def _ways(self, bodies: list, also_before: bool) -> None:
-        """Each of these may be what happens; a way that ends in `return` is not seen after it."""
+    def _ways(self, bodies: list, also_before: bool, empty: str = "") -> None:
+        """Each of these may be what happens; a way that ends in `return` is not seen after it.
+        `empty`: a name that holds nothing on the first way (`if not token:`)."""
         before, ends = self.now, []
         for body in bodies:
             self.walk.tick()                             # each way copies what every name holds
             self.now = before.copy()
+            if empty and body is bodies[0] and self.now.holds.get(empty):
+                self.now.holds[empty] = set()
             self.known.clear()
             self._body(body)
             if not (body and isinstance(body[-1], _LEAVES)):
@@ -528,7 +615,25 @@ class _Python(ast.NodeVisitor):
 
     def visit_If(self, node):
         self.visit(node.test)
-        self._ways([node.body, node.orelse], False)
+        t = node.test
+        empty = isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Name)
+        self._ways([node.body, node.orelse], False, t.operand.id if empty else "")
+
+    def visit_Module(self, node):
+        """Top to bottom; then once more each function that reads a name of the module which only
+        got its value further down (`def main(): ...` above the line that fills `TOKEN`)."""
+        self._body(node.body)
+        bound: set = set()
+        again: list = []
+        for n in reversed(node.body):
+            self.walk.tick()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if bound and any(isinstance(x, ast.Name) and x.id in bound for x in ast.walk(n)):
+                    again.append(n)
+            else:
+                bound |= {x.id for x in ast.walk(n) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        for n in reversed(again):
+            self.visit(n)
 
     def visit_While(self, node):
         self.visit(node.test)
@@ -566,30 +671,37 @@ class _Python(ast.NodeVisitor):
     def visit_For(self, node):
         self.walk.tick()
         self.visit(node.iter)
-        held = self.secrets(node.iter)
+        # each line of a keys file, printed as it is, is the file printed, and each value of the
+        # environment is all of it; the names in a dictionary are not, until each one is looked up
+        held = self.secrets(node.iter) & {rules.ALL_VARS, rules.ENV_FILE}
+        names = self._names_from(node.iter) if isinstance(node.target, ast.Name) else set()
+        key = node.target.id if names else ""
         self._bind(node.target, None)
-        value = None
-        if isinstance(node.target, ast.Name):
-            # each line of a .env file, printed as it is, is the file printed; the names in a dictionary are not
-            each = set() if self.is_dictionary(node.iter) else held & {rules.ENV_FILE}
-            self.now.holds[node.target.id] = each
-            if each:
-                value, held = node.target, each          # a line shown behind an `if` is some of the file (below)
-        elif isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2 and \
-                held & {rules.ALL_VARS, rules.ENV_FILE} and self._pairs(node.iter):
-            value = node.target.elts[1]                  # for name, value in os.environ.items()
+        value = self._each(node.target, node.iter, held)
         before = self.now.copy()
-        if isinstance(value, ast.Name):
+        if value is not None:
             self.now.holds[value.id] = held
         outer, self.masked = self.masked, set()
+        hidden = self.names_of.pop(key, None)            # a loop around this one with the same variable
+        if key:
+            self.names_of[key] = names
         for n in [*node.body, *node.orelse]:
-            some = isinstance(value, ast.Name) and isinstance(n, ast.If) and self.now.holds.get(value.id)
-            if some:                                     # only when each one is shown: behind an `if` it is some
+            # only when each one is shown: behind an `if` it is some of them
+            asks = isinstance(n, ast.If)
+            some = asks and value is not None and self.now.holds.get(value.id)
+            each = self.names_of.pop(key, None) if asks else None
+            if some:
                 self.now.holds[value.id] = set()
             self.known.clear()
             self.visit(n)
-            if some and not isinstance(n.body[-1], _LEAVES):
-                self.now.holds[value.id] = self.now.holds.get(value.id) or some
+            if asks and not isinstance(n.body[-1], _LEAVES):
+                if some:
+                    self.now.holds[value.id] = self.now.holds.get(value.id) or some
+                if each:
+                    self.names_of[key] = each
+        self.names_of.pop(key, None)
+        if hidden is not None:
+            self.names_of[key] = hidden
         self.now = _State.joined([before, self.now])
         for name in self.masked:                         # masked entry by entry in the loop: after it, all of it is
             self.now.holds[name] = set()
@@ -599,6 +711,15 @@ class _Python(ast.NodeVisitor):
         self.known.clear()
 
     visit_AsyncFor = visit_For
+
+    def _names_from(self, node) -> set:
+        """What a loop over NAMES goes through, when that is the environment or a loaded keys file
+        (perhaps put in order first): looking each name up in it gives every value."""
+        while isinstance(node, ast.Call) and node.args and _dotted(node.func) in ("sorted", "list", "tuple", "set", "reversed"):
+            node = node.args[0]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "keys":
+            node = node.func.value
+        return self.secrets(node) & {rules.ALL_VARS, rules.ENV_FILE} if self.is_dictionary(node) else set()
 
     def _pairs(self, node) -> bool:
         while isinstance(node, ast.Call) and _dotted(node.func) in ("sorted", "list", "tuple", "reversed") and node.args:
@@ -624,7 +745,36 @@ class _Python(ast.NodeVisitor):
             self.now = _State.joined([before, mine])
         self.known.clear()
 
+    def _own_setting(self, node) -> None:
+        """A test gives the environment values of its own (monkeypatch.setenv, patch.dict, an
+        update with a dictionary that is written out): from here on those names hold them."""
+        f = _dotted(node.func)
+        last, args = f.rsplit(".", 1)[-1], node.args
+        dicts, words, names = [], [], []
+
+        def environment(n) -> bool:
+            return _dotted(n) in ("os.environ", "environ") or _fixed(n) == "os.environ"
+
+        if last in ("setenv", "delenv") and args:
+            if last == "delenv" or (len(args) > 1 and not self.secrets(args[1])):
+                names.append(self.literal(args[0]))
+        elif last == "setitem" and len(args) == 3 and environment(args[0]) and not self.secrets(args[2]):
+            names.append(self.literal(args[1]))
+        elif last == "update" and isinstance(node.func, ast.Attribute) and environment(node.func.value):
+            dicts, words = args[:1], node.keywords
+        elif f.endswith("patch.dict") and args and environment(args[0]):
+            dicts, words = args[1:2], [k for k in node.keywords if k.arg != "clear"]
+        for d in dicts:
+            names += [name for name, held in (self.entries(d) or {}).items() if not held]
+        names += [k.arg for k in words if k.arg and not self.secrets(k.value)]
+        if any(names):
+            self.own.update(n for n in names if isinstance(n, str) and n)
+            self.known.clear()
+
     def _function(self, node):
+        for d in getattr(node, "decorator_list", ()):    # @patch.dict(os.environ, {...}) holds for the body
+            if isinstance(d, ast.Call):
+                self._own_setting(d)
         a = node.args
         self._inside(node, [x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x])
 
@@ -650,10 +800,12 @@ class _Python(ast.NodeVisitor):
         last = f.rsplit(".", 1)[-1]
         args = [*node.args, *(k.value for k in node.keywords)]
         base = node.func.value if isinstance(node.func, ast.Attribute) else None
+        if last in ("setenv", "delenv", "setitem", "update", "dict"):
+            self._own_setting(node)
         if f in _PRINTS or f in ("sys.stdout.write", "sys.stderr.write", "pprint.pprint") or (
                 last in _LOGS and re.match(r"(?:logging|logger|log|console)\.", f)):
-            to = next((_dotted(k.value) for k in node.keywords if k.arg == "file"), "")
-            if (not any(k.arg == "file" for k in node.keywords) or to in ("sys.stdout", "sys.stderr")) and \
+            to = next((_dotted(k.value) for k in node.keywords if k.arg in ("file", "stream")), "")
+            if (not any(k.arg in ("file", "stream") for k in node.keywords) or to in ("sys.stdout", "sys.stderr")) and \
                     not any(self.literal(a).startswith("::add-mask::") for a in node.args):
                 for name in sorted(self._all(node.args)):
                     self.walk.shown(name, self.where, node.lineno, self.loads_env)
@@ -711,9 +863,19 @@ class _Python(ast.NodeVisitor):
         # check_output, capture_output=True, stdout=...: the program keeps the output
         kept = _dotted(node.func).rsplit(".", 1)[-1] in ("check_output", "getoutput", "popen") or any(
             k.arg in ("stdout", "capture_output") for k in node.keywords)
+        # a dictionary handed over as the program's variables: it has other values for some of them,
+        # or (written out without the environment in it) only these entries
+        handed = next((k.value for k in node.keywords if k.arg == "env"), None)
+        given, bare = frozenset(), False
+        if handed is not None and not (isinstance(handed, ast.Constant) and handed.value is None):
+            given = self._own_values(handed)
+            bare = self.entries(handed) is not None and not self.secrets(handed)
+        given |= frozenset(self.own)                     # what the program set in its own environment goes along
         self.walk.silent += kept
         try:
-            self.walk.shell(text, self.cwd, self.where, self.depth + 1, None, v)
+            with self.walk.started_with(given, bare), self.walk.at_line(node.lineno):
+                v.given, v.bare = self.walk.given, bool(self.walk.bare)
+                self.walk.shell(text, self.cwd, self.where, self.depth + 1, None, v)
         finally:
             self.walk.silent -= kept
 
@@ -788,7 +950,27 @@ _JS_PARAMS_RE = _rx(r"\bfunction\b[ \t*]{0,9}[\w$]{0,99}[ \t]{0,9}" + _JS_GENERI
 _JS_NAME_RE = _rx(r"[A-Za-z_$][\w$]*")
 _JS_USE_RE = _rx(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?![\w$]|\s{0,9}:(?!:)|\.\w|\?\.|\[|\s{0,9}\()")
 _JS_ONLY_IF_RE = _rx(r"(?:\b(?:if|else)\b[^;{}]{0,200}|&&|\|\||\?)\s*\Z")
-_JS_PRINT_RE = _rx(r"\bconsole\.(?:log|error|info|warn|debug|dir)\s*\(|\bprocess\.std(?:out|err)\.write\s*\(")
+_JS_PRINT_RE = _rx(r"\bconsole\.(?:log|error|info|warn|debug|dir|table)\s*\(|\bprocess\.std(?:out|err)\.write\s*\(")
+# `let key;`: the name is there from here on, filled or not
+_JS_BARE_RE = _rx(r"\b(?:let|var)[ \t]+([\w$]+)[ \t]*(?::[^=\n;,]{0,80})?(?=;|\n|\Z)")
+# headers.set("Authorization", key), params.append("token", key): put into what the name stands for
+_JS_ADD_RE = _rx(r"(?<![.\w$])([A-Za-z_$][\w$]*)\.(?:set|append)\s{0,9}\(")
+# config.token, opts.apiKey: one entry of an object, by a name a key is kept under
+_JS_PART_RE = _rx(r"(?<![\w$.])([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)(?![\w$]|\s{0,9}\()")
+_JS_KEY_PART_RE = _rx(r"(?<!public)(?:token|key|secret|passw(?:or)?d|credentials?|auth(?:orization)?)\Z", re.I)
+# what stands between two values of which the program takes one: `a || b`, `a ?? b`, `x ? a : b`
+_JS_OR_RE = _rx(r"\s*(?:\|\||\?\?|:)\s*")
+_ENV_NAME = "\0name"           # held by a loop's variable that is each NAME of the environment in turn
+# what a loop goes over when it is the whole environment: its pairs, its values or its names
+_JS_ENV_LIST = r"(?:Object\.(entries|values|keys)\(\s*process\.env\s*\)|process\.env)"
+_JS_ENV_LIST_RE = _rx(r"\s*" + _JS_ENV_LIST + r"\s*\Z")
+_JS_ENV_EACH_RE = _rx(_JS_ENV_LIST + r"\s*\.\s*(?:forEach|map|flatMap)\s*\(\s*\Z")
+# the environment looked up under a name that is a variable
+_JS_BY_NAME_RE = _rx(r"(?:process\.env|Bun\.env)\[\s*([A-Za-z_$][\w$]*)\s*\]")
+# a test's own values for the environment: one name, or an object written out
+_JS_OWN_RE = _rx(r"process\.env(?:\.(\w+)|\[\s*['\"](\w+)['\"]\s*\])\s*=\s*['\"`\d]|\bstubEnv\(\s*['\"](\w+)['\"]|"
+                 r"\bdelete\s+process\.env\.(\w+)")
+_JS_OWN_MANY_RE = _rx(r"(?:Object\.assign\(\s*process\.env\s*,|process\.env\s*=)\s*\{([^{}]{0,2000})\}")
 _JS_SEND_RE = _rx(r"(?<![\w$])(?:fetch|axios|got|ky|superagent|needle|undici|request|https?)"
                   r"(?:\.(?:get|post|put|patch|delete|request|fetch))?\s*\(")
 _JS_RUN_RE = _rx(r"\b(?:execSync|exec)\s{0,9}\(\s{0,99}(['\"`])((?:(?!\1)[^\\\n]|\\.){1,2000})\1")
@@ -920,8 +1102,10 @@ class _Js:
         self.walk, self.where = walk, where
         self.text, self.code = _js_copies(text)
         self.bound: dict = {}                  # name -> [_Bound], in the order of the text
-        self.own = {m.group(1) or m.group(2) for m in _rx(
-            r"process\.env(?:\.(\w+)|\[\s*['\"](\w+)['\"]\s*\])\s*=\s*['\"`\d]").finditer(self.text)}
+        # the variables of the environment that the program (a test, mostly) gives its own value
+        self.own = {name for m in _JS_OWN_RE.finditer(self.text) for name in m.groups() if name}
+        for m in _JS_OWN_MANY_RE.finditer(self.text):
+            self.own |= set(re.findall(r"(?<![\w$.])([A-Za-z_]\w*)['\"]?\s*:\s*['\"`\d]", m.group(1)))
         # for every brace: where it is, and the end of the block that is the innermost one after it
         self.braces: list = []
         self.ends: list = []
@@ -1072,18 +1256,35 @@ class _Js:
             if self.walk.env_file_in(m.group(1)) or any(
                     self.walk.env_file_in(self.literal(w, a + m.start())) for w in re.findall(r"\w+", m.group(1))):
                 out.add(rules.ENV_FILE)
+        named: list = []                       # (from, to, the keys that stand there)
         for m in _JS_KEY_RE.finditer(self.text[a:b]):
             name = m.group(1) or m.group(2) or m.group(3)
-            if rules.key_named(name) and name not in self.own and self.code[a + m.start()] != " " and \
-                    not self.looked_at(a, a + m.start(), a + m.end(), b):
-                out.add(name)
+            if rules.key_named(name) and name not in self.own and self.walk.gets(name) and \
+                    self.code[a + m.start()] != " " and not self.looked_at(a, a + m.start(), a + m.end(), b):
+                named.append((a + m.start(), a + m.end(), {name}))
         for m in _JS_ALL_RE.finditer(self.code[a:b]):
             if not self.looked_at(a, a + m.start(), a + m.end(), b):
                 out.add(rules.ALL_VARS)
+        for m in _JS_BY_NAME_RE.finditer(self.code[a:b]):
+            found = self.lookup(m.group(1), a + m.start())
+            if found and _ENV_NAME in found.held:        # each name in turn: every value
+                out.add(rules.ALL_VARS)
         for m in _JS_USE_RE.finditer(self.code[a:b]):
             found = self.lookup(m.group(1), a + m.start()) if m.group(1) in self.bound else None
-            if found and found.held and not self.looked_at(a, a + m.start(1), a + m.end(1), b):
-                out |= found.held
+            if found and found.held - {_ENV_NAME} and not self.looked_at(a, a + m.start(1), a + m.end(1), b):
+                named.append((a + m.start(1), a + m.end(1), found.held))
+        for m in _JS_PART_RE.finditer(self.code[a:b]):
+            found = self.lookup(m.group(1), a + m.start()) if m.group(1) in self.bound else None
+            if found and found.held - {_ENV_NAME} and _JS_KEY_PART_RE.search(m.group(2)) and \
+                    not self.looked_at(a, a + m.start(), a + m.end(), b):
+                named.append((a + m.start(), a + m.end(), found.held))
+        named.sort(key=lambda x: x[0])
+        chain: list = []
+        for k, (_start, end, held) in enumerate(named):
+            chain.append(held)
+            if k + 1 == len(named) or not _JS_OR_RE.fullmatch(self.code, end, named[k + 1][0]):
+                out |= rules.either(chain) if len(chain) > 1 else chain[0]       # `a || b`: one of them
+                chain = []
         return out
 
     def literal(self, name: str, at: int) -> str:
@@ -1104,8 +1305,9 @@ class _Js:
             if m.start(1) not in lets:
                 found.append((m.start(1), "set", m))
         for kind, pattern in (("put", _JS_PUT_RE), ("drop", _JS_DROP_RE), ("take", _JS_TAKE_RE), ("each", _JS_EACH_RE),
-                              ("params", _JS_PARAMS_RE), ("params", _JS_METHOD_RE)):
+                              ("params", _JS_PARAMS_RE), ("params", _JS_METHOD_RE), ("add", _JS_ADD_RE)):
             found += [(m.start(), kind, m) for m in pattern.finditer(code)]
+        found += [(m.start(1), "bare", m) for m in _JS_BARE_RE.finditer(code)]
         at = code.find("=>")
         while at >= 0:
             found.append((at, "arrow", None))
@@ -1122,7 +1324,21 @@ class _Js:
                 self._taken(at, m)
             elif kind == "each":
                 close = _js_end(code, m.end(), "", 2000)
-                self._other(m.group(1), at, self.body_end(close + 1))
+                end = self.body_end(close + 1)
+                self._other(m.group(1), at, end)
+                whole = _JS_ENV_LIST_RE.match(code, m.end(), close)
+                if whole:
+                    self._env_loop(whole.group(1) or "keys", m.group(1), close, end)
+            elif kind == "bare":
+                self._add(m.group(1), _Bound(at, self.block_end(at)))
+            elif kind == "add":
+                before = self.lookup(m.group(1), at)
+                held: set = set()
+                for x, y in self.items(m.end()) if before is not None else ():
+                    if not self.other_call(x, y):
+                        held |= self.carried(x, y)
+                if held:
+                    self._add(m.group(1), _Bound(at, before.end, before.held | held))
             elif kind == "params":
                 close = _js_end(code, m.end(), "", 1000)
                 if code[close:close + 1] == ")" and self.body_brace(close + 1) >= 0:
@@ -1154,7 +1370,27 @@ class _Js:
             if not m:
                 return
             names, start = m.group(1), at - len(before[-80:]) + m.start(1)
-        self._insert(names, start, self.body_end(at + 2))
+        end = self.body_end(at + 2)
+        self._insert(names, start, end)
+        whole = _JS_ENV_EACH_RE.search(self.code, max(0, start - 120), start)
+        if whole:                                        # Object.entries(process.env).forEach(([name, value]) => ...)
+            self._env_loop(whole.group(1) or "keys", names, at + 2, end)
+
+    def _env_loop(self, what: str, names: str, at: int, end: int) -> None:
+        """A loop over the whole environment: its variable holds each value in turn (or, over the
+        names, each name), up to the first `if` in the loop: behind that it is some of them."""
+        found = _JS_NAME_RE.findall(names)
+        k = 1 if what == "entries" else 0
+        if len(found) <= k:
+            return
+        stop = _rx(r"\bif\s*\(|\?|\bfilter\b|\bcontinue\b").search(self.code, at, end)
+        held = {_ENV_NAME} if what == "keys" else {rules.ALL_VARS}
+        places = self.bound.setdefault(found[k], [])
+        for new in [_Bound(at, stop.start() if stop else end, held)] + ([_Bound(stop.start(), end)] if stop else []):
+            n = len(places)
+            while n and places[n - 1].at > new.at:
+                n -= 1
+            places.insert(n, new)
 
     @staticmethod
     def _typed_close(before: str) -> int:
@@ -1196,7 +1432,7 @@ class _Js:
             return
         if before.end != block or _JS_ONLY_IF_RE.search(self.code[max(0, at - 220):at]):
             # `let url = A; if (x) { url = B }`: from here on it is one or the other
-            held, text = held | before.held, text if text == before.text else None
+            held, text = rules.either([held, before.held]), text if text == before.text else None
         self._add(name, _Bound(at, before.end, held, text))
 
     def _entry(self, kind: str, at: int, m) -> None:
@@ -1221,7 +1457,7 @@ class _Js:
             name, _, alias = (x.strip(" \t\n.{}[]") for x in item.partition("=")[0].partition(":"))
             bound = alias or name
             if _JS_NAME_RE.fullmatch(bound):
-                mine = m.group(2) and rules.key_named(name) and name not in self.own
+                mine = m.group(2) and rules.key_named(name) and name not in self.own and self.walk.gets(name)
                 self._add(bound, _Bound(at, end, {name} if mine else ()))
 
     def address(self, a: int, b: int) -> str:
@@ -1273,6 +1509,7 @@ def javascript(walk, text: str, where: str, cwd, depth: int) -> None:
             _rx(r"\bconsole\.\w+\((?:String\()?\s*\Z").search(js.code[max(0, m.start() - 40):m.start()])
         walk.silent += not heard
         try:
-            walk.shell(m.group(2), cwd, where, depth + 1)
+            with walk.started_with(frozenset(js.own), False), walk.at_line(rules.line_of(text, m.start())):
+                walk.shell(m.group(2), cwd, where, depth + 1)
         finally:
             walk.silent -= not heard

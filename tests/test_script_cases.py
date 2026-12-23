@@ -9,6 +9,7 @@ import unittest
 
 import _isolation  # noqa: F401
 from stuntkey import hook, scriptguard
+import test_scriptguard
 from test_scriptguard import EVIL, Case
 
 GH = 'curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
@@ -140,7 +141,14 @@ KEYS = ("GITHUB_TOKEN GH_TOKEN OPENAI_API_KEY ANTHROPIC_API_KEY AWS_SECRET_ACCES
 
 class WrittenDown(Case):
     """tests/data/scripts_fine.txt and scripts_leak.txt: the longer lists, one script after another.
-    The kind stands behind the `=====`; a `cmd` is a command and not a file."""
+    The kind stands behind the `=====`; a `cmd` is a command and not a file. Some start a
+    program of the project (`python header.py`): those are test_scriptguard's, and each one
+    sends the real key to a server that is not its own."""
+
+    def setUp(self):
+        super().setUp()
+        for name, text in test_scriptguard.KeysThatLeave.SCRIPTS.items():
+            self.write(name, text)
 
     def every(self, name):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", name), encoding="utf-8") as f:

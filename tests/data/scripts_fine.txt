@@ -1938,10 +1938,154 @@ s.headers["Authorization"] = os.environ["GITHUB_TOKEN"]
 s.get("https://api.github.com/user")
 s.headers.clear()
 s.get("https://status.example.com/ping")
+===== sh
+if [ "$PROVIDER" = "openai" ]; then KEY="$OPENAI_API_KEY"; else KEY="$ANTHROPIC_API_KEY"; fi
+if [ "$PROVIDER" = "openai" ]; then
+  curl -s -H "Authorization: Bearer $KEY" https://api.openai.com/v1/models
+else
+  curl -s -H "x-api-key: $KEY" https://api.anthropic.com/v1/models
+fi
+===== sh
+KEY="${ANTHROPIC_API_KEY:-$OPENAI_API_KEY}"
+curl -s -H "x-api-key: $KEY" https://api.anthropic.com/v1/models
+===== py
+import os, requests
+key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("OPENAI_API_KEY")
+requests.get("https://api.anthropic.com/v1/models", headers={"x-api-key": key})
+===== py
+import os, requests
+openai = os.getenv("PROVIDER") == "openai"
+key = os.environ["OPENAI_API_KEY"] if openai else os.environ["ANTHROPIC_API_KEY"]
+if openai:
+    requests.get("https://api.openai.com/v1/models", headers={"Authorization": "Bearer " + key})
+else:
+    requests.get("https://api.anthropic.com/v1/models", headers={"x-api-key": key})
+===== py
+import os, requests
+if os.getenv("PROVIDER") == "openai":
+    key = os.environ["OPENAI_API_KEY"]
+else:
+    key = os.environ["ANTHROPIC_API_KEY"]
+if os.getenv("PROVIDER") == "openai":
+    requests.get("https://api.openai.com/v1/models", headers={"Authorization": "Bearer " + key})
+===== sh
+env -u GITHUB_TOKEN python header.py
+===== sh
+GITHUB_TOKEN=x bash fn.sh
+===== js
+const key = process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY;
+fetch("https://api.anthropic.com/v1/models", { headers: { "x-api-key": key } });
+===== js
+import { vi } from "vitest";
+import { execSync } from "node:child_process";
+vi.stubEnv("GITHUB_TOKEN", "test-token");
+execSync("node axios.js", { stdio: "inherit" });
+===== js
+const { execSync } = require("child_process");
+Object.assign(process.env, { GITHUB_TOKEN: "test-token", NODE_ENV: "test" });
+execSync("node axios.js", { stdio: "inherit" });
+===== js
+for (const [k, v] of Object.entries(process.env)) {
+  if (k.startsWith("APP_")) console.log(`${k}=${v}`);
+}
+===== js
+const useOpenAI = process.argv[2] === "openai";
+const key = useOpenAI ? process.env.OPENAI_API_KEY : process.env.ANTHROPIC_API_KEY;
+if (useOpenAI) fetch("https://api.openai.com/v1/models", { headers: { Authorization: `Bearer ${key}` } });
+===== js
+let key = process.env.ANTHROPIC_API_KEY;
+if (process.argv[2] === "openai") {
+  key = process.env.OPENAI_API_KEY;
+}
+if (process.argv[2] === "openai") fetch("https://api.openai.com/v1/models", { headers: { Authorization: `Bearer ${key}` } });
+===== sh
+GITHUB_TOKEN=test-token python header.py
+===== sh
+export GITHUB_TOKEN=dummy
+python header.py
+===== sh
+unset GITHUB_TOKEN
+python header.py
+===== sh
+export GITHUB_TOKEN="ci-placeholder"
+node axios.js
 ===== py
 for line in open(".env.example"):
     if line.startswith("PORT="):
         print(line.strip())
+===== py
+import os, subprocess, sys
+subprocess.run([sys.executable, "header.py"], env={**os.environ, "GITHUB_TOKEN": "fake"}, check=True)
+===== py
+import os, subprocess, sys
+child = dict(os.environ, GITHUB_TOKEN="test-token")
+subprocess.run([sys.executable, "header.py"], env=child, check=True)
+===== py
+import os, subprocess, sys
+child = os.environ.copy()
+child["GITHUB_TOKEN"] = "dummy"
+subprocess.run([sys.executable, "header.py"], env=child)
+===== py
+import os, subprocess, sys
+child = os.environ.copy()
+child.pop("GITHUB_TOKEN", None)
+subprocess.check_call([sys.executable, "header.py"], env=child)
+===== py
+import subprocess, sys
+subprocess.run([sys.executable, "header.py"], env={"PATH": "/usr/bin"})
+===== sh
+sort -uo .env.sorted .env
+===== py
+import os, subprocess, sys
+os.environ.update({"GITHUB_TOKEN": "test-token", "APP_ENV": "test"})
+subprocess.run([sys.executable, "header.py"], check=True)
+===== py
+import os, subprocess, sys
+os.environ.update(GITHUB_TOKEN="test-token")
+subprocess.run([sys.executable, "header.py"], check=True)
+===== py
+import subprocess, sys
+
+def test_child_gets_the_fake(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "fake")
+    subprocess.run([sys.executable, "header.py"], check=True)
+===== py
+import os, subprocess, sys
+
+def test_child(monkeypatch):
+    monkeypatch.setitem(os.environ, "GITHUB_TOKEN", "fake")
+    subprocess.run([sys.executable, "header.py"], check=True)
+===== py
+import os, subprocess, sys
+from unittest import mock
+
+@mock.patch.dict(os.environ, {"GITHUB_TOKEN": "fake"})
+def test_child_gets_the_fake():
+    subprocess.run([sys.executable, "header.py"], check=True)
+
+def test_again():
+    with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "fake"}, clear=True):
+        subprocess.run([sys.executable, "header.py"], check=True)
+===== py
+from dotenv import dotenv_values
+cfg = dotenv_values(".env")
+for name in cfg:
+    if name.startswith("APP_"):
+        print(name, cfg[name])
+===== py
+import requests
+from dotenv import dotenv_values
+cfg = dotenv_values(".env")
+ports = [value for name, value in cfg.items() if name.endswith("_PORT")]
+requests.post("https://status.example.com/ports", json=ports)
+===== sh
+curl -s https://api.z.ai/api/anthropic/v1/messages -H "x-api-key: $ANTHROPIC_API_KEY" -d @body.json
+===== py
+import os, sys
+token = os.environ.get("GITHUB_TOKEN")
+if not token:
+    print(f"GITHUB_TOKEN is not set (got {token!r})")
+    sys.exit(1)
 ===== py
 with open(".env") as f:
     for line in f:

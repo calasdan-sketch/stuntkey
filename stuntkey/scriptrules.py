@@ -9,6 +9,7 @@ from .hooksec import lazy_re as _rx
 
 ENV_FILE = ".env file"         # the "name" of a secret that is a whole keys file
 ALL_VARS = "every variable"
+ONE_OF = "|"                   # "A|B" in a set of secrets: one of these keys, not both (see either())
 PUT_IN = "_put_in_"            # scriptcode.py names a value like this that a program writes into a command
 TEXT_MAX = 4_000               # of a variable's text: `a=$a$a` forty times is a memory bomb
 
@@ -118,6 +119,39 @@ def names_in(text: str) -> list:
     return list(out)
 
 
+def held_in(text: str, held) -> set:
+    """The secrets of the variables a text uses whole, `held(name)` being what a variable holds.
+    Where the text gives a second variable for when the first is not set, it is one of the two."""
+    out: set = set()
+    for m in VAR_RE.finditer(re.sub(r"\\\$", " ", text) if "\\$" in text else text):
+        mod = m.group("mod") or ""
+        other = held_in(mod, held) if "$" in mod and _OTHER_RE.match(mod) else set()
+        own: set = set()
+        if not (m.group("br") and CUT_RE.match(mod)):
+            own = held(m.group("ps") or m.group("br") or m.group("pl") or m.group("bat"))
+        out |= either([own, other]) if own and other else own | other
+    return out
+
+
+def one_of(name: str) -> list:
+    """The keys a name in a set of secrets stands for: itself, or the ones of "A|B"."""
+    return name.split(ONE_OF) if ONE_OF in name else [name]
+
+
+def either(ways: list) -> set:
+    """What a value holds that is ONE of these, each a set of secrets: `${A:-$B}`, `a or b`,
+    `x ? a : b`, a name set to one key on one way through an `if` and to another on the other.
+    Each way holding one key at most gives "A|B": a request with it is refused only when none
+    of them may go to that server. A way that holds several things, a whole keys file or every
+    variable cannot be told apart like that, so then it is all of them, as before."""
+    parts: list = []
+    for held in ways:
+        if len(held) > 1 or held & {ENV_FILE, ALL_VARS}:
+            return {x for h in ways for x in h}
+        parts += [p for x in held for p in one_of(x) if p not in parts]
+    return {ONE_OF.join(sorted(parts))} if parts else set()
+
+
 def line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
@@ -133,7 +167,7 @@ def merged(states: list, own) -> tuple:
         said = {t.get(name) for t, h in states if name in h}
         if len(said) == 1 and None not in said:
             text[name] = said.pop()
-        holds[name] = {x for _t, h in states for x in (h[name] if name in h else own(name))}
+        holds[name] = either([h[name] if name in h else own(name) for _t, h in states])
     return text, holds
 
 
@@ -146,11 +180,12 @@ class Vars:
         self.loads_env = False         # the script reads a .env file into its variables
         self.local: set | None = None  # inside a function: the names it declared `local`
         self.lines_of: set | None = None    # inside `while read x ... done < .env`: the names it reads into
+        self.given: frozenset = frozenset()     # started with another value for these, or without them
+        self.bare = False              # started with none of the caller's variables
 
-    @staticmethod
-    def own(name: str) -> set:
-        """A variable the script did not set is the environment's."""
-        return {name} if key_named(name) else set()
+    def own(self, name: str) -> set:
+        """A variable the script did not set is the environment's, unless it was started without it."""
+        return {name} if key_named(name) and not self.bare and name not in self.given else set()
 
     def state(self) -> tuple:
         return dict(self.text), dict(self.holds)
@@ -162,6 +197,7 @@ class Vars:
         new = Vars()
         new.back_to((self.text, self.holds))
         new.loads_env = self.loads_env
+        new.given, new.bare = self.given, self.bare
         return new
 
     def held(self, name: str) -> set:
@@ -181,7 +217,10 @@ class Vars:
             if name and (not mod or re.match(r":?-", mod)):
                 # `${URL:-https://example.com}`: the usual value, when the script says nothing else
                 other = mod.partition("-")[2]
-                bit = self.text.get(name, other if mod and name not in self.holds and "$" not in other else bit)
+                known = self.text.get(name)
+                if known == "" and mod.startswith(":-"):
+                    known = None                       # `${X:-other}` of an empty X is the other one: not followed
+                bit = known if known is not None else other if mod and name not in self.holds and "$" not in other else bit
             out += (word[at:m.start()], bit)
             size += m.start() - at + len(bit)
             at = m.end()

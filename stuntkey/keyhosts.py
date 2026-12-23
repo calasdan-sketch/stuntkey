@@ -36,6 +36,9 @@ _LIKE_OPENAI = ("openrouter.ai", "groq.com", "together.ai", "together.xyz", "dee
                 "fireworks.ai", "perplexity.ai", "deepinfra.com", "cerebras.ai", "googleapis.com", "nvidia.com",
                 "router.huggingface.co", "models.github.ai", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
                 "moonshot.ai", "moonshot.cn")
+# the same for Anthropic's language: Z.AI's guide for Claude Code sets ANTHROPIC_BASE_URL to
+# https://api.z.ai/api/anthropic with a Z.AI key (docs.z.ai/devpack/tool/claude)
+_LIKE_ANTHROPIC = ("z.ai",)
 _GITHUB = ("GitHub", ("github.com", "githubusercontent.com", "ghcr.io", "ghe.com", "github.ai",
                       "githubcopilot.com", "models.inference.ai.azure.com"))
 _AWS = ("AWS", ("amazonaws.com", "amazonaws.com.cn", "aws.amazon.com", "api.aws",
@@ -72,7 +75,7 @@ OWNERS: dict = {
     "PAYPAL_SANDBOX_CLIENT_ID": _PAYPAL, "PAYPAL_SANDBOX_CLIENT_SECRET": _PAYPAL,
     "OPENAI_API_KEY": _ai("OpenAI", "openai.com", "openai.azure.com", "cognitiveservices.azure.com",
                           "services.ai.azure.com", *_LIKE_OPENAI),
-    "ANTHROPIC_API_KEY": _ai("Anthropic", "anthropic.com", "claude.com"),
+    "ANTHROPIC_API_KEY": _ai("Anthropic", "anthropic.com", "claude.com", *_LIKE_ANTHROPIC),
     "GROQ_API_KEY": _ai("Groq", "groq.com"),
     "MISTRAL_API_KEY": _ai("Mistral", "mistral.ai"),
     "COHERE_API_KEY": _ai("Cohere", "cohere.com", "cohere.ai"),

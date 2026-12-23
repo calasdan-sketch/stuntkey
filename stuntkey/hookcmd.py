@@ -94,6 +94,9 @@ def _skip_subst(text: str, i: int, nest: int = 0) -> int:
     depth = 1
     sums = not nest or text[i:i + 1] == "("             # $((1 << 2)): no comments or here-documents there
     waiting: list = []                                  # here-documents that start at the next line
+    start = i
+    cases: list = []                                    # for each open `case ... esac`: how deep the brackets were
+    label = -1                                          # the first `)` that was read as a label of a `case`
     while i < n:
         c = text[i]
         if c == "\\":
@@ -104,6 +107,17 @@ def _skip_subst(text: str, i: int, nest: int = 0) -> int:
             continue
         if c == '"':
             i = _skip_quoted(text, i + 1, '"', nest)
+            continue
+        if not sums and c in "ce" and text.startswith(("case", "esac"), i) and _own_word(text, i, start):
+            if c == "c":
+                cases.append(depth)
+            elif cases:
+                cases.pop()
+            i += 4
+            continue
+        if cases and c == ")" and depth == cases[-1]:   # $(case $x in a) ... ;; esac): `a)` ends a label
+            label = i if label < 0 else label
+            i += 1
             continue
         if not sums and c == "#" and text[i - 1] in " \t\n;&|(":
             j = text.find("\n", i)
@@ -134,7 +148,19 @@ def _skip_subst(text: str, i: int, nest: int = 0) -> int:
             if depth == 0:
                 return i + 1
         i += 1
+    if label >= 0:
+        return label + 1                                # no `esac` came: that `)` was the end after all
     raise _Bail
+
+
+def _own_word(text: str, i: int, start: int) -> bool:
+    """Is the four-letter word at `i` (`case`, `esac`) a command's first word there?"""
+    if text[i + 4:i + 5] not in ("", " ", "\t", "\n", ";", ")", "&", "|"):
+        return False
+    k = i - 1
+    while k >= start and text[k] in " \t":
+        k -= 1
+    return k < start or text[k] in "\n;&|("
 
 
 def _word(text: str, i: int, nest: int = 0):

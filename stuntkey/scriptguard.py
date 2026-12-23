@@ -37,6 +37,7 @@ because that is most of the scripts in the world. Pure standard library.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import stat
@@ -73,9 +74,17 @@ _URL_RE = _rx(r"(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]{0,20}://[^\s\"'`<>|;,)}\\]+",
 # programs that hand out keys: `T=$(gh auth token)` fills T with one, `TOKEN=$(date +%s)` does not
 _KEY_SOURCES = frozenset({"gh", "op", "security", "secret-tool", "aws", "vault", "pass", "gcloud", "bw", "doppler",
                           "az", "heroku", "infisical", "sops", "chamber", "lpass"})
+# a line that opens a block which only decides whether, or how often, what is inside it runs
+_CONTROL_RE = _rx(r"\s*(?:[})]\s*)?(?:(?:if|elseif|else|foreach|for|while|do|until|try|catch|finally|switch|function|"
+                  r"filter)\b|[\w:-]+\s*\(\s*\))", re.I)
+# one line, several statements: `a; b`, `try { a } catch { b }`, `if (x) { a } else { b }`
+_STATEMENT_RE = _rx(r";|\}\s*(?:catch|finally|else|elseif)\b[^{]*\{|\btry\s*\{", re.I)
+# `if [ -z "$X" ]; then`, `if [[ -z ${X:-} ]]; then`, `if test -z "$X"; then`
+_EMPTY_RE = _rx(r"if[ \t]+(?:\[\[?|test)[ \t]+-z[ \t]+\"?\$\{?([A-Za-z_]\w*)(?::-)?\}?\"?[ \t]*(?:\]\]?)?[ \t]*(?:;|\n)[ \t\n]*then\b")
 _COMMENTS_ONLY_RE = _rx(r"(?:[\^$#*|()+?\s]|\\s|\[\[:(?:space|blank):\]\])*\Z")   # the pattern of `grep -v '^#' .env`
 # PowerShell and batch: what is only looked at
 _LOOKED_AT_RE = _rx(r"\[bool\]\s*\$env:\w+|\$env:\w+\.(?:Length|Substring|StartsWith)\b|"
+                    r"\[string\]::IsNullOr(?:Empty|WhiteSpace)\(\s*\$env:\w+\s*\)|"
                     r"\bif\s+(?:/i\s+)?(?:not\s+)?(?:defined\s+\w+|\"[^\"]*\"\s*==\s*\"[^\"]*\"|\S+==\S*)", re.I)
 _SHOW_FILE_RE = _rx(r"\s*(?:Get-Content|gc|cat|type)\s+(?:-(?:Path|Raw|LiteralPath)\s+)*[\"']?([\w.:/\\-]+)[\"']?"
                     r"\s*(?:-Raw\s*)?\Z", re.I)
@@ -105,10 +114,19 @@ class Walk:
         self.root = ""                 # the folder the command starts in: its files are the project's own
         self.virtual: dict = {}        # path -> text a here-document in this very command writes there
         self.until = time.monotonic() + TIME_BUDGET
+        # What the program being read was started with. `given`: the names of variables it got
+        # another value for, or does not get at all. `bare`: it gets none of the caller's variables.
+        self.given: frozenset = frozenset()
+        self.bare = 0
+        self.fixed_line = 0            # above 0: the line, in the file being read, of the command that is checked
 
     def tick(self) -> None:
         if time.monotonic() > self.until:
             raise _OutOfTime
+
+    def gets(self, name: str) -> bool:
+        """Does the program being read get the environment's own value of this variable?"""
+        return not self.bare and name not in self.given
 
     def env_file_in(self, text: str) -> bool:
         """Does this word or string name a real .env file (not a template, not `process.env`)?"""
@@ -151,8 +169,28 @@ class Walk:
                     kind = "js"
         return text, kind
 
-    def file(self, name: str, cwd: str | None, kind: str | None, depth: int, run_cwd: str | None = None) -> None:
-        """Read one script and check it. `kind` None: decided by its name or first line."""
+    def file(self, name: str, cwd: str | None, kind: str | None, depth: int, run_cwd: str | None = None,
+             variables: rules.Vars | None = None) -> None:
+        """Read one script and check it. `kind` None: decided by its name or first line.
+        `variables`: the shell's own, for a script it reads into itself (`source lib.sh`)."""
+        with self._at(0):                              # the lines of that file are its own
+            self._file(name, cwd, kind, depth, run_cwd, variables)
+
+    @contextlib.contextmanager
+    def _at(self, line: int):
+        """What is read in here is written at this line of the file being read (0: at its own lines)."""
+        before, self.fixed_line = self.fixed_line, line
+        try:
+            yield
+        finally:
+            self.fixed_line = before
+
+    def at_line(self, line: int):
+        """For a command that a script starts from one of its lines (`python -c`, `bash <<EOF`,
+        subprocess.run): what that command does stands at this line of the script."""
+        return self._at(self.fixed_line or line)
+
+    def _file(self, name, cwd, kind, depth, run_cwd, variables) -> None:
         if depth > MAX_DEPTH or not name or len(name) > 400 or "$" in name or "\x00" in name:
             return
         path = _native(_home_path(name))
@@ -173,7 +211,7 @@ class Walk:
         kind = kind or own_kind
         where = name.replace("\\", "/")
         if kind == "shell":
-            self.shell(text, run_cwd if run_cwd is not None else cwd, where, depth, os.path.dirname(path))
+            self.shell(text, run_cwd if run_cwd is not None else cwd, where, depth, os.path.dirname(path), variables)
         elif kind == "python":
             from . import scriptcode
             scriptcode.python(self, text, where, run_cwd if run_cwd is not None else cwd, depth)
@@ -204,22 +242,32 @@ class Walk:
         for name in ("pre" + script, script, "post" + script):
             line = scripts.get(name)
             if isinstance(line, str) and line.strip():
-                self.shell(line, cwd, f"the package.json script \"{name}\"", depth + 1, cwd)
+                with self._at(0):
+                    self.shell(line, cwd, f"the package.json script \"{name}\"", depth + 1, cwd)
 
     # ------------------------------------------------------------ secrets
 
     def check_send(self, names, hosts, where: str, line: int) -> None:
+        line = self.fixed_line or line
         for host in hosts:
             for name in names:
                 whole = name in (rules.ENV_FILE, rules.ALL_VARS)
-                if not keyhosts.may_go(host, None if whole else name, self.extra):
-                    rules.refuse_send(name, host, where, line)
+                # "A|B": one of these keys, which one is settled while the program runs. The server
+                # is wrong only when none of them may go there.
+                one_of = [name] if whole else rules.one_of(name)
+                if not any(keyhosts.may_go(host, None if whole else n, self.extra) for n in one_of):
+                    rules.refuse_send(one_of[0], host, where, line)
 
     def shown(self, name: str, where: str, line: int, loads_env: bool = False) -> None:
         """This secret would be printed: refuse, unless the output goes elsewhere. A name that
         only looks like a key's (DEMO_PASSWORD) counts when there is a key in it here: in the
         environment, or in the .env file that the script loads."""
         if self.silent:
+            return
+        line = self.fixed_line or line
+        if rules.ONE_OF in name:
+            for part in rules.one_of(name):            # whichever it is, it is printed
+                self.shown(part, where, line, loads_env)
             return
         if name == rules.ENV_FILE:
             rules.refuse_print("a whole .env file, keys included", where, line)
@@ -239,23 +287,35 @@ class Walk:
     # ------------------------------------------------------------ line by line
 
     def lines(self, text: str, where: str) -> None:
-        """PowerShell, batch, and shell text that could not be taken apart. One rule: a
-        statement that names a sender, a variable with a known owner and only addresses
-        that are not the owner's."""
+        """PowerShell, batch, and shell text that could not be taken apart. A statement that
+        names a sender, a variable with a known owner and only addresses that are not the
+        owner's. And, in a script, a line that shows a keys file or a key's variable."""
         text = _without_block_comments(text)
         text = re.sub(r"[`^\\][ \t]*\r?\n", " ", text)
-        for n, line in enumerate(text.splitlines(), 1):
+        rows = text.splitlines()
+        blocks: list = []                      # for each open `{` or `(`: is it only an `if`, a loop, a `try`?
+        for n, line in enumerate(rows, 1):
             if n % 200 == 0:
                 self.tick()
             if len(line) > 5000 or re.match(r"\s*(?:@?rem\b|#|::|//)", line, re.I):
                 continue
             shows = _SHOW_FILE_RE.match(line) if where and ".env" in line.lower() else None
-            if shows and self.env_file_in(shows.group(1)):
+            # inside `$x = & { ... }`, `@( ... )` or a function, and in front of a `|`, what comes out is taken
+            if shows and all(blocks) and not (n < len(rows) and rows[n].lstrip().startswith("|")) and \
+                    self.env_file_in(shows.group(1)):
                 self.shown(rules.ENV_FILE, where, n)
+            if "{" in line or "(" in line or "}" in line or ")" in line:
+                control = bool(_CONTROL_RE.match(line))
+                for m in re.finditer(r"[{}()]", re.sub(r"\"[^\"]*\"|'[^']*'", "", line)):
+                    if m.group() in "{(":
+                        blocks.append(control)
+                    elif blocks:
+                        blocks.pop()
+                del blocks[:-200]
             if "://" not in line:
                 continue
             line = _LOOKED_AT_RE.sub(" ", _without_conditions(line))
-            for part in line.split(";"):
+            for part in _STATEMENT_RE.split(line):
                 if not hooksec.SENDER_RE.search(part):
                     continue
                 names = [x for x in rules.names_in(part) if x in keyhosts.OWNERS and rules.key_named(x)]
@@ -278,7 +338,10 @@ class Walk:
         except (hookcmd.Bail, RecursionError):
             self.lines(text, where)
             return
-        v = variables or rules.Vars()
+        v = variables
+        if v is None:
+            v = rules.Vars()
+            v.given, v.bare = self.given, bool(self.bare)
         plan = shelltext.Layout(cmds, plain, functions)
         script = _Script(text, where, depth, here, lists, plan, cmds)
         frames: list = []
@@ -314,6 +377,10 @@ class Walk:
                 v.lines_of = set() if self._reads_env_file(block, v, script) else v.lines_of
             for name in v.lines_of or () if block.kind in ("if", "case") else ():
                 v.holds[name] = set()                  # behind an `if` it is only some of the lines
+            empty = _EMPTY_RE.match(script.text, script.cmds[block.start].words[0].s) if block.kind == "if" and \
+                script.cmds[block.start].words else None
+            if empty:
+                v.forget(empty.group(1))               # `if [ -z "$X" ]; then`: in there X holds nothing
             return cwd
         frame = next((f for f in reversed(frames) if f.block is block), None)
         if frame is None:
@@ -392,7 +459,7 @@ class Walk:
                 for w in assigns:
                     self._assign(w, v, script, maybe)
             words = shelltext.strip_wrappers(words)
-            self._rebinds(words, v)
+            self._rebinds(words, v, c)
             stages.append((c, words))
         for c, _words in stages:
             for op, target in c.redirs:                # `cat > x.py <<'EOF'` then `python x.py`
@@ -406,16 +473,81 @@ class Walk:
         self._sends(stages, script.text, script.where, line, v)
         for k, (c, words) in enumerate(stages, first):
             if words:
-                hidden, keys = not plan.reach[k], self._env_keys
+                hidden = not plan.reach[k]
+                given = self._handed(c, words, v) if self._starts(words[0]) else frozenset()
                 self.silent += hidden
-                if shelltext.clean_env(c.words):
-                    self._env_keys = frozenset()       # env -i: a program that gets no variables
                 try:
-                    cwd = self._follow(c, words, script, cwd, v)
+                    with self.started_with(given, shelltext.clean_env(c.words)), \
+                            self.at_line(line if script.where else 0):
+                        cwd = self._follow(c, words, script, cwd, v)
                 finally:
                     self.silent -= hidden
-                    self._env_keys = keys
         return cwd
+
+    @contextlib.contextmanager
+    def started_with(self, given: frozenset, bare: bool):
+        """While the program a command starts is read: it has another value for the variables
+        `given`, or none at all; `bare`: it has none of the caller's variables."""
+        before = self.given, self._env_keys
+        self.given = self.given | given
+        self.bare += bare
+        if bare:
+            self._env_keys = frozenset()
+        try:
+            yield
+        finally:
+            self.bare -= bare
+            self.given, self._env_keys = before
+
+    @staticmethod
+    def _starts(first) -> bool:
+        """Does this word start a program that is read, so that what it is given matters?"""
+        low = shelltext.name_of(first).lower()
+        return low in _SHELLS or low in _PWSH or low in _NPM or bool(_PYTHON_RE.match(low) or _JS_RE.match(low)) or \
+            "/" in first.plain or "\\" in first.plain or os.path.splitext(first.plain)[1].lower() in _KIND_BY_EXT
+
+    def _child(self, v: rules.Vars) -> rules.Vars:
+        """The variables of a shell that this one starts (`bash -c`, `bash <<EOF`): this one's, but
+        for those it was given another value for, or none of them when it was started bare."""
+        if self.bare:
+            new = rules.Vars()
+            new.bare = True
+            return new
+        new = v.copy()
+        new.given = self.given
+        for name in self.given:
+            if new.held(name):
+                new.forget(name)
+        return new
+
+    def _handed(self, c, program, v: rules.Vars) -> frozenset:
+        """The variables that the program this command starts gets another value for, or does not
+        get: what the script set or took away before, a `NAME=value` in front of the program, and
+        the same, or a name to leave out, behind a wrapper. `program`: the words from its name on."""
+        self.tick()                                    # as many names as the script has set
+        # only a value that is written out (`X=dummy`, `unset X`): after `read X` it may be the real key
+        out = {n for n in v.text if not v.holds.get(n)}
+        pairs = []
+        # everything in front of the program's own name: assignments, wrappers and their options.
+        # (Another wrapper's `-u name` names a user, not a variable: one name too many does no harm.)
+        rest = c.words[:max(0, len(c.words) - len(program))][:40]
+        i = 0
+        while i < len(rest):
+            a = rest[i].plain
+            if a in ("-u", "--unset") and i + 1 < len(rest):
+                out.add(rest[i + 1].plain)
+                i += 1
+            elif a.startswith("--unset="):
+                out.add(a.partition("=")[2])
+            elif a.startswith("-u") and len(a) > 2:
+                out.add(a[2:])
+            elif hookcmd.ASSIGN_RE.match(rest[i].raw):
+                pairs.append(rest[i].raw)
+            i += 1
+        for raw in pairs:
+            name, _, value = raw.partition("=")
+            (out.discard if self._carried(value, v) else out.add)(name.rstrip("+"))
+        return frozenset(out)
 
     def _assign(self, w, v: rules.Vars, script, maybe: bool = False) -> None:
         """NAME=value. `maybe`: only when what stands before the `&&` or `||` says so."""
@@ -454,7 +586,7 @@ class Walk:
                 pass
         return False
 
-    def _rebinds(self, words, v: rules.Vars) -> None:
+    def _rebinds(self, words, v: rules.Vars, c) -> None:
         """`for T in a b`, `read T`, `unset T`, `printf -v T ...`: from here on T is something else."""
         if not words:
             return
@@ -462,10 +594,26 @@ class Walk:
         if first == "printf" and len(words) > 3 and words[1].plain == "-v":
             v.forget(words[2].plain, {x for w in words[3:] for x in self._carried(w.raw, v)})
             return
+        plain = [w.plain for w in words[1:] if not w.plain.startswith("-")]
+        if first in ("mapfile", "readarray"):          # each line of what it reads, in a list
+            skip = {k + 1 for k, w in enumerate(words) if k and w.plain in ("-d", "-n", "-O", "-s", "-u", "-C", "-c")}
+            named = [w.plain for k, w in enumerate(words) if k and k not in skip and not w.plain.startswith("-")]
+            v.forget(named[-1] if named else "MAPFILE", {rules.ENV_FILE} if self._from_env_file(c, v) else None)
+            return
+        if first == "for" and len(words) > 3 and words[2].plain == "in":
+            # a loop over the words of a keys file: each of them, one after another
+            held = {x for w in words[3:] for x in self._carried(w.raw, v)}
+            v.forget(words[1].plain, held)
+            if rules.ENV_FILE in held:
+                v.lines_of = (v.lines_of or set()) | {words[1].plain}
+            return
         names = [w.plain for w in words[1:2]] if first in ("for", "select") else \
-            [w.plain for w in words[1:] if not w.plain.startswith("-")] if first in ("read", "unset") else ()
+            plain if first in ("read", "unset") else plain[1:2] if first == "getopts" else \
+            [n.partition("=")[0].rstrip("+-*/ ") for n in plain] if first == "let" else ()
         for n in names:
             v.forget(n)
+            if first == "unset":
+                v.text[n] = ""                         # known: it is empty from here on
         if first == "read" and v.lines_of is not None and len(names) == 1:
             v.holds[names[0]] = {rules.ENV_FILE}       # each line of the file, one after another
             v.lines_of.add(names[0])
@@ -475,7 +623,7 @@ class Walk:
         if "$" not in raw and "`" not in raw and "%" not in raw:
             return set()
         outside, inside = shelltext.substitutions(raw)
-        out = {x for n in rules.names_in(shelltext.unquoted_single(outside)) for x in v.held(n)}
+        out = rules.held_in(shelltext.unquoted_single(outside), v.held)
         if "${" + rules.PUT_IN in raw:                       # scriptcode wrote a value in: no quote keeps it out
             out |= {x for n in rules.names_in(raw) if n.startswith(rules.PUT_IN) for x in v.held(n)}
         for text in inside if depth < 5 else ():
@@ -532,7 +680,7 @@ class Walk:
                 out |= self._carried(t.raw, v, depth)
         for _delim, s, e in c.heredocs:
             if s not in c.literal:
-                out |= {x for n in rules.names_in(text[s:e]) for x in v.held(n)}
+                out |= rules.held_in(text[s:e], v.held)
         return out
 
     # -- what is printed (scripts only: the command itself has the hook's older rules)
@@ -547,7 +695,8 @@ class Walk:
         if shelltext.only_a_piece(name, words):
             return
         if name in shelltext.SHOWS:
-            if name == "sort" and any(w.plain.startswith(("-o", "--output")) for w in rest):
+            if name == "sort" and any(w.plain.startswith("--output") or (                 # -o x, -uo x
+                    w.plain.startswith("-") and not w.plain.startswith("--") and "o" in w.plain) for w in rest):
                 return
             if any(self.env_file_in(v.expand(w.plain)) for w in rest) or self._from_env_file(c, v):
                 self.shown(rules.ENV_FILE, where, line)
@@ -609,9 +758,12 @@ class Walk:
             self._run_shell(c, words, args, script, cwd, v)
         elif low in ("source", "."):
             if args and not self.env_file_in(args[0]):
-                self.file(args[0], cwd, "shell", depth + 1)
+                self.file(args[0], cwd, "shell", depth + 1, variables=v)     # what it sets, this script has
             elif args:
                 v.loads_env = True
+        elif low == "trap" and len(words) > 2 and not args[0].startswith("-"):
+            # the command of a trap runs when the script ends, or at the signal
+            self.shell(shelltext.inner_text(words[1]), cwd, script.where, depth + 1, None, v.copy())
         elif _PYTHON_RE.match(low):
             self._run_python(c, words, args, script, cwd)
         elif low in _PWSH:
@@ -672,7 +824,9 @@ class Walk:
             a = args[k]
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
                 if k + 1 < len(args):
-                    self.shell(v.expand(shelltext.inner_text(words[k + 2])), cwd, script.where, depth + 1, None, v.copy())
+                    # in '...' the new shell reads the names itself; in "..." this one has filled them in already
+                    inner = self._child(v) if words[k + 2].raw.startswith("'") else v.copy()
+                    self.shell(v.expand(shelltext.inner_text(words[k + 2])), cwd, script.where, depth + 1, None, inner)
                 return
             if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
                 k += 2
@@ -683,7 +837,8 @@ class Walk:
             self.file(a, cwd, "shell", depth + 1)
             return
         if c.heredocs:                              # bash <<'EOF'
-            self._code("shell", self._here_document(c, script), script, cwd, v.copy())
+            literal = c.heredocs[0][1] in c.literal     # <<'EOF': the new shell reads the names itself
+            self._code("shell", self._here_document(c, script), script, cwd, self._child(v) if literal else v.copy())
         for op, t in c.redirs:                      # bash < run.sh
             if op == "<" and t is not None:
                 self.file(v.expand(t.plain), cwd, "shell", depth + 1)

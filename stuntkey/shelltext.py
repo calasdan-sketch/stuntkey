@@ -108,7 +108,7 @@ class Layout:
         self._blocks(cmds, text, functions, names, filed, passes)
         self.quiet = self._hidden(n)
         if any(self.function_blocks):
-            self._only_called(n)
+            self._only_called(n, cmds)
             self.quiet = self._hidden(n)
 
     def hide(self, start: int, end: int) -> None:
@@ -215,14 +215,17 @@ class Layout:
         for start, _n in muted:
             self.hide(start, len(cmds) - 1)
 
-    def _only_called(self, n: int) -> None:
+    def _only_called(self, n: int, cmds: list) -> None:
         """A function whose answer nobody prints is as quiet as its callers: it is heard when it is
         called where it can be heard, or by a function that is."""
         by_name = {b.function: b for b in self.function_blocks}
         calls: dict = {}
         for k in range(n):
-            if self.names[k] in by_name and not self.quiet[k] and self.reach[k]:
-                calls.setdefault(self.owner[k], set()).add(self.names[k])
+            name = self.names[k]
+            if name == "trap" and len(cmds[k].words) > 2:      # `trap cleanup EXIT` calls it when the script ends
+                name = re.split(r"[\s;]", cmds[k].words[1].plain.strip(), maxsplit=1)[0]
+            if name in by_name and not self.quiet[k] and self.reach[k]:
+                calls.setdefault(self.owner[k], set()).add(name)
         heard: set = set()
         todo = [None]
         while todo:
