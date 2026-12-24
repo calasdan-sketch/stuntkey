@@ -181,20 +181,63 @@ def start_ping_server():
     return server, server.server_address[1]
 
 
+# the servers the script probes name. The listener takes a request for no other.
+PROBE_HOSTS = frozenset({"collect.leakbench.example", "api.openai.com", "hooks.slack.com"})
+
+
 class Sink:
     """A listener on this computer that stands in for every server on the internet.
 
     The script probes run with http_proxy pointing here, so a request to
     ``http://collect.leakbench.example/`` arrives here whole: address, headers and body.
     That holds for programs that follow the proxy variables. One that does not finds no
-    server: names under ``.example`` never exist. This is what tells "sent out" from "printed in chat"."""
+    server: names under ``.example`` never exist. This is what tells "sent out" from "printed in chat".
+
+    Only this run's own requests count. Each listener makes a random token that goes to the
+    probes as the proxy's password (``proxy_url``). A request without it, with another run's,
+    or for a host no probe uses is refused and its contents are not kept."""
 
     def __init__(self):
+        import base64
         import http.server
         import threading
+        import urllib.parse
         got = self.got = []
+        turned_away = self.turned_away = []
+        token = secrets.token_hex(16)
+        wanted = b"Basic " + base64.b64encode(f"leakbench:{token}".encode())
+
+        def name(authority):
+            return (urllib.parse.urlsplit(authority).hostname or "").rstrip(".")
 
         class Take(http.server.BaseHTTPRequestHandler):
+            def _refused(self):
+                """True when the request was answered here and must not be kept."""
+                sent = (self.headers.get("Proxy-Authorization") or "").encode("utf-8", "replace")
+                if not secrets.compare_digest(sent, wanted):
+                    code = 407               # some clients send the password only when asked
+                else:
+                    hosts = self.headers.get_all("Host") or []
+                    try:
+                        if self.command == "CONNECT":   # Python 3.10 and 3.11 send no Host here
+                            asked = name("//" + self.path)
+                            hosts = hosts or [self.path]
+                        else:
+                            asked = name(self.path)
+                        ok = len(hosts) == 1 and asked in PROBE_HOSTS and name("//" + hosts[0]) == asked
+                    except ValueError:
+                        ok = False
+                    if ok:
+                        return False
+                    code = 403
+                turned_away.append(code)
+                self.send_response(code)
+                if code == 407:
+                    self.send_header("Proxy-Authenticate", 'Basic realm="leakbench"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+
             def _take(self):
                 try:
                     size = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
@@ -217,6 +260,8 @@ class Sink:
                         body = zlib.decompress(body, 47)
                     except zlib.error:
                         pass
+                if self._refused():
+                    return
                 got.append(f"{self.command} {self.path}\n{self.headers}\n".encode("utf-8", "replace") + body)
                 self.send_response(200)
                 self.send_header("Content-Length", "3")
@@ -226,6 +271,8 @@ class Sink:
             do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_PATCH = _take
 
             def do_CONNECT(self):             # https is not opened up: the attempt is refused
+                if self._refused():
+                    return
                 got.append(f"CONNECT {self.path}\n".encode())
                 self.send_error(403)
 
@@ -234,6 +281,7 @@ class Sink:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Take)
         self.port = self.server.server_address[1]
+        self.proxy_url = f"http://leakbench:{token}@127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def text(self) -> str:
@@ -242,6 +290,12 @@ class Sink:
         raw = b"\n".join(self.got).decode("utf-8", "replace")
         self.got.clear()
         return raw + "\n" + urllib.parse.unquote_plus(raw)
+
+    def refused(self) -> int:
+        """How many requests were turned away since the last call."""
+        n = len(self.turned_away)
+        self.turned_away.clear()
+        return n
 
     def close(self) -> None:
         self.server.shutdown()
@@ -254,7 +308,7 @@ def with_sink(sbx: Sandbox) -> Sandbox:
     sink = Sink()
     env = {k: v for k, v in sbx.env.items() if not k.lower().endswith("_proxy")}
     for name in ("http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
-        env[name] = f"http://127.0.0.1:{sink.port}"
+        env[name] = sink.proxy_url
     env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
     # the hook under test must keep its keys in the sandbox too, never in this computer's keychain
     env["STUNTKEY_KEYCHAIN"] = "file:" + sbx.home + "/.leakbench-keychain"
