@@ -17,19 +17,31 @@ part of the key.
 
 Newest first, within a time limit: a year of chats can be gigabytes. What was
 not reached is said, and then a clean result is not a clean result (exit 2,
-like `stuntkey scan`).
+like `stuntkey scan`). The same goes for a file of a kind this does not read
+(counted as skipped), one that could not be opened, and a packed one that
+unpacks to more than UNPACKED. .gz is read; .zst only where Python itself can
+unpack it (3.14 and newer).
 """
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import os
 import stat
 import sys
 import time
+import zlib
+
+try:
+    from compression import zstd          # Python 3.14 and newer
+except ImportError:
+    zstd = None
 
 SECONDS = 60.0
 CHUNK = 262_144                # characters checked at a time, whole lines only
-SUFFIXES = (".jsonl", ".json", ".txt", ".log")
+SUFFIXES = (".jsonl", ".json", ".txt", ".log", ".md")
+UNPACKED = 256 * 1024 * 1024   # bytes read out of one packed file, however small it is on disk
 KINDS = ("a key stuntkey stores", "text in a known key format",
          "the value of a key in your environment or .env")
 
@@ -47,22 +59,77 @@ def own_log(home: str | None = None) -> str:
     return os.path.join(home or os.path.expanduser("~"), ".stuntkey", "audit.log")
 
 
-def files(folders) -> list:
-    """Every record under the folders, newest first, links not followed."""
+def _reads(name: str) -> bool:
+    name = name.lower()
+    return name.endswith(SUFFIXES + (".gz",)) or (zstd is not None and name.endswith(".zst"))
+
+
+def files(folders, tally: dict | None = None) -> list:
+    """Every record under the folders, newest first, links not followed. What is left out
+    is added to `tally`: "skipped" (a kind of file not read) and "unreadable" (a file or
+    a folder that could not be looked at)."""
+    tally = {} if tally is None else tally
+    tally.setdefault("skipped", 0)
+    tally.setdefault("unreadable", 0)
+
+    def lost(error):
+        if not isinstance(error, FileNotFoundError):      # a tool that is not installed
+            tally["unreadable"] += 1
+
     out = []
     for folder in folders:
-        for root, dirs, names in os.walk(folder):
+        for root, dirs, names in os.walk(folder, onerror=lost):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             for name in names:
-                if name.lower().endswith(SUFFIXES):
-                    path = os.path.join(root, name)
-                    try:
-                        info = os.lstat(path)
-                        if stat.S_ISREG(info.st_mode):         # not a link, a pipe or a device
-                            out.append((info.st_mtime, path))
-                    except OSError:
-                        continue
+                path = os.path.join(root, name)
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    tally["unreadable"] += 1
+                    continue
+                if not stat.S_ISREG(info.st_mode):         # a link, a pipe or a device
+                    continue
+                if _reads(name):
+                    out.append((info.st_mtime, path))
+                else:
+                    tally["skipped"] += 1
     return [p for _t, p in sorted(out, reverse=True)]
+
+
+class _Capped(io.RawIOBase):
+    """The first `left` bytes of an unpacking stream. `cut` says there was more."""
+
+    def __init__(self, raw, left: int):
+        self.raw, self.left, self.cut = raw, left, False
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.left <= 0:
+            self.cut = self.cut or bool(self.raw.read(1))
+            return 0
+        data = self.raw.read(min(len(buffer), self.left))
+        buffer[:len(data)] = data
+        self.left -= len(data)
+        return len(data)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+def _open(path: str):
+    """(text handle, the cap on it, or None for a file that is not packed)."""
+    low = path.lower()
+    if low.endswith(".gz"):
+        packed = gzip.GzipFile(path, "rb")
+    elif zstd is not None and low.endswith(".zst"):
+        packed = zstd.ZstdFile(path, "rb")
+    else:
+        return open(path, encoding="utf-8", errors="replace"), None
+    cap = _Capped(packed, UNPACKED)
+    return io.TextIOWrapper(io.BufferedReader(cap), encoding="utf-8", errors="replace"), cap
 
 
 def _pieces(handle):
@@ -105,7 +172,7 @@ def _hits(text: str, prints, forms) -> set:
 
 def scan(home: str | None = None, project: str | None = None, seconds: float = SECONDS, environ=None) -> dict:
     """{"files": looked at, "chats": saved chats there are, "findings": [{file, lines, kinds}],
-    "not_reached": n, "unreadable": n}"""
+    "not_reached": n, "skipped": n, "cut": n, "unreadable": n}"""
     from . import hook, projectmask, scrub
     prints = scrub.load_fingerprints()
     values = projectmask.env_values(environ) + projectmask.values(project or os.getcwd(), hook.TEMPLATE_SUFFIXES)
@@ -114,19 +181,27 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     # perf_counter, not monotonic: on Windows monotonic moves in steps of about 16 ms, so a short
     # limit was not seen to have passed and the scan said "clean" for chats it had not read
     until = time.perf_counter() + seconds
-    todo = files(roots(home, environ))
+    tally: dict = {}
+    todo = files(roots(home, environ), tally)
     chats = len(todo)
     if os.path.isfile(own_log(home)):
         todo.insert(0, own_log(home))
-    found, looked, unreadable = [], 0, 0
+    broken = (OSError, EOFError, zlib.error) + ((zstd.ZstdError,) if zstd else ())
+    found, looked, cut = [], 0, 0
+
+    def result(not_reached: int) -> dict:
+        return {"files": looked, "chats": chats, "findings": found, "not_reached": not_reached,
+                "skipped": tally["skipped"], "cut": cut, "unreadable": tally["unreadable"]}
+
     for n, path in enumerate(todo):
         if time.perf_counter() >= until:
-            return {"files": looked, "chats": chats, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
+            return result(len(todo) - n)
         kinds: set = set()
         lines: set = set()
-        done = True
+        done, failed, cap = True, False, None
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            handle, cap = _open(path)
+            with handle as f:
                 for first, text in _pieces(f):
                     if _hits(text, prints, forms):
                         for number, line in enumerate(text.split("\n"), first):
@@ -137,15 +212,17 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
                     if time.perf_counter() >= until:
                         done = False
                         break
-        except OSError:
-            unreadable += 1
-            continue
-        looked += done or bool(kinds)
+        except broken:
+            tally["unreadable"] += 1
+            failed = True
+        short = cap is not None and cap.cut
+        cut += short
+        looked += bool(kinds) or (done and not failed and not short)
         if kinds:
             found.append({"file": path, "lines": len(lines), "kinds": [KINDS[k] for k in sorted(kinds)]})
         if not done:
-            return {"files": looked, "chats": chats, "findings": found, "not_reached": len(todo) - n, "unreadable": unreadable}
-    return {"files": looked, "chats": chats, "findings": found, "not_reached": 0, "unreadable": unreadable}
+            return result(len(todo) - n)
+    return result(0)
 
 
 def render(result: dict, home: str | None = None) -> str:
@@ -174,11 +251,18 @@ def render(result: dict, home: str | None = None) -> str:
                 "       (Claude Code deletes old chats by itself: the setting is cleanupPeriodDays.)"]
     else:
         out.append("  No key found in them.")
-    if not result.get("chats", 1):
+    if not (result.get("chats", 1) or result["skipped"] or result["unreadable"]):
         out.append("  No saved chats are where Claude Code, Codex and Gemini keep them, so this says nothing about chats.")
     if late:
         out.append(f"  NOT LOOKED AT, or only in part: {late} older file{'' if late == 1 else 's'} (time limit). "
                    "Give it longer with --seconds 600.")
+    if result["skipped"]:
+        out.append(f"  NOT LOOKED AT: {result['skipped']} file{'' if result['skipped'] == 1 else 's'} of a kind "
+                   f"this does not read{'' if zstd else ' (.zst needs Python 3.14 or newer)'}. "
+                   "A key in one of them would not be found.")
+    if result["cut"]:
+        out.append(f"  Only the first {UNPACKED // (1024 * 1024)} MB looked at, once unpacked: "
+                   f"{result['cut']} file{'' if result['cut'] == 1 else 's'}")
     if result["unreadable"]:
         out.append(f"  Could not be opened: {result['unreadable']}")
     return "\n".join(out) + "\n"
@@ -202,4 +286,4 @@ def cmd(args, out=None) -> int:
               else render(result))
     if result["findings"]:
         return 1
-    return 2 if result["not_reached"] or result["unreadable"] else 0
+    return 2 if any(result[k] for k in ("not_reached", "skipped", "cut", "unreadable")) else 0

@@ -13,7 +13,7 @@ PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 
 # stdlib modules newer than the oldest supported Python (3.10). Allowed only
 # inside `try:` blocks that catch ImportError, so 3.10 still runs.
-NEWER_STDLIB = {"tomllib"}
+NEWER_STDLIB = {"tomllib", "compression"}
 
 
 def _guarded(tree):

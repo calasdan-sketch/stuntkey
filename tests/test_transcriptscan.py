@@ -1,5 +1,6 @@
 """`stuntkey scan --transcripts` and the sandbox entry `doctor` suggests. Made-up keys only."""
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -9,14 +10,14 @@ import unittest
 from unittest import mock
 
 import _isolation  # noqa: F401
-from stuntkey import cli, sandboxcheck, scrub, transcriptscan
+from stuntkey import cli, gitscan, sandboxcheck, scrub, transcriptscan
 
 STORED = "lb77aa0912bbcdef99aa12cd34ef5678"
 INENV = "Zq9abcDEF12345xyzzz1"
 FORMAT = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
 
 
-class Transcripts(unittest.TestCase):
+class Home(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="sktr")
         self.addCleanup(shutil.rmtree, self.home, True)
@@ -49,6 +50,8 @@ class Transcripts(unittest.TestCase):
             self.assertNotIn(key, out.getvalue() + err.getvalue())
         return code, out.getvalue()
 
+
+class Transcripts(Home):
     def test_clean(self):
         self.chat("a.jsonl", "nothing here, sk-xxxxxxxxxxxxxxxxxxxxxxxx is a stand-in")
         code, out = self.run_cli()
@@ -117,6 +120,144 @@ class Transcripts(unittest.TestCase):
         code, out = self.run_cli("--seconds", "0.0000001")
         self.assertEqual(code, 2)
         self.assertIn("NOT LOOKED AT, or only in part: 1", out)
+
+
+class PackedAndSkipped(Home):
+    """A chat this does not read must never make the scan look clean."""
+
+    def path(self, name):
+        folder = os.path.join(self.home, ".claude", "projects", "p")
+        os.makedirs(folder, exist_ok=True)
+        return os.path.join(folder, name)
+
+    def raw(self, name, data):
+        with open(self.path(name), "wb") as f:
+            f.write(data)
+
+    def result(self):
+        code, out = self.run_cli("--json")
+        return code, json.loads(out)["transcripts"]
+
+    def test_a_key_in_a_gz_chat_is_found(self):
+        self.raw("a.jsonl.gz", gzip.compress(("fine\n" + STORED + "\n").encode()))
+        code, got = self.result()
+        self.assertEqual((code, got["files"], got["chats"], got["skipped"]), (1, 1, 1, 0))
+        self.assertEqual(got["findings"][0]["lines"], 1)
+
+    def test_a_kind_that_is_not_read_is_counted_and_is_not_clean(self):
+        self.chat("a.jsonl", "fine")
+        self.raw("b.jsonl.bz2", b"BZh9")
+        code, got = self.result()
+        self.assertEqual((code, got["files"], got["skipped"]), (2, 1, 1))
+        code, out = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("NOT LOOKED AT: 1 file of a kind", out)
+
+    def test_only_skipped_files_are_not_called_no_chats(self):
+        self.raw("a.bin", b"x")
+        self.assertNotIn("No saved chats", self.run_cli()[1])
+
+    def test_a_found_key_still_exits_1(self):
+        self.chat("a.jsonl", STORED)
+        self.raw("b.bin", b"x")
+        self.assertEqual(self.run_cli()[0], 1)
+
+    def test_md_notes_are_read(self):
+        self.raw("MEMORY.md", ("note " + STORED).encode())
+        self.assertEqual(self.run_cli()[0], 1)
+
+    def test_zst_without_python_314_is_skipped(self):
+        self.raw("a.jsonl.zst", b"\x28\xb5\x2f\xfd")
+        with mock.patch.object(transcriptscan, "zstd", None):
+            code, got = self.result()
+            self.assertEqual((code, got["skipped"]), (2, 1))
+            self.assertIn("3.14", self.run_cli()[1])
+
+    @unittest.skipIf(transcriptscan.zstd is None, "zstd came with Python 3.14")
+    def test_zst_with_python_314_is_read(self):
+        self.raw("a.jsonl.zst", transcriptscan.zstd.compress((STORED + "\n").encode()))
+        self.assertEqual(self.run_cli()[0], 1)
+        self.raw("a.jsonl.zst", b"not zstd at all")
+        self.assertEqual(self.result()[1]["unreadable"], 1)
+
+    def test_a_broken_gz_is_not_clean(self):
+        whole = gzip.compress(b"fine\n" * 1000)
+        for data in (b"not gzip", whole[:len(whole) // 2], whole[:10] + b"\xff" * 40):
+            self.raw("a.jsonl.gz", data)
+            code, got = self.result()
+            self.assertEqual((code, got["unreadable"], got["files"]), (2, 1, 0), data[:12])
+
+    def test_the_unpacked_size_is_capped(self):
+        self.raw("a.jsonl.gz", gzip.compress(b"a " * 5000 + STORED.encode()))     # one long line
+        with mock.patch.object(transcriptscan, "UNPACKED", 1000):
+            code, got = self.result()
+            self.assertEqual((code, got["cut"], got["files"], got["findings"]), (2, 1, 0, []))
+            self.assertIn("Only the first", self.run_cli()[1])
+        self.assertEqual(self.run_cli()[0], 1)
+
+    def test_exactly_the_cap_is_not_cut(self):
+        self.raw("a.jsonl.gz", gzip.compress(b"a" * 1000))
+        with mock.patch.object(transcriptscan, "UNPACKED", 1000):
+            code, got = self.result()
+        self.assertEqual((code, got["cut"], got["files"]), (0, 0, 1))
+
+    def test_a_file_that_lstat_cannot_look_at_is_counted(self):
+        self.chat("a.jsonl", "fine")
+        self.chat("gone.jsonl", "fine")
+        real = os.lstat
+
+        def lstat(path, *a, **k):
+            if str(path).endswith("gone.jsonl"):
+                raise PermissionError(13, "no")
+            return real(path, *a, **k)
+        with mock.patch.object(transcriptscan.os, "lstat", lstat):
+            code, got = self.result()
+        self.assertEqual((code, got["unreadable"]), (2, 1))
+
+    def test_a_folder_that_cannot_be_listed_is_counted(self):
+        def walk(folder, onerror=None):
+            onerror(PermissionError(13, "no", folder))
+            onerror(FileNotFoundError(2, "not installed", folder))
+            return iter(())
+        tally = {}
+        with mock.patch.object(transcriptscan.os, "walk", walk):
+            transcriptscan.files(["x"], tally)
+        self.assertEqual(tally, {"skipped": 0, "unreadable": 1})
+
+
+class SandboxOnWindows(unittest.TestCase):
+    def rows(self, platform):
+        checks = []
+
+        def add(name, ok, detail, fix="", info=False, gap=False):
+            checks.append((name, (ok or info) and not gap, detail, info))
+        with mock.patch.object(sandboxcheck.sys, "platform", platform), \
+                mock.patch("stuntkey.selftest.checked", return_value=(1, 1, True)):
+            gitscan._doctor_stuntkey_checks(add)
+        return [c for c in checks if c[0] == "Claude Code sandbox"]
+
+    def test_native_windows_does_not_read_ok(self):
+        for platform in ("win32", "cygwin", "msys"):
+            (_name, ok, detail, info), = self.rows(platform)
+            self.assertFalse(ok, platform)
+            self.assertTrue(info)                     # and doctor does not fail for it
+            self.assertTrue(detail.startswith("not covered without WSL2"), detail)
+
+    def test_elsewhere_it_is_as_before(self):
+        for platform in ("linux", "darwin"):
+            (_name, ok, detail, _info), = self.rows(platform)
+            self.assertTrue(ok, platform)
+            self.assertNotIn("not covered", detail)
+
+    def test_it_does_not_make_doctor_fail(self):
+        with mock.patch.object(sandboxcheck, "native_windows", return_value=True), \
+                mock.patch("stuntkey.selftest.checked", return_value=(1, 1, True)):
+            got = gitscan.doctor()
+        row, = [c for c in got["checks"] if c["check"] == "Claude Code sandbox"]
+        self.assertFalse(row["ok"])
+        self.assertEqual(got["ok"], all(c["ok"] for c in got["checks"] if c is not row))
+        text = gitscan.format_doctor(got)
+        self.assertIn("[info] Claude Code sandbox: not covered without WSL2", text)
 
 
 class SandboxEntry(unittest.TestCase):

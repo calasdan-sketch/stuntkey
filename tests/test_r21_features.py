@@ -317,6 +317,10 @@ class SandboxDoctorRow(unittest.TestCase):
         self.proj = tempfile.mkdtemp(prefix="sk21p")
         for d in (self.home, self.proj):
             self.addCleanup(shutil.rmtree, d, True)
+        # these are about the settings files; Windows itself has its own answer (test_transcriptscan.py)
+        p = mock.patch.object(sandboxcheck, "native_windows", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
 
     def settings(self, base, data, name="settings.json"):
         os.makedirs(os.path.join(base, ".claude"), exist_ok=True)

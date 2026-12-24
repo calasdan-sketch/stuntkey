@@ -29,6 +29,12 @@ import sys
 
 DOCS_URL = "https://code.claude.com/docs/en/sandboxing"
 DOCS_FETCHED = "2026-12-22"
+NOT_COVERED = "not covered without WSL2"
+
+
+def native_windows(platform: str | None = None) -> bool:
+    """Windows itself, Git Bash and Cygwin included. WSL reads as linux."""
+    return (platform or sys.platform) in ("win32", "cygwin", "msys")
 
 
 def _load(path: str):
@@ -114,7 +120,14 @@ def cmd_setting() -> int:
 
 
 def advisory(project: str | None = None, home: str | None = None) -> tuple[str, str]:
-    """(detail, fix) for one doctor row. Always informational."""
+    """(detail, fix) for one doctor row. Never makes doctor fail."""
+    if native_windows():      # the sandbox does not run here, whatever the settings files say
+        return (NOT_COVERED + ": keys reaching the programs your agent's commands start. On Windows "
+                "itself Claude Code's sandbox does not run, so nothing keeps a key in your environment "
+                "or .env away from them. The hook reads a script before it runs, but it cannot see all "
+                "that a program does (FROM-DOCS, " + DOCS_URL + ", fetched " + DOCS_FETCHED + ")",
+                "Run your agent inside WSL2 with the sandbox on, and run `stuntkey doctor "
+                "--sandbox-setting` there")
     found = scan_settings(project, home)["sources"]
     credentialed = {k: v for k, v in found.items()
                     if v["env_deny"] or v["env_mask"] or v["file_deny"] or v["file_mask"]}

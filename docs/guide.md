@@ -530,7 +530,7 @@ stuntkey doctor --sandbox-setting    # print the Claude Code sandbox setting tha
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
 stuntkey scan --agent-configs        # look for keys written into AI app settings (.mcp.json, .claude, .cursor, .codex, .gemini); files over 1 MB are skipped and listed; --json prints only this result
-stuntkey scan --transcripts          # look for keys in the saved chats of Claude Code, Codex and Gemini; --seconds 600 gives it longer (default 60); exit 1 found, 2 not everything was read, 0 none
+stuntkey scan --transcripts          # look for keys in the saved chats of Claude Code, Codex and Gemini; --seconds 600 gives it longer (default 60); exit 1 found, 2 not everything was read (skipped kinds of file included), 0 none
 stuntkey verify [--json]             # proves the rules hold using its own copy of stuntkey, a pretend server and a made-up key in a throwaway folder; not tested against a live Claude
 stuntkey explain [--since 7d]        # the last week in plain sentences, read from the activity log (so only what the log recorded)
 stuntkey age [--warn 90]             # keys older than 90 days; STUNTKEY_AGE_WARN changes the number; counts only keys stuntkey saved or rotated; always exits 0

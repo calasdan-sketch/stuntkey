@@ -208,9 +208,10 @@ def doctor(env=None, which=shutil.which) -> dict:
     from . import keychain as keychain_mod
     checks = []
 
-    def add(name: str, ok: bool, detail: str, fix: str = "", info: bool = False):
+    def add(name: str, ok: bool, detail: str, fix: str = "", info: bool = False, gap: bool = False):
         # info: shown as [info], never makes the result "not ready"
-        checks.append({"check": name, "ok": ok or info, "detail": detail, "fix": fix,
+        # gap: an [info] row for something that is not protected, so it does not read ok
+        checks.append({"check": name, "ok": (ok or info) and not gap, "detail": detail, "fix": fix,
                        "info": info})
 
     add("python", sys.version_info >= (3, 10), platform.python_version(),
@@ -250,7 +251,7 @@ def doctor(env=None, which=shutil.which) -> dict:
     _doctor_stuntkey_checks(add)
     from . import migrate
     migrate.doctor_checks(add)
-    return {"ok": all(c["ok"] for c in checks), "checks": checks}
+    return {"ok": all(c["ok"] or c["info"] for c in checks), "checks": checks}
 
 
 def _doctor_stuntkey_checks(add) -> None:
@@ -277,12 +278,14 @@ def _doctor_stuntkey_checks(add) -> None:
                 "Fix: stuntkey hook install", info=True)
     except Exception as e:                                   # noqa: BLE001
         add("AI tools", False, f"could not check ({type(e).__name__})", "")
+    gap = False
     try:
         from . import sandboxcheck
+        gap = sandboxcheck.native_windows()
         detail, fix = sandboxcheck.advisory()
-        add("Claude Code sandbox", True, detail, fix, info=True)
+        add("Claude Code sandbox", True, detail, fix, info=True, gap=gap)
     except Exception as e:                                   # noqa: BLE001
-        add("Claude Code sandbox", True, f"could not check ({type(e).__name__})", "", info=True)
+        add("Claude Code sandbox", True, f"could not check ({type(e).__name__})", "", info=True, gap=gap)
     try:
         from . import selftest
         # one short line first (to stderr, so --json stays clean), and a clean

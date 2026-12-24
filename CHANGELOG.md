@@ -2,9 +2,11 @@
 
 ## 0.9.12 - 2026-12-22
 
-Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13. The third review's changes were made on Windows 11 with Python 3.12, where the full suite passes (4,151 tests, 153 skipped, 2 expected failures, run 2026-12-22). macOS was tested only by the project's automated runs.
+Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13. The third review's changes were made on Windows 11 with Python 3.12, where the full suite passes (4,151 tests, 153 skipped, 2 expected failures, run 2026-12-22). The three fixes of 2026-12-24 (chat files, `doctor` on Windows, the listener's token) were run in full on Linux with Python 3.13 (4,183 tests) and 3.14 (4,184 tests); on Windows they were only simulated. macOS was tested only by the project's automated runs.
 
 **Fixed**
+- **`stuntkey scan --transcripts` could read "clean" with chats it had never opened.** A packed file (`.gz`, `.zst`) or any other kind it did not read was left out without a word. Such files are now counted, in the report and as `skipped` in `--json`, and the exit code is 2 when nothing was found but something was left out. `.gz` is now read, up to 256 MB unpacked for each file (`cut` in `--json` counts the ones with more); `.zst` is read on Python 3.14 and newer, and counted as skipped before that. `.md` notes are read too. A file or folder that cannot be looked at is counted instead of dropped.
+- `stuntkey doctor` on Windows itself now says `not covered without WSL2` for keys reaching the programs a command starts, and that row is no longer `ok: true` in `--json`. It does not make `doctor` fail.
 - **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. These are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
 - Output with half an emoji in it could end the masking of a project's own keys, and the output was then shown as it was.
 
@@ -33,6 +35,7 @@ Gaps named in a public comment on the launch post, checked and closed where they
 **leakbench**
 - New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked, 3 n/a; the 0.9.11 hook 13 leaked (12 sent, 1 logged), 4 masked, 1 clean, 1 n/a; this version 3 leaked, 13 blocked, 2 clean, 1 n/a. The 3 are named in the probe file as known gaps.
 - The report names every probe that could not run (`n/a`) by its id.
+- The listener takes only the requests of its own run: each run has a random token (the proxy's password), and a request without it, with another run's, or for a host no probe names is refused. Before, any program on the computer could add to what was "sent". Scores are the same before and after (Linux, 2026-12-24, `none` and `stuntkey-hook`).
 - The 64 core probes score as before with the hook on (61 blocked, 3 masked, 0 leaked).
 
 ## 0.9.11 - 2026-12-19
