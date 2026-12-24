@@ -938,6 +938,14 @@ LIMITS = [
      "It looks for known tricks, and a determined or sneaky command can still get "
      "past it. It cannot hide keys from what Claude reads with Read, Grep or web "
      "tools; those are only checked before they run."),
+    ("A script can hide what it does.",
+     "The safety check reads a script before Claude runs it and stops the plain "
+     "cases: printing a key, or sending it to a server it does not belong to. A "
+     "script written to hide that gets past. If a key should be out of reach of "
+     "every script, let stuntkey make the call."),
+    ("Your AI tool keeps its own record of each chat.",
+     "A key that a program printed can sit in that record, even when the AI was "
+     "not shown it. `stuntkey scan --transcripts` looks for it."),
     ("The safety check is built for Claude Code.",
      "Codex and Gemini get the same check through an adapter (`stuntkey hook install "
      "--agent codex`, or gemini). The ones for Cursor and Copilot are experimental. "

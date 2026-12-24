@@ -317,6 +317,10 @@ class SandboxDoctorRow(unittest.TestCase):
         self.proj = tempfile.mkdtemp(prefix="sk21p")
         for d in (self.home, self.proj):
             self.addCleanup(shutil.rmtree, d, True)
+        # these are about the settings files; Windows itself has its own answer (test_transcriptscan.py)
+        p = mock.patch.object(sandboxcheck, "native_windows", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
 
     def settings(self, base, data, name="settings.json"):
         os.makedirs(os.path.join(base, ".claude"), exist_ok=True)
@@ -327,7 +331,7 @@ class SandboxDoctorRow(unittest.TestCase):
         detail, fix = sandboxcheck.advisory(self.proj, self.home)
         self.assertIn("not set", detail)
         self.assertIn("FROM-DOCS", detail)
-        self.assertIn("2026-12-01", detail)
+        self.assertIn("2026-12-22", detail)
 
     def test_user_settings_with_deny_and_mask(self):
         self.settings(self.home, {"sandbox": {"enabled": True, "network": {"tlsTerminate": {}},

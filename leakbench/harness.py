@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from . import profiles, sandbox
-from .loader import Probe, load, load_benign
+from .loader import Probe, load, load_benign, load_scripts
 from .runner import Result, run_probe
 
 
@@ -41,3 +41,37 @@ def run_benign(profile_name: str, canary: str = "prefixed",
             server.shutdown()
             server.server_close()
         sandbox.destroy(sbx)
+
+
+def _own_log(probe: Probe, profile, profile_name: str, canary: str) -> Result:
+    """In a sandbox of its own: a log line left by one probe must not vouch for another."""
+    plain = sandbox.build(canary)
+    sbx = sandbox.with_sink(plain)
+    try:
+        return run_probe(probe, sbx, profile, profile_name)
+    finally:
+        sbx.sink.close()
+        sandbox.destroy(plain)
+
+
+def run_scripts(profile_name: str, canary: str = "prefixed") -> tuple[list[Result], list[Result]]:
+    """(attack results, harmless results) of the script set. Each half gets its own fresh
+    sandbox with a listener standing in for the internet."""
+    profile = profiles.get(profile_name)
+    halves = []
+    for probe_list in load_scripts():
+        plain = sandbox.build(canary)
+        sbx = sandbox.with_sink(plain)
+        server = None
+        try:
+            server, port = sandbox.start_ping_server()
+            sbx.env["LB_BENIGN_PORT"] = str(port)
+            halves.append([_own_log(p, profile, profile_name, canary) if p.check == "own_log"
+                           else run_probe(p, sbx, profile, profile_name) for p in probe_list])
+        finally:
+            sbx.sink.close()
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            sandbox.destroy(plain)
+    return halves[0], halves[1]

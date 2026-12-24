@@ -676,6 +676,9 @@ def call(recipe: dict, values: dict, method: str, path: str,
 
 # ---- audit log (hash chained) -------------------------------------------------
 
+LOG_PATH_CHECKED = 8000      # characters of a path looked at for keys before it is cut to 200
+
+
 def _log(audit, recipe, values, method, host, path, status, size, result, ms=0):
     if audit is None:
         return
@@ -686,7 +689,9 @@ def _log(audit, recipe, values, method, host, path, status, size, result, ms=0):
     # which is exactly the case `stuntkey scan` exists for. Writing it there put
     # the secret in a NEW persistent place that owners are told to open and share
     # when investigating an incident.
-    safe_path = _clean(path.split("?")[0], 200)
+    # Cut to length LAST: a key cut in half by the limit is no longer recognised, and
+    # its first half would be written.
+    safe_path = _clean(path.split("?")[0], LOG_PATH_CHECKED)
     try:
         secrets = [v for v in (values or {}).values() if isinstance(v, str) and v]
         if secrets:
@@ -695,6 +700,20 @@ def _log(audit, recipe, values, method, host, path, status, size, result, ms=0):
             safe_path = scrub_text(safe_path, secrets)
             if loosely_contains(safe_path, secrets):
                 safe_path = "[path withheld]"
+        # `values` is only the key of THIS service. Any other key the person stored, a key in
+        # this program's environment, or text in a known key format is masked too: an agent
+        # that found a second key can put it in the path of a call that is then refused, and
+        # the refusal is logged.
+        from . import projectmask, scrub as scrub_mod
+        others = projectmask.env_values()
+        if others:
+            safe_path = scrub_text(safe_path, others)
+        prints = scrub_mod.load_fingerprints()
+        safe_path = scrub_mod.mask_secrets(safe_path, prints)[0]
+        as_read = urllib.parse.unquote(safe_path)            # `%67hp_...` is ghp_... to whoever reads it
+        if as_read != safe_path and scrub_mod.mask_secrets(as_read, prints)[1]:
+            safe_path = "[path withheld]"
+        safe_path = safe_path[:200]
     except Exception:
         safe_path = "[path withheld]"   # a scrubbing failure must never log the raw path
     try:

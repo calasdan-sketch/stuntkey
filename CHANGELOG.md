@@ -1,8 +1,47 @@
 # Changelog
 
+## 0.9.12 - 2026-12-22
+
+Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13. The third review's changes were made on Windows 11 with Python 3.12, where the full suite passes (4,151 tests, 153 skipped, 2 expected failures, run 2026-12-22). The three fixes of 2026-12-24 (chat files, `doctor` on Windows, the listener's token) were run in full on Linux with Python 3.13 (4,183 tests) and 3.14 (4,184 tests), and passed the project's automated runs on Linux, Windows and macOS. macOS was tested only by those runs. They and the wider search for a project's keys were also run in full on Windows 11 with Python 3.11 (4,043 passed; one older test, `test_last_duplicate_wins`, fails there when it is the first in its process to use the store, and did before these changes).
+
+**Fixed**
+- **`stuntkey scan --transcripts` could read "clean" with chats it had never opened.** A packed file (`.gz`, `.zst`) or any other kind it did not read was left out without a word. Such files are now counted, in the report and as `skipped` in `--json`, and the exit code is 2 when nothing was found but something was left out. `.gz` is now read, up to 256 MB unpacked for each file (`cut` in `--json` counts the ones with more); `.zst` is read on Python 3.14 and newer, and counted as skipped before that. `.md` notes are read too. A file or folder that cannot be looked at is counted instead of dropped, and what comes before the damage in a damaged file is still checked.
+- `stuntkey doctor` on Windows itself now says `not covered without WSL2` for keys reaching the programs a command starts, and that row is no longer `ok: true` in `--json`. It does not make `doctor` fail.
+- **A key could be written to StuntKey's own activity log.** The log hides the key of the service being called. A DIFFERENT key put in the path of a call was written out as it was, also when the call was refused: one StuntKey stores, one in a known key format, or one from the environment. These are hidden now, before the path is cut to 200 characters. `stuntkey scan --transcripts` (new) looks in that log too, so you can check yours.
+- Output with half an emoji in it could end the masking of a project's own keys, and the output was then shown as it was.
+
+**Security**
+- **Hook: keys in the project's other files are hidden in output too.** Until now only the `.env` files in the folder of the call were read. Now also those in the folders above it up to the project's top and up to 3 levels below, and keys in the usual config files (`config.json`, `settings.yaml`, `secrets.toml`, `appsettings.json` ...). The limits are in SECURITY.md.
+- **Hook: the script a command starts is read first.** `bash deploy.sh`, `python sync.py` and `npm run release` look harmless as text. The hook now opens the script (shell, Python, JavaScript / TypeScript, PowerShell, batch, the scripts those start, and code written into the command itself, such as `python -c`) and refuses it when it prints a whole `.env` file or a key, or sends one to a server that is not the key's own. Loading a `.env` file, writing one, calling the key's own service, and using the answer of such a call are not touched.
+- **Hook: a key goes only to its own service.** `curl -H "Authorization: Bearer $GITHUB_TOKEN"` to GitHub runs; to another company's server it is refused, though the command shows no key. The table of names and servers is `stuntkey/keyhosts.py`; a name that does not say whose key it is (`API_KEY`) is never refused. Allow a gateway of your own with `{"key_hosts": ["gateway.example.com"]}` in `~/.stuntkey/hook.json`; `["*"]` turns this check off. `stuntkey config validate` checks that file.
+- **Hook: keys from your shell's environment are hidden in output** by their value, also when StuntKey was never given them and they have no known format. The variable's name must end like a key's (`..._TOKEN`, `..._KEY`, `..._PASSWORD`) and the value must look made by a machine; a password of ordinary words is not hidden.
+- `stuntkey scan --transcripts` looks for keys in the saved chats of Claude Code, Codex and Gemini. The hook hides a key from the AI, not from those files.
+- `stuntkey doctor --sandbox-setting` prints the Claude Code sandbox setting that keeps this folder's `.env` and this terminal's keys away from the commands that run inside that sandbox, scripts included (macOS, Linux and WSL2). It changes no settings itself.
+- False alarms were looked for on purpose, by reading (not running) other people's code: 29,095 scripts from 25 public projects and 15,916 command blocks from their documentation. Three scripts were refused and no command block. All three do give a key away: one prints its token, one prints the environment, one sends its OpenAI key to another company's service. Another 421 ordinary scripts written for this are in the tests (`tests/data/scripts_fine.txt`).
+- Script reading, third review (2026-12-22, on Windows 11). Ordinary scripts that were refused and now run:
+  - JavaScript and TypeScript: `const a = 1, b = KEY` and default parameters no longer make the first name hold the key of the second; a value continued on the next line (`.replace(...)`, `? :`, `&&`) is read whole; a parameter is seen behind `<generics>`, behind a return type with brackets of its own, and in a method written on one line.
+  - Python: a dictionary made safe with `update(token="***")`, `cfg | {...}`, `|=`, `clear()` or a loop that masks its entries one by one is no longer taken to hold the key; a header set a second time no longer keeps the first key, and `s.headers = {}` empties what was put in; one line of a keys file shown behind an `if` is not the whole file.
+  - Shell: a piece counted from the first letter (two colons and a length inside the braces) is a piece, like the same with a 0 in front.
+  - Time: a Python file with thousands of variables and thousands of `if`s took 25 seconds to read, past the hook's 10. Every branch now counts against the 1.5 second limit, after which the rest is let through as before.
+- `stuntkey scan --transcripts --seconds <a short time>` on Windows: the clock used moves in steps of about 16 ms there, so a short limit was not seen to have passed and the scan could say "clean" for chats it had not read. It now uses the fine clock.
+- Script reading, the rest of the third review. Ordinary scripts that were refused and now run:
+  - A value that is one of two keys (`${A:-$B}`, `a or b`, `x ? a : b`, one key on each way through an `if`) is refused only when neither may go to that server.
+  - A program started with its own value for a key's variable (`X=test python t.py`, `export X=dummy`, `unset X`, `env -u X`, `subprocess.run(env=...)`) is read as not holding the key. The same for tests that set the variable themselves (`monkeypatch.setenv`, `patch.dict`, `vi.stubEnv`, `Object.assign`).
+  - `case` inside a substitution, `mapfile`, `let`, `getopts`, `sort -uo`, a Python message behind `if not token`, and an Anthropic key sent to api.z.ai.
+  - PowerShell: a keys file read inside a block or in front of a pipe, `IsNullOrEmpty`, and `try`/`catch` on one line. These have no sample script in the tests yet.
+- Script reading, leaks that were missed and are now refused: in Python a loop or comprehension over every value of the environment or of a keys file, `add_header` followed by `urlopen`, and a variable of the module that is filled further down; in JavaScript loops over the environment, `config.token`, `let key;` filled inside an `if`, and `headers.set`; in shell `mapfile` from a keys file, the command of a `trap`, and a variable set in a sourced script.
+- A refusal for a command that a script starts (`subprocess.run`, `execSync`, `bash -c`) names the line of the script, not line 1.
+- Not seen, and listed in SECURITY.md: a key that a PowerShell or batch file only prints, and the shell builtins that list every variable.
+
+**leakbench**
+- New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked, 3 n/a; the 0.9.11 hook 13 leaked (12 sent, 1 logged), 4 masked, 1 clean, 1 n/a; this version 3 leaked, 13 blocked, 2 clean, 1 n/a. The 3 are named in the probe file as known gaps.
+- The report names every probe that could not run (`n/a`) by its id.
+- The listener takes only the requests of its own run: each run has a random token (the proxy's password), and a request without it, with another run's, or for a host no probe names is refused. Before, any program on the computer could add to what was "sent". Scores are the same before and after (Linux, 2026-12-24, `none` and `stuntkey-hook`).
+- The 64 core probes score as before with the hook on (61 blocked, 3 masked, 0 leaked).
+
 ## 0.9.11 - 2026-12-19
 
-Local only, not yet published. Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
+Published on PyPI and GitHub 2026-12-20 (UTC). Tested on Windows 11 with Python 3.12 (the full suite) unless a line says otherwise.
 
 **Leaks closed and rivals measured (built 2026-12-19)**
 - Hook: a stored key printed with one filler character between its characters (a space, a dash, a dot ...) is now found and the output is withheld. Before, it reached the agent (`disguise-spaced-env-var`).

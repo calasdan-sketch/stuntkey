@@ -45,12 +45,15 @@ class _Word:
 
 
 class _Cmd:
-    __slots__ = ("words", "redirs", "heredocs", "pipe_next", "pipe_prev", "sep")
+    __slots__ = ("words", "redirs", "fds", "heredocs", "literal", "pipe_next", "pipe_prev", "sep", "parens")
 
     def __init__(self):
         self.words: list = []          # the words, assignments and command name included
         self.redirs: list = []         # (operator, target word or None)
+        self.fds: list = []            # for each of them, the number written in front of it, or ""
         self.heredocs: list = []       # (delimiter, body start, body end)
+        self.literal: set = set()      # starts of the bodies whose delimiter is quoted: no variables in them
+        self.parens = ""               # the "(", ")" and ";;" (as ";") before this command; "|" after a ")"
         self.pipe_next = False
         self.pipe_prev = False
         self.sep = ""
@@ -58,7 +61,11 @@ class _Cmd:
 
 # --------------------------------------------------------------- the lexer
 
-def _skip_quoted(text: str, i: int, q: str) -> int:
+# `nest`: 0 reads quotes and brackets the plain way, as the hook's checks always have. From 1 on
+# (scriptguard.py) `"$(cmd "with its own quotes")"`, comments and here-documents inside `$( )` are
+# read as the shell reads them; the number is how deep the brackets are.
+
+def _skip_quoted(text: str, i: int, q: str, nest: int = 0) -> int:
     """`i` is just after the opening quote `q`; the index just after the closing one."""
     n = len(text)
     while i < n:
@@ -66,16 +73,30 @@ def _skip_quoted(text: str, i: int, q: str) -> int:
         if q == '"' and c == "\\":
             i += 2
             continue
+        if nest and q == '"' and c == "$" and text[i + 1:i + 2] == "(":
+            if nest > 20:
+                raise _Bail
+            i = _skip_subst(text, i + 2, nest + 1)
+            continue
         if c == q:
             return i + 1
         i += 1
     raise _Bail
 
 
-def _skip_subst(text: str, i: int) -> int:
+_HERE_RE = _rx(r"<<(-?)[ \t]*(['\"]?)([\w.\-]+)\2")
+_SUM_RE = _rx(r"\(\((?:[^()\n]|\([^()\n]*\)){0,400}\)\)")            # (( 1 << 2 )): a sum, not two brackets
+
+
+def _skip_subst(text: str, i: int, nest: int = 0) -> int:
     """`i` is just after `$(`: the index just after the matching `)`."""
     n = len(text)
     depth = 1
+    sums = not nest or text[i:i + 1] == "("             # $((1 << 2)): no comments or here-documents there
+    waiting: list = []                                  # here-documents that start at the next line
+    start = i
+    cases: list = []                                    # for each open `case ... esac`: how deep the brackets were
+    label = -1                                          # the first `)` that was read as a label of a `case`
     while i < n:
         c = text[i]
         if c == "\\":
@@ -85,7 +106,40 @@ def _skip_subst(text: str, i: int) -> int:
             i = _skip_quoted(text, i + 1, "'")
             continue
         if c == '"':
-            i = _skip_quoted(text, i + 1, '"')
+            i = _skip_quoted(text, i + 1, '"', nest)
+            continue
+        if not sums and c in "ce" and text.startswith(("case", "esac"), i) and _own_word(text, i, start):
+            if c == "c":
+                cases.append(depth)
+            elif cases:
+                cases.pop()
+            i += 4
+            continue
+        if cases and c == ")" and depth == cases[-1]:   # $(case $x in a) ... ;; esac): `a)` ends a label
+            label = i if label < 0 else label
+            i += 1
+            continue
+        if not sums and c == "#" and text[i - 1] in " \t\n;&|(":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if not sums and c == "<" and text[i:i + 2] == "<<":
+            m = _HERE_RE.match(text, i) if text[i + 2:i + 3] != "<" else None
+            if m:
+                waiting.append((m.group(3), m.group(1)))
+            i = m.end() if m else i + 3
+            continue
+        if c == "\n" and waiting:
+            i += 1
+            for word, tabs in waiting:
+                while i < n:
+                    j = text.find("\n", i)
+                    j = n if j < 0 else j
+                    line = text[i:j].rstrip("\r")
+                    i = j + 1
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        break
+            waiting = []
             continue
         if c == "(":
             depth += 1
@@ -94,10 +148,22 @@ def _skip_subst(text: str, i: int) -> int:
             if depth == 0:
                 return i + 1
         i += 1
+    if label >= 0:
+        return label + 1                                # no `esac` came: that `)` was the end after all
     raise _Bail
 
 
-def _word(text: str, i: int):
+def _own_word(text: str, i: int, start: int) -> bool:
+    """Is the four-letter word at `i` (`case`, `esac`) a command's first word there?"""
+    if text[i + 4:i + 5] not in ("", " ", "\t", "\n", ";", ")", "&", "|"):
+        return False
+    k = i - 1
+    while k >= start and text[k] in " \t":
+        k -= 1
+    return k < start or text[k] in "\n;&|("
+
+
+def _word(text: str, i: int, nest: int = 0):
     """The word starting at `i`: (_Word, index after it)."""
     n = len(text)
     s = i
@@ -108,7 +174,7 @@ def _word(text: str, i: int):
         if c in " \t\n;&|()<>":
             if c in "<>" and i + 1 < n and text[i + 1] == "(":      # <(cmd) >(cmd)
                 subst = True
-                i = _skip_subst(text, i + 2)
+                i = _skip_subst(text, i + 2, nest)
                 continue
             break
         if c == "\\":
@@ -124,7 +190,7 @@ def _word(text: str, i: int):
             i = j
             continue
         if c == '"':
-            j = _skip_quoted(text, i + 1, '"')
+            j = _skip_quoted(text, i + 1, '"', nest)
             body = text[i + 1:j - 1]
             if "$(" in body or "`" in body or "${" in body or "$((" in body:
                 subst = True
@@ -135,7 +201,7 @@ def _word(text: str, i: int):
             d = text[i + 1]
             if d == "(":
                 subst = True
-                i = _skip_subst(text, i + 2)
+                i = _skip_subst(text, i + 2, nest)
                 continue
             if d == "{":
                 subst = True
@@ -170,15 +236,16 @@ def _word(text: str, i: int):
 _REDIR_OPS = ("<<<", "<<-", "<<", "&>>", "&>", ">>", ">|", ">&", "<&", "<>", ">", "<")
 
 
-def _lex(text: str) -> list:
+def _lex(text: str, max_words: int = MAX_WORDS, nest: int = 0) -> list:
     """The simple commands of `text`, in order."""
     n = len(text)
     i = 0
     cmds: list = []
     cur = _Cmd()
     pending_redir = None            # an operator waiting for its target word
-    pending_heredocs: list = []     # (cmd, delimiter, strip tabs) whose bodies start at the next newline
+    pending_heredocs: list = []     # (cmd, delimiter, strip tabs, quoted) whose bodies start at the next newline
     count = 0
+    fd = ""
 
     def end_cmd(sep: str):
         nonlocal cur
@@ -187,6 +254,8 @@ def _lex(text: str) -> list:
             cmds.append(cur)
         was_pipe = sep in ("|", "|&")
         nxt = _Cmd()
+        if not (cur.words or cur.redirs):        # `( a ) | b`: what stood before nothing belongs to the next one
+            nxt.parens = cur.parens + ("|" if was_pipe else "")
         if was_pipe and (cur.words or cur.redirs):
             cur.pipe_next = True
             nxt.pipe_prev = True
@@ -203,7 +272,7 @@ def _lex(text: str) -> list:
             end_cmd("\n")
             i += 1
             if pending_heredocs:
-                for hcmd, delim, strip in pending_heredocs:
+                for hcmd, delim, strip, quoted in pending_heredocs:
                     start = i
                     while True:
                         if i >= n:
@@ -218,6 +287,8 @@ def _lex(text: str) -> list:
                             raise _Bail
                         i = j + 1
                     hcmd.heredocs.append((delim, start, body_end))
+                    if quoted:
+                        hcmd.literal.add(start)
                 pending_heredocs = []
             continue
         if c == "\\" and text[i + 1:i + 2] == "\n":
@@ -234,8 +305,14 @@ def _lex(text: str) -> list:
                 if pending_redir is not None:
                     raise _Bail
                 two = text[i:i + 2]
+                total = _SUM_RE.match(text, i) if nest and two == "((" else None
+                if total:
+                    i = total.end()
+                    continue
                 op = two if two in ("&&", "||", ";;", "|&") else c
                 end_cmd(op)
+                if op in ("(", ")", ";;"):
+                    cur.parens += op[0]
                 i += len(op)
                 continue
         if c in "<>" or (c == "&" and text[i + 1:i + 2] == ">"):
@@ -249,23 +326,26 @@ def _lex(text: str) -> list:
                 if op in ("<<", "<<-"):
                     while i < n and text[i] in " \t":
                         i += 1
-                    w, i = _word(text, i)
+                    w, i = _word(text, i, nest)
                     if w.subst:
                         raise _Bail
-                    pending_heredocs.append((cur, w.plain, op == "<<-"))
+                    pending_heredocs.append((cur, w.plain, op == "<<-", w.raw != w.plain))
                     cur.redirs.append((op, None))
+                    cur.fds.append("")
                     continue
                 pending_redir = op
                 continue
-        w, i = _word(text, i)
+        w, i = _word(text, i, nest)
         count += 1
-        if count > MAX_WORDS:
+        if count > max_words:
             raise _Bail
         if pending_redir is not None:
             cur.redirs.append((pending_redir, w))
+            cur.fds.append(fd)
+            fd = ""
             pending_redir = None
         elif w.plain.isdigit() and i < n and text[i] in "<>":
-            pass                                              # `2>file`: the 2 is a file descriptor
+            fd = w.plain                                      # `2>file`: the 2 is a file descriptor
         else:
             cur.words.append(w)
     if pending_redir is not None or pending_heredocs:
@@ -610,3 +690,19 @@ def argvs(text: str, depth: int = 0):
                         out.extend(inner)
                     break
     return out
+
+
+# ---- the same reading of a command, for scriptguard.py -------------------------------
+Bail = _Bail
+Word = _Word
+basename = _basename
+ASSIGN_RE = _ASSIGN_RE
+WRAPPER_VALUE_OPTS = _WRAPPER_VALUE_OPTS
+
+
+def lex(text: str, max_words: int = MAX_WORDS) -> list:
+    return _lex(text, max_words, 1)
+
+
+def skip_subst(text: str, i: int) -> int:
+    return _skip_subst(text, i, 1)
