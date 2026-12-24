@@ -187,6 +187,13 @@ class PackedAndSkipped(Home):
             code, got = self.result()
             self.assertEqual((code, got["unreadable"], got["files"]), (2, 1, 0), data[:12])
 
+    def test_a_key_before_the_damage_is_found(self):
+        filler = "".join(f"{os.urandom(30).hex()}\n" for _ in range(2000))     # so the unpacker hands out lines early
+        whole = gzip.compress((STORED + "\n" + filler).encode())
+        self.raw("a.jsonl.gz", whole[:len(whole) // 2])
+        code, got = self.result()
+        self.assertEqual((code, got["unreadable"], len(got["findings"])), (1, 1, 1))
+
     def test_the_unpacked_size_is_capped(self):
         self.raw("a.jsonl.gz", gzip.compress(b"a " * 5000 + STORED.encode()))     # one long line
         with mock.patch.object(transcriptscan, "UNPACKED", 1000):

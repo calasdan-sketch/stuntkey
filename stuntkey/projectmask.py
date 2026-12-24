@@ -6,10 +6,11 @@ a value is in no keychain and may be in no known key format, so the hook's
 other two checks miss it. The hook masks these values as well.
 
 Read: the files named `.env` or `.env.<name>` in the folder the tool ran in,
-templates left out. The values stay in this process; nothing is written.
+templates left out; and for the hook (project_values) the same files, `<name>.env`
+and the usual config files in the rest of the project. The values stay in this
+process, which ends with the tool call; nothing is written.
 
-ponytail: that one folder only (a keys file in a parent or child folder is
-not read), and only variables whose NAME says secret or whose value is a URL
+ponytail: only variables whose NAME says secret or whose value is a URL
 with a password in it, so `NODE_ENV=development` does not blank out ordinary
 words. Widen NAME_RE if a real leak shows a name it misses.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 FILES_MAX = 8
 FILE_BYTES = 256 * 1024
@@ -39,27 +41,131 @@ STRONG_NAME_RE = re.compile(r"TOKEN|SECRET|PASS|PWD|HOOK|CREDENTIAL|DSN", re.I)
 def values(cwd: str, templates=frozenset()) -> list[str]:
     """Never raises: a file that cannot be read adds nothing. `templates`:
     the name endings that mark a template (the hook's TEMPLATE_SUFFIXES)."""
-    from . import store
     out: list[str] = []
     try:
         names = sorted(n for n in os.listdir(cwd) if FILE_RE.match(n))
     except OSError:
         return out
     for name in names[:FILES_MAX]:
-        suffix = (FILE_RE.match(name).group(1) or "").lower()
-        path = os.path.join(cwd, name)
+        out += [v for v in _file_values(os.path.join(cwd, name), templates) if v not in out]
+    return out
+
+
+def _file_values(path: str, templates) -> list[str]:
+    """The secret-looking values in one .env-style file."""
+    from . import store
+    named = FILE_RE.match(os.path.basename(path))
+    try:
+        if named and (named.group(1) or "").lower() in templates or os.path.getsize(path) > FILE_BYTES:
+            return []
+        found = store.load_env(path)
+    except Exception:                          # noqa: BLE001
+        return []
+    return [value for var, value in found.items()
+            if len(value) >= VALUE_MIN and (NAME_RE.search(var) or URL_RE.search(value))
+            and not (PLAIN_URL_RE.match(value) and not STRONG_NAME_RE.search(var))]
+
+
+# ---- the rest of the project, for the hook ------------------------------------------
+#
+# A command run in one folder can print a key kept in another: the project's top folder, a
+# package of a monorepo. This runs after EVERY tool call, so it is held to a few folders and
+# a short time. What it does not get to is as it was before: masked when stuntkey stores the
+# key, or by its format.
+WALK_SECONDS = 0.15
+WALK_FOLDERS = 200
+WALK_DEPTH = 3
+WALK_FILES = 24
+WALK_VALUES = 200
+NOT_OURS = frozenset({"node_modules", "venv", "env", "vendor", "dist", "build", "target", "site-packages",
+                      "__pycache__"})
+CONFIG_RE = re.compile(r"\A(?:config|settings|local[_-]settings|secrets?|credentials|appsettings)"
+                       r"(?:[._-][\w-]+)*\.(?:json|ya?ml|toml|ini)\Z", re.I)
+CONFIG_TEMPLATE_RE = re.compile(r"example|sample|template|dist\b|schema", re.I)
+CONFIG_PAIR_RE = re.compile(r"""["']?([\w.-]{1,80})["']?[ \t]*[:=][ \t]*["']?([^\s"',#]{12,8192})""")
+
+
+def _config_values(path: str) -> list[str]:
+    """The keys in one config file. The strict rule of the environment (below) holds here: the
+    name ends like a key's and the value looks made by a machine, so settings stay readable."""
+    try:
+        if os.path.getsize(path) > FILE_BYTES:
+            return []
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    out: list[str] = []
+    for name, value in CONFIG_PAIR_RE.findall(text):
+        name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|[.-]", "_", name)          # apiKey, api-key: api_Key, api_key
+        if value not in out and env_names({name: value}):
+            out.append(value)
+    return out
+
+
+def _inside(folder: str, top: str) -> bool:
+    folder, top = os.path.normcase(folder), os.path.normcase(top)
+    return folder == top or folder.startswith(top.rstrip(os.sep) + os.sep)
+
+
+def _project_folders(cwd: str, top: str, until: float):
+    """The folder of the call, those above it up to the project's top, then those below the top,
+    nearest first. Links are not followed."""
+    seen, folder = set(), cwd
+    while True:
+        seen.add(os.path.normcase(folder))
+        yield folder
+        if os.path.normcase(folder) == os.path.normcase(top) or os.path.dirname(folder) == folder:
+            break
+        folder = os.path.dirname(folder)
+    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+    if _inside(home, top):                     # a home folder or a whole drive is no project
+        return
+    level = [top]
+    for _ in range(WALK_DEPTH):
+        below: list[str] = []
+        for parent in level:
+            if time.perf_counter() >= until or len(seen) >= WALK_FOLDERS:
+                return
+            try:
+                with os.scandir(parent) as entries:
+                    below += sorted(e.path for e in entries if e.name.lower() not in NOT_OURS
+                                    and not e.name.startswith(".") and e.is_dir(follow_symlinks=False)
+                                    and not (hasattr(e, "is_junction") and e.is_junction()))
+            except OSError:
+                continue
+        for folder in below:
+            if time.perf_counter() >= until or len(seen) >= WALK_FOLDERS:
+                return
+            if os.path.normcase(folder) not in seen:
+                seen.add(os.path.normcase(folder))
+                yield folder
+        level = below
+
+
+def project_values(cwd: str, root: str | None = None, templates=frozenset()) -> list[str]:
+    """values() for the whole project. `root`: the project's top folder, as the AI tool names
+    it; it counts only when `cwd` is inside it. Never raises."""
+    until = time.perf_counter() + WALK_SECONDS
+    out = values(cwd, templates)
+    cwd = os.path.abspath(cwd)
+    top = os.path.abspath(root) if root and _inside(cwd, os.path.abspath(root)) else cwd
+    read = 0
+    for folder in _project_folders(cwd, top, until):
         try:
-            if suffix in templates or os.path.getsize(path) > FILE_BYTES:
-                continue
-            found = store.load_env(path)
-        except Exception:                      # noqa: BLE001
+            names = sorted(os.listdir(folder))
+        except OSError:
             continue
-        for var, value in found.items():
-            if PLAIN_URL_RE.match(value) and not STRONG_NAME_RE.search(var):
+        for name in names:
+            keys_file = FILE_RE.match(name) or name.lower().endswith(".env")
+            if not keys_file and (not CONFIG_RE.match(name) or CONFIG_TEMPLATE_RE.search(name)):
                 continue
-            if len(value) >= VALUE_MIN and value not in out and (
-                    NAME_RE.search(var) or URL_RE.search(value)):
-                out.append(value)
+            if read >= WALK_FILES or len(out) >= WALK_VALUES or time.perf_counter() >= until:
+                return out
+            read += 1
+            path = os.path.join(folder, name)
+            found = _file_values(path, templates) if keys_file else _config_values(path)
+            out += [v for v in found if v not in out]
     return out
 
 

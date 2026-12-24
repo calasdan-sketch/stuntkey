@@ -2948,7 +2948,8 @@ def _load_project_values(payload) -> None:
     try:
         from . import projectmask, scrub as scrub_mod
         cwd = payload.get("cwd")
-        found = projectmask.values(cwd, TEMPLATE_SUFFIXES) if isinstance(cwd, str) and cwd else []
+        found = projectmask.project_values(cwd, os.environ.get("CLAUDE_PROJECT_DIR"),
+                                           TEMPLATE_SUFFIXES) if isinstance(cwd, str) and cwd else []
         found += [v for v in projectmask.env_values() if v not in found]
         _PROJECT_VALUES[:] = found
         _PROJECT_FORMS[:] = sorted({f for v in found for f in scrub_mod.forms(v)}, key=len, reverse=True)

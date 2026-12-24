@@ -136,7 +136,15 @@ def _pieces(handle):
     """(first line number, whole lines up to CHUNK characters). A longer line comes in
     parts that overlap, so a key cut by the edge of one part is whole in the next."""
     first, held, size, number = 1, [], 0, 0
-    for line in handle:
+    lines, stopped = iter(handle), None
+    while True:
+        try:
+            line = next(lines)
+        except StopIteration:
+            break
+        except Exception as e:                 # noqa: BLE001 - raised again below
+            stopped = e                        # a damaged file: the lines before that are looked at first
+            break
         number += 1
         if len(line) > CHUNK:
             if held:
@@ -153,6 +161,8 @@ def _pieces(handle):
             first, held, size = number + 1, [], 0
     if held:
         yield first, "".join(held)
+    if stopped is not None:
+        raise stopped
 
 
 def _hits(text: str, prints, forms) -> set:
