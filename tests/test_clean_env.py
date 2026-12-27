@@ -182,7 +182,8 @@ class On(Base):
                                                "STUNTKEY_ENV_FILE", "HTTPS_PROXY", "SSH_AUTH_SOCK")}
         environ.update({"DB_PASSWORD": "hunter2hunter2", "MYSQL_PWD": "x1", "STRIPE_KEY": "y", "EMPTY_TOKEN": "",
                         "PUBLIC_KEY": "z", "BAD-NAME_TOKEN": "w"})
-        self.assertEqual(cleanenv.to_remove(environ, (b"", frozenset())), ["DB_PASSWORD", "MYSQL_PWD", "STRIPE_KEY"])
+        self.assertEqual(cleanenv.to_remove(environ), ["DB_PASSWORD", "MYSQL_PWD", "STRIPE_KEY"])
+        self.assertEqual(cleanenv.to_remove({"LB_PAYLOAD": FAKE_ODD}, lambda v: v == FAKE_ODD), ["LB_PAYLOAD"])
 
     def test_windows_names_keep_their_spelling(self):
         fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows"})
@@ -190,7 +191,7 @@ class On(Base):
         with mock.patch.dict(sys.modules, {"nt": fake_nt}):
             environ = cleanenv._environ(now, windows=True)
         self.assertEqual(environ, {"My_Api_Token": FAKE_GH, "Path": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI})
-        self.assertEqual(cleanenv.to_remove(environ, (b"", frozenset())), ["ADDED_LATER_TOKEN", "My_Api_Token"])
+        self.assertEqual(cleanenv.to_remove(environ), ["ADDED_LATER_TOKEN", "My_Api_Token"])
         self.assertIs(cleanenv._environ(now, windows=False), now)
 
     def test_a_locked_fingerprint_file_still_removes_by_name(self):

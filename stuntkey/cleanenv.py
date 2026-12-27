@@ -62,6 +62,8 @@ NOTE = ("stuntkey started this command without {names} from your environment (th
         "hold{v} keys). If the command needed one, ask the person to run it with "
         "`stuntkey run <service> -- <command>`.")
 CHECK_SECONDS = 0.5      # the fingerprint check of the values; out of time counts as "holds a key"
+# This module imports nothing that imports the hook: the test of a value against the stored keys
+# (scrub, by fingerprint) is handed in by the hook (value_test), so no import cycle grows.
 
 
 def setting(home: str | None = None):
@@ -101,17 +103,16 @@ def named_like_a_key(var: str) -> bool:
                 or projectmask.ENV_ANY_KEY_RE.search(var))
 
 
-def to_remove(environ, prints, keep=frozenset(), deadline: float | None = None) -> list:
-    """The names of the variables that hold keys, sorted. Never a value."""
-    from . import scrub
+def to_remove(environ, holds_key=None, keep=frozenset()) -> list:
+    """The names of the variables that hold keys, sorted. Never a value. `holds_key(value)`:
+    True when the value holds a key stuntkey stores (the hook passes one); None: names only."""
     out = []
     for var, value in environ.items():
         up = var.upper()
         if (not value or not NAME_RE.match(var) or up in KEEP or up.startswith(KEEP_STARTS)
                 or up in keep):
             continue
-        if named_like_a_key(var) or (prints[1] and len(value) >= scrub.MIN_LEN
-                                     and scrub.has_stored_key(value, prints, deadline)):
+        if named_like_a_key(var) or (holds_key is not None and holds_key(value)):
             out.append(var)
     return sorted(out)
 
@@ -122,9 +123,10 @@ def prefix(names, powershell: bool) -> str:
     return "unset -v " + " ".join(names) + "; "
 
 
-def rewrite(payload, environ=None, home: str | None = None) -> dict | None:
+def rewrite(payload, environ=None, home: str | None = None, value_test=None) -> dict | None:
     """The hookSpecificOutput that starts this Bash or PowerShell call without the key variables,
-    or None: off, not such a call, or nothing to remove. Never a permission decision."""
+    or None: off, not such a call, or nothing to remove. Never a permission decision.
+    `value_test()`: called only when it is on; gives holds_key for to_remove(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return None
     tool, args = payload.get("tool_name"), payload.get("tool_input")
@@ -136,13 +138,7 @@ def rewrite(payload, environ=None, home: str | None = None) -> dict | None:
     command, powershell = args["command"], tool == "PowerShell"
     if powershell and PS_FIRST_RE.match(command):
         return None                     # nothing may come before `param` or `using` in PowerShell
-    import time
-    from . import scrub
-    try:
-        prints = scrub.load_fingerprints()
-    except (OSError, ValueError):       # (FingerprintLocked too): the names alone then
-        prints = (b"", frozenset())
-    names = to_remove(_environ(environ), prints, keep, time.monotonic() + CHECK_SECONDS)
+    names = to_remove(_environ(environ), value_test() if value_test else None, keep)
     if not names:
         return None
     head = prefix(names, powershell)

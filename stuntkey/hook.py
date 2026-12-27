@@ -2681,6 +2681,22 @@ def decision_json(reason: str) -> dict:
 
 
 
+def _stored_value_test():
+    """For clean_env (cleanenv.py, which must not import scrub: that would grow an import cycle):
+    a test that says whether an environment value holds a key stuntkey stores, by its
+    fingerprint; None when no key is stored or the fingerprints cannot be read (then the
+    variables are judged by their names alone). Out of time counts as "holds a key"."""
+    from . import cleanenv, scrub as scrub_mod
+    try:
+        prints = scrub_mod.load_fingerprints()
+    except (OSError, ValueError):               # (FingerprintLocked too)
+        return None
+    if not prints[1]:
+        return None
+    deadline = time.monotonic() + cleanenv.CHECK_SECONDS
+    return lambda value: len(value) >= scrub_mod.MIN_LEN and scrub_mod.has_stored_key(value, prints, deadline)
+
+
 def _clean_env_answer(payload) -> str:
     """For a Bash or PowerShell call that is let through: "" (the call as it is), unless
     ~/.stuntkey/hook.json turns clean_env on and the environment holds a key; then the same call
@@ -2690,7 +2706,7 @@ def _clean_env_answer(payload) -> str:
         return ""
     try:
         from . import cleanenv
-        answer = cleanenv.rewrite(payload)
+        answer = cleanenv.rewrite(payload, value_test=_stored_value_test)
     except Exception as exc:                    # noqa: BLE001
         sys.stderr.write(f"stuntkey hook: could not start this command without the key variables "
                          f"({type(exc).__name__}); it runs as it was.\n")
