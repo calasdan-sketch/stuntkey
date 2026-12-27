@@ -422,6 +422,25 @@ hook says no and names the server, every time until you allow it. Allow it by pu
 That covers the servers under that name too. `["*"]` turns this check off.
 `stuntkey config validate` tells you if the file has a mistake in it.
 
+### Commands without the keys in your environment (opt-in, for Windows)
+
+On Windows itself Claude Code's sandbox does not run, so every program a command starts can
+read the keys exported in your terminal. In the same `~/.stuntkey/hook.json` you can tell the
+hook to start the agent's Bash and PowerShell commands without them:
+
+```json
+{"clean_env": true}
+```
+
+The hook then puts `unset -v NAME ...;` (PowerShell: `$env:NAME = $null;`) in front of each
+command, for the variables that hold keys: by their name (`..._TOKEN`, `..._API_KEY` ...) or
+because the value is a key you saved. `PATH` and the other variables programs need stay.
+`gh`, `npm` and your own app then no longer get their keys from the environment: keep the
+ones they need with `{"clean_env": {"keep": ["GH_TOKEN"]}}`. Claude Code checks your
+permission rules against the changed command, so add `Bash(unset -v *)` to your allow rules,
+or each changed command asks first. It does not stop a program that reads `.env` by itself.
+SECURITY.md lists the rest of what it does not cover.
+
 ### What this hook does NOT stop
 
 It is a guardrail, not a wall. It looks at the file names in the call, so it

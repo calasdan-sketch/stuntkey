@@ -97,8 +97,23 @@ def _check_hook(data, text: str) -> list:
         return [(1, 'must be one object: {"key_hosts": ["gateway.example.com"]}')]
     out = []
     for name in data:
-        if name not in ("key_hosts", "hook_guard"):
-            out.append((_line_of(text, repr(name)), f'unknown setting "{name[:40]}" (known: key_hosts, hook_guard)'))
+        if name not in ("key_hosts", "hook_guard", "clean_env"):
+            out.append((_line_of(text, repr(name)), f'unknown setting "{name[:40]}" (known: key_hosts, hook_guard, '
+                                                    'clean_env)'))
+    clean = data.get("clean_env", False)
+    if isinstance(clean, dict):
+        from . import cleanenv
+        for name in clean:
+            if name != "keep":
+                out.append((_line_of(text, repr(name)), f'clean_env: unknown setting "{str(name)[:40]}" (known: keep)'))
+        keep = clean.get("keep", [])
+        for k in [keep] if isinstance(keep, str) else keep if isinstance(keep, list) else [None]:
+            if not isinstance(k, str) or not cleanenv.NAME_RE.match(k.strip()):
+                out.append((_line_of(text, "'keep'"), "clean_env keep must list variable names, like "
+                                                      f"\"GH_TOKEN\"; not {str(k)[:40]!r}"))
+    elif not isinstance(clean, bool):
+        out.append((_line_of(text, "'clean_env'"), "clean_env must be true, false, or "
+                                                   "{\"keep\": [\"GH_TOKEN\"]}; not " + repr(clean)[:40]))
     hosts = data.get("key_hosts", [])
     for h in [hosts] if isinstance(hosts, str) else hosts if isinstance(hosts, list) else [None]:
         if not isinstance(h, str) or not keyhosts.clean_host(h):

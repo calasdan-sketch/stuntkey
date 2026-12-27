@@ -122,12 +122,23 @@ def cmd_setting() -> int:
 def advisory(project: str | None = None, home: str | None = None) -> tuple[str, str]:
     """(detail, fix) for one doctor row. Never makes doctor fail."""
     if native_windows():      # the sandbox does not run here, whatever the settings files say
+        from . import cleanenv
+        if cleanenv.setting(home) is not None:
+            held = ("clean_env is on, so the hook starts Bash and PowerShell commands without the "
+                    "variables that hold keys, but a program can still read a key from your .env, and "
+                    "from a variable that only the command's own shell sets")
+            other = ""
+        else:
+            held = "nothing keeps a key in your environment or .env away from them"
+            other = (". Or put {\"clean_env\": true} in ~/.stuntkey/hook.json: the hook then starts Bash "
+                     "and PowerShell commands without the variables that hold keys (SECURITY.md says "
+                     "what that does not cover)")
         return (NOT_COVERED + ": keys reaching the programs your agent's commands start. On Windows "
-                "itself Claude Code's sandbox does not run, so nothing keeps a key in your environment "
-                "or .env away from them. The hook reads a script before it runs, but it cannot see all "
-                "that a program does (FROM-DOCS, " + DOCS_URL + ", fetched " + DOCS_FETCHED + ")",
+                "itself Claude Code's sandbox does not run, so " + held + ". The hook reads a script "
+                "before it runs, but it cannot see all that a program does (FROM-DOCS, " + DOCS_URL
+                + ", fetched " + DOCS_FETCHED + ")",
                 "Run your agent inside WSL2 with the sandbox on, and run `stuntkey doctor "
-                "--sandbox-setting` there")
+                "--sandbox-setting` there" + other)
     found = scan_settings(project, home)["sources"]
     credentialed = {k: v for k, v in found.items()
                     if v["env_deny"] or v["env_mask"] or v["file_deny"] or v["file_mask"]}

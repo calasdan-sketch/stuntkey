@@ -2681,6 +2681,23 @@ def decision_json(reason: str) -> dict:
 
 
 
+def _clean_env_answer(payload) -> str:
+    """For a Bash or PowerShell call that is let through: "" (the call as it is), unless
+    ~/.stuntkey/hook.json turns clean_env on and the environment holds a key; then the same call
+    with the key variables removed first (cleanenv.py), and no permission decision. A problem
+    here leaves the call as it was: this is an extra layer, and it must not stop work."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in ("Bash", "PowerShell"):
+        return ""
+    try:
+        from . import cleanenv
+        answer = cleanenv.rewrite(payload)
+    except Exception as exc:                    # noqa: BLE001
+        sys.stderr.write(f"stuntkey hook: could not start this command without the key variables "
+                         f"({type(exc).__name__}); it runs as it was.\n")
+        return ""
+    return json.dumps({"hookSpecificOutput": answer}) + "\n" if answer else ""
+
+
 def _read_all(stdin) -> str:
     """Everything Claude Code sent (up to MAX_STDIN), as text. Bytes that are
     not UTF-8 are replaced, never an error."""
@@ -2731,7 +2748,10 @@ def check(stdin_text: str) -> tuple[int, str]:
 def _check(stdin_text: str) -> tuple[int, str]:
     """The hook program: (exit status, stdout text). Only ever answers "deny";
     for everything else it says nothing, so Claude Code's normal permission
-    rules still apply (an "allow" here would skip them).
+    rules still apply (an "allow" here would skip them). The one exception is
+    opt-in (clean_env in ~/.stuntkey/hook.json, cleanenv.py): a Bash or
+    PowerShell call comes back with the key variables removed first, still
+    with no permission decision.
 
     Input that is not the JSON Claude Code sends (too big to parse, cut off,
     nested too deeply) is NOT waved through: the raw text is searched for a
@@ -2807,7 +2827,7 @@ def _check(stdin_text: str) -> tuple[int, str]:
                 or decide_script(payload))
         if what:
             return 0, json.dumps(decision_json(_steal_reason(what))) + "\n"
-        return 0, ""
+        return 0, _clean_env_answer(payload)
     what = recipes_mod.printable(name)
     if payload.get("tool_name") in WRITE_TOOLS:
         reason = WRITE_REASON.format(what=f"'{what}'")
