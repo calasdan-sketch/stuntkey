@@ -1204,6 +1204,10 @@ class ScanResult:
     validated: bool = False
     kind: str = "agent"         # "agent" files, or a web "bundle"
     not_considered: int = 0     # files the default scan never queued (no --all)
+    # the start of a stored key whose end was cut off: a warning, not a finding (scrub.KeyStarts).
+    # [{"file", "line", "kinds", "note"}]; looked for only when `stuntkey scan` itself runs
+    cut_short: list = dataclasses.field(default_factory=list)
+    cut_short_keys: dict | None = None      # {"looked_for", "not_in_keychain"} when it was looked for
 
     @property
     def incomplete(self) -> bool:
@@ -1276,8 +1280,10 @@ class _Reader:
             self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResult:
-    """Scan a folder (the agent-readable files in it) or one file."""
+def scan_path(target: str, catalog: dict, everything: bool = False, starts=None) -> ScanResult:
+    """Scan a folder (the agent-readable files in it) or one file. `starts`: a scrub.KeyStarts,
+    to warn about the start of a stored key whose end was cut off (only `stuntkey scan` passes
+    one: `start` and `setup` do not read the keychain)."""
     target = os.path.abspath(target)
     if os.path.isdir(target):
         root = target
@@ -1296,14 +1302,36 @@ def scan_path(target: str, catalog: dict, everything: bool = False) -> ScanResul
     try:
         return _scan_files(files, reader, root, root_real, rules, words, catalog,
                            everything, skipped, not_considered, total,
-                           source_budget, folders, done)
+                           source_budget, folders, done, starts)
     finally:
         reader.close()
 
 
+CUT_SHORT_PER_FILE = 50            # lines listed for one file
+
+
+def cut_short_in(text: str, rel: str, starts, findings: list, budget: Budget) -> list:
+    """The warnings for one file's text: a line where a stored key starts but its end was cut
+    off. A line that already has a key finding is left to that finding. Never the characters."""
+    from . import scrub
+    taken = {f.line for f in findings if f.file == rel}
+    out = []
+    try:
+        hits = starts.lines(text, deadline=budget.deadline)
+    except scrub.CheckTimeout:
+        budget.hit = True
+        return out
+    for number in sorted(hits):
+        if number not in taken and len(out) < CUT_SHORT_PER_FILE:
+            out.append({"file": rel, "line": number, "kinds": [scrub.CUT_KINDS[k] for k in sorted(hits[number])],
+                        "note": scrub.CUT_PLAIN_ONLY})
+    return out
+
+
 def _scan_files(files, reader, root, root_real, rules, words, catalog, everything,
-                skipped, not_considered, total, source_budget, folders, done):
+                skipped, not_considered, total, source_budget, folders, done, starts=None):
     findings: list[Finding] = []
+    cut_short: list = []
     scanned = 0
     for index, path in enumerate(files):
         if (not everything and source_budget.expired()
@@ -1330,14 +1358,17 @@ def _scan_files(files, reader, root, root_real, rules, words, catalog, everythin
             continue
         scanned += 1
         budget = Budget(FILE_SECONDS)
-        findings.extend(scan_text(text, rel, rules, catalog, words, budget))
+        found = scan_text(text, rel, rules, catalog, words, budget)
+        findings.extend(found)
+        if starts and not budget.hit:
+            cut_short.extend(cut_short_in(text, rel, starts, found, budget))
         if budget.hit:
             skipped.append(Skipped(rel, f"scanning stopped after {FILE_SECONDS:g} "
                                         f"seconds; the rest of this file was not looked at", True))
         for note in dict.fromkeys(budget.notes):
             skipped.append(Skipped(rel, note, True))
     return ScanResult(root, scanned, findings, skipped,
-                      not_considered=not_considered)
+                      not_considered=not_considered, cut_short=cut_short)
 
 
 # ------------------------------------------------- many targets, stdin, a diff
@@ -1477,13 +1508,14 @@ def _shown(path: str, cwd: str) -> str:
 
 def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
                  stdin_text: str | None = None, diff: bool | None = None,
-                 stdin_name: str = "<stdin>") -> ScanResult:
+                 stdin_name: str = "<stdin>", starts=None) -> ScanResult:
     """Scan folders, files and `-` (stdin) in one run and give one result. With a
     single folder or file this is scan_path(). With several, names are shown
-    relative to the current folder and a file reached twice is reported once."""
+    relative to the current folder and a file reached twice is reported once.
+    `starts`: as for scan_path (files and folders only, not stdin)."""
     targets = list(targets) or ["."]
     if len(targets) == 1 and targets[0] != "-":
-        return scan_path(targets[0], catalog, everything)
+        return scan_path(targets[0], catalog, everything, starts)
     cwd = os.getcwd()
     results: list[ScanResult] = []
     roots: list[str] = []
@@ -1507,17 +1539,20 @@ def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
         if key in seen_inputs:
             continue
         seen_inputs.add(key)
-        r = scan_path(t, catalog, everything)
+        r = scan_path(t, catalog, everything, starts)
         if r.kind != "stdin":
             for f in r.findings:
                 f.file = _shown(os.path.join(r.root, f.file), cwd)
             for sk in r.skipped:
                 sk.path = _shown(os.path.join(r.root, sk.path), cwd)
+            for w in r.cut_short:
+                w["file"] = _shown(os.path.join(r.root, w["file"]), cwd)
             roots.append(r.root)
         results.append(r)
     findings: list[Finding] = []
     seen: set[tuple] = set()
     skipped: list[Skipped] = []
+    cut_short: list = []
     scanned = not_considered = 0
     for r in results:
         scanned += r.files_scanned
@@ -1528,11 +1563,16 @@ def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
             if k not in seen:
                 seen.add(k)
                 findings.append(f)
+        for w in r.cut_short:
+            if (w["file"], w["line"]) not in seen:
+                seen.add((w["file"], w["line"]))
+                cut_short.append(w)
     try:
         root = os.path.commonpath(roots) if roots else cwd
     except ValueError:
         root = cwd
-    return ScanResult(root, scanned, findings, skipped, not_considered=not_considered)
+    return ScanResult(root, scanned, findings, skipped, not_considered=not_considered,
+                      cut_short=cut_short)
 
 
 # ----------------------------------------------------------------- validation
@@ -1785,6 +1825,20 @@ def render_text(result: ScanResult) -> str:
             out.append(f"    then: delete those lines from the files above (or run "
                        f"stuntkey forget {provider}), and start your app with "
                        f"stuntkey run {provider} -- <your command>")
+    if result.cut_short:
+        from .scrub import CUT_PLAIN_ONLY
+        warned = result.cut_short
+        files = len({w["file"] for w in warned})
+        out.append(f"\n  WARNING: the START of a stored key whose end was cut off, in {files} "
+                   f"file{'s' if files != 1 else ''}. It is not the whole key, so it is not counted "
+                   "as a key found, but most of the key may be there:")
+        for w in warned[:40]:
+            out.append(f"      {printable(w['file'])}:{w['line']}   " + "; ".join(w["kinds"]))
+        if len(warned) > 40:
+            out.append(f"      ... and {len(warned) - 40} more (--json lists them)")
+        out.append(f"    {CUT_PLAIN_ONLY}")
+        out.append("    next: if more of a key is there than a short hint, replace that key at the "
+                   "service that issued it.")
     quiet = [s for s in result.skipped if not s.incomplete]
     if quiet:
         counts = collections.Counter(s.reason for s in quiet)
@@ -1818,6 +1872,9 @@ def to_json(result: ScanResult) -> dict:
         } for f in result.findings],
         "skipped": [{"path": s.path, "reason": s.reason, "incomplete": s.incomplete}
                     for s in result.skipped],
+        # 0.9.12: the start of a stored key whose end was cut off (a warning, not a finding)
+        "cut_short": [dict(w) for w in result.cut_short],
+        "cut_short_keys": result.cut_short_keys,
     }
 
 
@@ -1900,6 +1957,16 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
     if mine and not user_patterns_usable():
         err.write("note: the key formats in your own recipes were not used: this "
                   "system cannot time-limit them, and a bad pattern could hang the scan.\n")
+    # the start of a stored key whose end was cut off is compared with the keys in the
+    # keychain while this runs (scrub.KeyStarts); a keychain that does not answer is said,
+    # and the scan is then not complete (as for a file that could not be read)
+    starts, locked = None, ""
+    if not bundle and any(t != "-" for t in targets):
+        from . import scrub
+        try:
+            starts = scrub.KeyStarts.from_keychain()
+        except scrub.FingerprintLocked as e:
+            locked = str(e)
     # the host list and the questions go to stderr: stdout is the report
     # (and is pure JSON or SARIF when asked for)
     try:
@@ -1908,10 +1975,14 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
             result = bundle_mod.scan_bundle(bundle, catalog)
         else:
             if len(targets) == 1 and target != "-":
-                result = scan_path(target, catalog, everything=args.all)
+                result = scan_path(target, catalog, everything=args.all, starts=starts)
             else:
                 result = scan_targets(targets, catalog, everything=args.all,
-                                      diff=None)
+                                      diff=None, starts=starts)
+            if starts is not None:
+                result.cut_short_keys = {"looked_for": starts.keys, "not_in_keychain": starts.missing}
+            if locked:
+                result.skipped.append(Skipped(".", locked, True))
             if not getattr(args, "no_mcp", False) and target != "-":
                 from . import mcpwrap
                 mcpwrap.add_to_scan(result, catalog, root=target)

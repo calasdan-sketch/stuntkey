@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -193,6 +194,9 @@ class PackedAndSkipped(Home):
         self.raw("a.jsonl.gz", whole[:len(whole) // 2])
         code, got = self.result()
         self.assertEqual((code, got["unreadable"], len(got["findings"])), (1, 1, 1))
+        self.assertEqual((got["outcomes"]["could_not_be_opened"], got["damaged_part_way"], got["read"]["files"]),
+                         (1, 1, 1))
+        self.assertIn("Could not be opened: 1 (1 of them was damaged part-way", self.run_cli()[1])
 
     def test_the_unpacked_size_is_capped(self):
         self.raw("a.jsonl.gz", gzip.compress(b"a " * 5000 + STORED.encode()))     # one long line
@@ -229,7 +233,122 @@ class PackedAndSkipped(Home):
         tally = {}
         with mock.patch.object(transcriptscan.os, "walk", walk):
             transcriptscan.files(["x"], tally)
-        self.assertEqual(tally, {"skipped": 0, "unreadable": 1})
+        self.assertEqual(tally, {"skipped": 0, "unreadable": 1, "folders": 1})
+
+
+def _at_noon(path, day):
+    """Give a file a modification time at noon (local time) of `day`."""
+    when = time.mktime(time.strptime(day + " 12:00", "%Y-%m-%d %H:%M"))
+    os.utime(path, (when, when))
+
+
+class FakeClock:
+    """time for transcriptscan only: `left` readings of 0, then always past any limit."""
+
+    def __init__(self, left):
+        self.left = left
+
+    def perf_counter(self):
+        self.left -= 1
+        return 0.0 if self.left >= 0 else 1e9
+
+    def __getattr__(self, name):                 # monotonic, strftime, localtime ...
+        return getattr(time, name)
+
+
+class TheReport(Home):
+    """0.9.12: which days were read, and what happened to each file found, each counted once."""
+    path, raw, result = PackedAndSkipped.path, PackedAndSkipped.raw, PackedAndSkipped.result
+
+    def test_the_days_and_the_count_of_files_read(self):
+        _at_noon(self.chat("a.jsonl", "fine"), "2026-11-01")
+        _at_noon(self.chat("b.jsonl", "fine"), "2026-12-24")
+        code, got = self.result()
+        self.assertEqual(got["read"], {"files": 2, "from": "2026-11-01", "to": "2026-12-24"})
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("read from 2026-11-01 to 2026-12-24, 2 files", out)
+        self.assertNotIn("PARTIAL", out)
+
+    def test_one_day(self):
+        _at_noon(self.chat("a.jsonl", "fine"), "2026-12-24")
+        self.assertIn("read 1 file, dated 2026-12-24:", self.run_cli()[1])
+
+    def test_every_file_found_is_counted_once(self):
+        self.chat("a.jsonl", "fine")                                            # read in full
+        self.raw("b.jsonl.gz", gzip.compress((STORED + "\n" + "a " * 5000).encode()))   # a key, then cut
+        self.raw("c.bin", b"x")                                                 # a kind not read
+        self.chat("d.jsonl", "fine")                                            # lstat fails
+        self.chat("e.jsonl", "fine")                                            # opening fails
+        real_lstat, real_open = os.lstat, transcriptscan._open
+
+        def lstat(path, *a, **k):
+            if str(path).endswith("d.jsonl"):
+                raise PermissionError(13, "no")
+            return real_lstat(path, *a, **k)
+
+        def opener(path):
+            if path.endswith("e.jsonl"):
+                raise OSError(5, "no")
+            return real_open(path)
+        with mock.patch.object(transcriptscan, "UNPACKED", 1000), \
+                mock.patch.object(transcriptscan.os, "lstat", lstat), \
+                mock.patch.object(transcriptscan, "_open", opener):
+            code, got = self.result()
+            text = self.run_cli()[1]
+        self.assertEqual(got["outcomes"], {"read_in_full": 1, "size_cap": 1, "time_limit": 0,
+                                           "kind_not_read": 1, "could_not_be_opened": 2})
+        self.assertEqual(got["found"], 5)
+        self.assertEqual(sum(got["outcomes"].values()), got["found"])
+        self.assertEqual(code, 1)
+        # the keys from before 0.9.12 are kept as they were: the cut file with a key counts in
+        # "files" (looked at) AND in "cut"; the new numbers count it once
+        self.assertEqual((got["files"], got["cut"], got["skipped"], got["unreadable"]), (2, 1, 1, 2))
+        self.assertEqual(got["read"]["files"], 2)
+        for line in ("Found 5 files. Each is counted once, so these add up to 5:", "Read in full: 1",
+                     "Only the first 0 MB looked at, once unpacked: 1 file",
+                     "NOT LOOKED AT: 1 file of a kind", "Could not be opened: 2"):
+            self.assertIn(line, text)
+
+    def test_the_time_limit_in_part_and_not_reached(self):
+        for name in ("a.jsonl", "b.jsonl", "c.jsonl"):
+            self.chat(name, "fine")
+        # the start, before a, after a's one piece, before b, after b's piece: the time is up
+        with mock.patch.object(transcriptscan, "time", FakeClock(4)):
+            code, got = self.result()
+        self.assertEqual((code, got["outcomes"]["read_in_full"], got["outcomes"]["time_limit"],
+                          got["time_limit_in_part"], got["not_reached"]), (2, 1, 2, 1, 2))
+        self.assertEqual((got["found"], got["read"]["files"], got["partial"]), (3, 2, True))
+        with mock.patch.object(transcriptscan, "time", FakeClock(4)):
+            code, out = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("NOT LOOKED AT, or only in part: 2 older files (time limit: 1 read in part, "
+                      "1 not reached)", out)
+        self.assertIn("No key found in them. PARTIAL", out)
+
+    def test_a_folder_that_could_not_be_opened_is_apart_from_the_files(self):
+        self.chat("a.jsonl", "fine")
+        real = os.walk
+
+        def walk(folder, onerror=None):
+            if folder.endswith("sessions"):
+                onerror(PermissionError(13, "no", folder))
+                return iter(())
+            return real(folder, onerror=onerror)
+        with mock.patch.object(transcriptscan.os, "walk", walk):
+            code, got = self.result()
+            out = self.run_cli()[1]
+        self.assertEqual((code, got["found"], got["folders_not_opened"], got["unreadable"]), (2, 1, 1, 1))
+        self.assertEqual(sum(got["outcomes"].values()), 1)
+        self.assertIn("NOT LOOKED AT: 1 folder could not be opened, so the files in it are not counted above.",
+                      out)
+
+    def test_all_read_in_full_is_one_line(self):
+        self.chat("a.jsonl", "fine")
+        self.chat("b.jsonl", "fine")
+        out = self.run_cli()[1]
+        self.assertIn("Found 2 files, all read in full.", out)
+        self.assertNotIn("add up to", out)
 
 
 class SandboxOnWindows(unittest.TestCase):
