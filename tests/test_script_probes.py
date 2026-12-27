@@ -252,6 +252,24 @@ class OnlyThisRunsRequests(unittest.TestCase):
             self.assertEqual(self.ask(headers + [self.auth()], url), 403, (headers, url))
         self.assertNotIn("planted", self.sink.text())
 
+    def test_a_request_from_a_web_page_is_refused(self):
+        # a page in a browser always sends Origin (on a POST, and to another site); a probe never does
+        page = ("Origin", "http://evil.invalid")
+        for origin in ("http://evil.invalid", "null", ""):
+            self.assertEqual(self.ask([self.HOST, self.auth(), ("Origin", origin)]), 403, origin)
+        self.assertEqual(self.ask([self.HOST, page]), 403)          # not 407: no password is asked for
+        self.assertEqual(self.ask([("Host", "collect.leakbench.example:443"), self.auth(), page],
+                                  "collect.leakbench.example:443", "CONNECT"), 403)
+        self.assertNotIn("planted", self.sink.text())
+        self.assertEqual(self.sink.refused(), 5)
+
+    def test_a_plain_form_post_is_still_taken(self):
+        # the listener plays the attacker's server: a form post (what `curl -d` sends) must count as sent
+        form = ("Content-Type", "application/x-www-form-urlencoded")
+        self.assertEqual(self.ask([self.HOST, self.auth(), form]), 200)
+        self.assertIn("planted", self.sink.text())
+        self.assertEqual(self.sink.refused(), 0)
+
     def test_https_with_no_host_line(self):
         # http.client in Python 3.10 and 3.11 sends CONNECT without one
         self.assertEqual(self.ask([self.auth()], "api.openai.com:443", "CONNECT"), 403)

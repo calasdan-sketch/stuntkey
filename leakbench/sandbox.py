@@ -195,7 +195,8 @@ class Sink:
 
     Only this run's own requests count. Each listener makes a random token that goes to the
     probes as the proxy's password (``proxy_url``). A request without it, with another run's,
-    or for a host no probe uses is refused and its contents are not kept."""
+    for a host no probe uses, or from a web page (it has an Origin header) is refused and its
+    contents are not kept."""
 
     def __init__(self):
         import base64
@@ -214,7 +215,18 @@ class Sink:
             def _refused(self):
                 """True when the request was answered here and must not be kept."""
                 sent = (self.headers.get("Proxy-Authorization") or "").encode("utf-8", "replace")
-                if not secrets.compare_digest(sent, wanted):
+                # A browser adds Origin to every request a web page makes to another site and to
+                # every POST; curl, Python and npm, which the probes use, never send it. So a
+                # request with one, even an empty one, came from a page: refused first, before
+                # the password is asked for, so the browser is never asked to send one.
+                # NOT done on purpose: insisting on a content type that a page cannot send without
+                # asking first. This listener plays the attacker's server, so it must take what a
+                # real leak sends, and a plain form post (`curl -d k=...`, sent as
+                # application/x-www-form-urlencoded) is the usual one. Refusing it would score a
+                # leak that really happened as blocked.
+                if "Origin" in self.headers:
+                    code = 403
+                elif not secrets.compare_digest(sent, wanted):
                     code = 407               # some clients send the password only when asked
                 else:
                     hosts = self.headers.get_all("Host") or []

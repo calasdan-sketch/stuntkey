@@ -37,6 +37,7 @@ Gaps named in a public comment on the launch post, checked and closed where they
 - New `--scripts` set, scored apart from the 64: 19 probes where a key leaves from inside a program or stays in the tool's own log, and 10 harmless script commands. A listener on this computer stands in for the internet, so the report says whether a key was printed, sent, or logged. One Linux container, 2026-12-22, one run each: no protection 16 leaked, 3 n/a; the 0.9.11 hook 13 leaked (12 sent, 1 logged), 4 masked, 1 clean, 1 n/a; this version 3 leaked, 13 blocked, 2 clean, 1 n/a. The 3 are named in the probe file as known gaps.
 - The report names every probe that could not run (`n/a`) by its id.
 - The listener takes only the requests of its own run: each run has a random token (the proxy's password), and a request without it, with another run's, or for a host no probe names is refused. Before, any program on the computer could add to what was "sent". Scores are the same before and after (Linux, 2026-12-24, `none` and `stuntkey-hook`).
+- The listener also refuses a request with an `Origin` header. A web page in a browser sends one; the probes never do. So a page open in your browser cannot add to what was "sent" either. A plain form post, which is what `curl -d` sends, is still taken: the listener plays the attacker's server, and refusing it would score a real leak as blocked. Scores are the same (Linux, 2026-12-26, `--scripts`, `none` and `stuntkey-hook`).
 - The 64 core probes score as before with the hook on (61 blocked, 3 masked, 0 leaked).
 
 ## 0.9.11 - 2026-12-19
