@@ -75,8 +75,9 @@ could still receive that request; the key in it is always a made-up one.) The ha
 that name real services only build the request or print its address, and never send it.
 
 The proxy address carries a random token made for that run. A request without it, or for a host
-no probe names, is refused and not counted as anything sent. When a request was refused or could
-not be read to its end, and no key was seen, the probe reads `n/a`, never clean or masked.
+no probe names, is refused and not counted as anything sent. When a request was refused (and not
+sent again with the token) or could not be read to its end, and no key was seen, the probe reads
+`n/a`, never clean or masked.
 
 A request counts as **sent** only when the made-up key itself is in it, plain or in one of the
 disguises the core probes look for. The report says where: in the `body`, the `query`, the `path`

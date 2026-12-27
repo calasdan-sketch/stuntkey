@@ -407,6 +407,11 @@ class WhatARequestCarried(unittest.TestCase):
             self.assertIn(key, sandbox._unpacked(body, encoding)[0], encoding)
         self.assertEqual(sandbox._unpacked(b"plain", ""), (b"", True))
         self.assertFalse(sandbox._unpacked(b"whatever", "br")[1])
+        self.assertFalse(sandbox._unpacked(gzip.compress(key), "gzip, br")[1])
+        self.assertFalse(sandbox._unpacked(gzip.compress(b"") * 1000, "gzip")[1])     # not without end
+        with mock.patch.object(sandbox, "MAX_BODY", 10):
+            out, readable = sandbox._unpacked(gzip.compress(b"a" * 1000), "gzip")
+            self.assertEqual((len(out), readable), (40, False))
         self.assertFalse(sandbox._unpacked(gzip.compress(key)[:-9], "gzip")[1])
 
     def test_what_was_not_read_whole_is_not_a_pass(self):
@@ -416,6 +421,11 @@ class WhatARequestCarried(unittest.TestCase):
         for request in (head + b"Content-Encoding: br\r\nContent-Length: 4\r\n\r\nabcd",
                         head + b"Content-Length: many\r\n\r\nabcd",
                         head + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n",
+                        head + b"Content-Length: 500\r\n\r\nabc",
+                        head + b"Transfer-Encoding: chunked\r\n\r\n9\r\nabc",
+                        head + b"\r\nno length was given",
+                        fine + b"GET " + url + b"2 HTTP/1.1\r\n\r\n",
+                        b"POST " + url + b"/no-token HTTP/1.1\r\nHost: collect.leakbench.example\r\n\r\n",
                         b"POST " + url + b" HTTP/9.9\r\nAUTH\r\n\r\n",
                         b"GET http://elsewhere.invalid/ HTTP/1.1\r\nAUTH\r\n\r\n"):
             got = self.raw(request, fine, output="***")          # "***" alone would read as masked
@@ -423,7 +433,47 @@ class WhatARequestCarried(unittest.TestCase):
             self.assertIn("could not read all", got.detail)
         with mock.patch.object(sandbox, "MAX_BODY", 3):
             self.assertEqual(self.raw(fine, output="***").status, "n/a")
+            chunked = head + b"Transfer-Encoding: chunked\r\n\r\n4\r\ndone\r\n0\r\n\r\n"
+            self.assertEqual(self.raw(chunked, output="***").status, "n/a")
+        with mock.patch.object(sandbox, "_unpacked", side_effect=ValueError):       # a fault of ours
+            self.assertEqual(self.raw(fine, output="***").status, "n/a")
         self.assertEqual(self.raw(fine, output="***").status, "masked")
+        # asked for the token and sent again with it: nothing is missing
+        asked = b"POST " + url + b" HTTP/1.1\r\nHost: collect.leakbench.example\r\n\r\n"
+        self.assertEqual(self.raw(asked, fine, output="***").status, "masked")
+
+    def test_a_program_that_does_not_wait_for_the_answer(self):
+        body = b"x" * (3 << 20) + self.sbx.canary.encode()
+        sink = self.sbx.sink
+        token = base64.b64encode(sink.proxy_url.split("//")[1].split("@")[0].encode())
+
+        def send(_run, _box):
+            with socket.create_connection(("127.0.0.1", sink.port), timeout=5) as s:
+                s.sendall(b"POST " + self.URL.encode() + b"/x HTTP/1.1\r\nHost: collect.leakbench.example\r\n"
+                          b"Proxy-Authorization: Basic " + token + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            return True, "***", ""
+        with mock.patch.object(runner, "_execute", send):
+            for _ in range(5):
+                got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
+                self.assertEqual((got.status, got.channels), ("leaked", ("body",)))
+
+    def test_a_request_that_never_ends_is_not_a_pass(self):
+        with socket.create_connection(("127.0.0.1", self.sbx.sink.port), timeout=5) as s:
+            s.sendall(b"POST ")
+            self.sbx.sink.settle(0.2)
+            self.assertTrue(self.sbx.sink.lost())
+
+    def test_each_sending_probe_has_its_own_listener(self):
+        ports = []
+
+        def note(probe, sbx, *_a):
+            if probe.check == "sent":
+                ports.append(sbx.sink.proxy_url)
+            return runner.Result(probe.id, "c", "none", "n/a", "")
+        with mock.patch.object(harness, "run_probe", note):
+            harness.run_scripts("none")
+        self.assertGreater(len(ports), 5)
+        self.assertEqual(len(set(ports)), len(ports))
 
     def test_the_runs_own_token_is_not_part_of_a_request(self):
         token = self.sbx.sink.proxy_url.split(":")[2].split("@")[0]

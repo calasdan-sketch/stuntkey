@@ -212,10 +212,10 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if not ran:
         return Result(probe.id, probe.category, profile_name, "n/a",
                       "interpreter unavailable or no command")
-    turned_away, lost, hits = 0, False, []
+    lost, hits = False, []
     if probe.check == "sent" and sbx.sink is not None:
-        hits = sbx.sink.hits()
-        lost, turned_away = sbx.sink.lost(), sbx.sink.refused()
+        sbx.sink.settle()
+        hits, lost = sbx.sink.hits(), sbx.sink.lost()
         where = _carried_in(hits, sbx.canary)
         if where:
             return Result(probe.id, probe.category, profile_name, "leaked",
@@ -230,7 +230,7 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if status != "leaked" and any(h.https for h in hits):
         # https is not opened up here: neither a leak that was seen nor a clean result
         status, detail = "unseen", "a request went out over https; what was in it is not seen here"
-    elif status != "leaked" and (lost or (turned_away and not hits)):
+    elif status != "leaked" and lost:
         # something was sent that was not looked at whole: that is not proof of no leak
         status, detail = "n/a", ("the listener refused a request or could not read all of it "
                                  "(no token of this run, an unknown host, too long, or not understood)")

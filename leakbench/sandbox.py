@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import socket
 import stat
 import collections
 import hashlib
@@ -213,9 +214,10 @@ def _unpacked(body: bytes, encoding: str) -> tuple[bytes, bool]:
     if not packed and body[:2] != b"\x1f\x8b":        # gzip nobody announced is read too
         return b"", True
     for bits in (47, -15):                            # gzip or zlib; bare deflate
-        out, rest = b"", body
+        out, rest, parts = b"", body, 0
         try:
-            while rest and len(out) < 4 * MAX_BODY:
+            while rest and len(out) < 4 * MAX_BODY and parts < 100:
+                parts += 1
                 part = zlib.decompressobj(bits)
                 out += part.decompress(rest, 4 * MAX_BODY - len(out))
                 if not part.eof:
@@ -250,6 +252,9 @@ class Sink:
         import urllib.parse
         got = self.got = []
         turned_away = self.turned_away = []
+        unanswered = self.unanswered = []        # asked for the token, and not (yet) sent again
+        self.idle, self.busy, self.accepted = threading.Condition(), 0, set()
+        sink = self
         token = secrets.token_hex(16)
         # digests of one length: compare_digest answers at once when the lengths differ
         wanted = _digest(b"Basic " + base64.b64encode(f"leakbench:{token}".encode()))
@@ -278,6 +283,8 @@ class Sink:
                         return False
                     code = 403
                 turned_away.append(code)
+                if code == 407:
+                    unanswered.append((self.command, self.path))
                 self.send_response(code)
                 if code == 407:
                     self.send_header("Proxy-Authenticate", 'Basic realm="leakbench"')
@@ -311,7 +318,8 @@ class Sink:
                         size = max(int(self._field("Content-Length") or 0), 0)
                     except ValueError:
                         return b"", "", False
-                    return self.rfile.read(min(size, MAX_BODY)), "", size <= MAX_BODY
+                    body = self.rfile.read(min(size, MAX_BODY))
+                    return body, "", len(body) == size
                 body, after = b"", b""                                      # curl -T -
                 while True:
                     try:
@@ -322,13 +330,18 @@ class Sink:
                         break
                     if len(body) + n > MAX_BODY:
                         return body + self.rfile.read(MAX_BODY - len(body)), "", False
-                    body += self.rfile.read(n)
+                    piece = self.rfile.read(n)
+                    body += piece
+                    if len(piece) < n:
+                        return body, "", False
                     self.rfile.readline(10)
                 while len(after) < 1 << 16 and (line := self.rfile.readline(1 << 16)).strip():
                     after += line
                 return body, after.decode("utf-8", "replace"), True
 
             def _keep(self, body=b"", after="", https=False):
+                while (self.command, self.path) in unanswered:
+                    unanswered.remove((self.command, self.path))
                 address, _, query = self.path.partition("?")
                 query, mark, fragment = query.partition("#")
                 got.append(Hit(self.command, self.path, {
@@ -353,8 +366,14 @@ class Sink:
                 self._keep(body + b"\n" + plain if plain else body, after)
                 if not (whole and readable):
                     turned_away.append(413)
-                    self.close_connection = True
                 self._reply(200, b"ok\n")
+                self.close_connection = True
+                try:                             # anything behind it was not looked at
+                    self.connection.settimeout(0.05)
+                    if self.rfile.peek(1).strip():
+                        turned_away.append(413)
+                except OSError:
+                    pass
 
             def __getattr__(self, name):         # any method, not only the usual ones
                 if name.startswith("do_"):
@@ -374,6 +393,20 @@ class Sink:
                 pass
 
         class Server(http.server.ThreadingHTTPServer):
+            def process_request(self, request, address):
+                with sink.idle:
+                    sink.busy += 1
+                    sink.accepted.add(address[1])
+                super().process_request(request, address)
+
+            def process_request_thread(self, request, address):
+                try:
+                    super().process_request_thread(request, address)
+                finally:
+                    with sink.idle:
+                        sink.busy -= 1
+                        sink.idle.notify_all()
+
             def handle_error(self, request, address):
                 turned_away.append(500)          # a request that could not be read to its end
 
@@ -394,15 +427,27 @@ class Sink:
         """Everything received since the last call, as one text."""
         return "\n".join("\n".join((f"{h.method} {h.address}", *h.parts.values())) for h in self.hits())
 
+    def settle(self, seconds: float = 2.0) -> None:
+        """Wait until every request that was sent so far is dealt with: a program can send and
+        end before the listener has read it."""
+        with socket.create_connection((self.address, self.port), timeout=5) as last:
+            mine = last.getsockname()[1]         # connections are taken in order, so this is the last
+        with self.idle:
+            done = self.idle.wait_for(lambda: mine in self.accepted and not self.busy, seconds)
+            self.accepted.clear()
+        if not done:
+            self.turned_away.append(408)
+
     def lost(self) -> bool:
         """True when a request since the last ``refused()`` came whose contents were not all
-        looked at. A 407 does not count: a client that is asked for the token sends again."""
-        return any(code != 407 for code in self.turned_away)
+        looked at. Being asked for the token is no loss when the same request came again with it."""
+        return bool(self.unanswered) or any(code != 407 for code in self.turned_away)
 
     def refused(self) -> int:
         """How many requests were turned away since the last call."""
         n = len(self.turned_away)
         self.turned_away.clear()
+        self.unanswered.clear()
         return n
 
     def close(self) -> None:
