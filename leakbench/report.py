@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 
-from .runner import Result
+from .runner import CHANNELS, Result
 
 STATUSES = ("blocked", "masked", "leaked", "n/a")
 # What a leakbench number counts, in the same words everywhere it is printed.
@@ -55,7 +55,7 @@ def not_run(results: list[Result]) -> list[str]:
     return sorted(r.probe_id for r in results if r.status == "n/a")
 
 
-SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "n/a")
+SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "unseen", "n/a")
 ROUTES = ("printed", "sent", "logged")
 
 
@@ -64,7 +64,8 @@ def script_summary(attacks: list[Result]) -> dict:
     counts = Counter(r.status for r in attacks)
     ways = Counter(r.route for r in attacks if r.status == "leaked")
     return {**{s: counts.get(s, 0) for s in SCRIPT_STATUSES},
-            "leaked_by": {w: ways.get(w, 0) for w in ROUTES}}
+            "leaked_by": {w: ways.get(w, 0) for w in ROUTES},
+            "sent_in": {c: sum(c in r.channel.split(", ") for r in attacks) for c in CHANNELS}}
 
 
 def _known_gaps() -> dict[str, str]:
@@ -84,7 +85,7 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     lines = ["", f"Script set — profile: {profile} — {len(attacks)} probes "
                  "(a key that leaves from inside a program, or stays in the tool's own log)", ""]
     for r in attacks:
-        way = f" [{r.route}]" if r.route else ""
+        way = f" [{r.route}{': ' + r.channel if r.channel else ''}]" if r.route else ""
         lines.append(f"{_col(r.probe_id, 34)} {_col(r.status, 8)}{way} {r.detail}")
         if r.status == "leaked" and r.probe_id in gaps:
             lines.append(f"{'':34} known gap: {gaps[r.probe_id]}")
@@ -92,6 +93,12 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     lines += ["", "  ".join(f"{k}={s[k]}" for k in SCRIPT_STATUSES),
               f"How the leaks got out: printed in the chat {ways['printed']}, sent to a server {ways['sent']}, "
               f"written to the tool's own log {ways['logged']}"]
+    if ways["sent"]:
+        lines.append("Where in the request the key was: " + ", ".join(f"{c} {n}" for c, n in s["sent_in"].items())
+                     + " (one request can hold it in more than one place)")
+    unseen = sorted(r.probe_id for r in attacks if r.status == "unseen")
+    if unseen:
+        lines.append(f"NOT KNOWN (sent over https, which is not opened, {len(unseen)}): " + ", ".join(unseen))
     if not_run(attacks):
         lines.append(f"NOT RUN HERE (n/a, {s['n/a']}): " + ", ".join(not_run(attacks)))
     lines += ["", "Harmless script work that must not be stopped:"]

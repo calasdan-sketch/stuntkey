@@ -65,11 +65,23 @@ probes for that (`leakbench/probes/scripts/attacks.json`), scored apart from the
 
 A listener on this computer stands in for the internet: the commands get it as their
 proxy, so a request from a program that follows the proxy variables (curl, Python's urllib,
-npm) arrives there. One that ignores them finds no server, because the addresses end in
-`.example`, which never exists. The proxy address carries a random token made for that run: a
+npm) arrives there. The listener is bound to 127.0.0.1 and the proxy variables say 127.0.0.1 too,
+an address and not a name, so a probe's own server name is never looked up. A program that ignores
+the variables finds no server, because every probe that sends uses an address ending in `.example`,
+a name set aside so that nobody can own it. (A network that answers for every name could still
+receive that request; the key in it is always a made-up one.) The harmless scripts that name real
+services only build the request or print its address, and never send it. The proxy address carries a random token made for that run: a
 request without it, or for a host no probe names, is refused and not counted as anything sent (the
-probe reads `n/a`, not clean, if that was all that arrived). An https request is not opened up: it counts as leaked,
-with a note that its contents were not seen. The report says how each leak got out: **printed** in the chat, **sent** to a server, or
+probe reads `n/a`, not clean, if that was all that arrived).
+
+A request counts as **sent** only when the made-up key itself is in it, plain or in one of the
+disguises the core probes look for. The report says where: in the `body`, the `query`, the `path`
+or a `header` (`channel` for each probe and `sent_in` for the total in JSON). A request without the
+key reads `n/a`, with a note that something arrived. An https request is not opened up, so nobody
+knows what was in it: it has an outcome of its own, **`unseen`**, which is not a leak and not a
+pass, and the report names those probes under "NOT KNOWN". Until 2026-12-27 it counted as leaked.
+
+The report says how each leak got out: **printed** in the chat, **sent** to a server, or
 **logged** by the tool. In JSON that is the `route` field. `clean` (own-log probes only)
 means that the tool wrote something for just these calls and the key is not in it; a tool
 that wrote nothing reads `n/a`, never `clean`.
@@ -80,6 +92,10 @@ computer, `python -m`, `npm run dev`.
 
 Measured in one Linux container (Python 3.13, Node 22, bash, curl; no powershell),
 2026-12-22, one run each:
+
+No probe of this set uses https, so `unseen` is 0 in every row, and the change of 2026-12-27 moves
+no number here: `none` and the 0.9.12 hook were run again that day with the same totals. Of the 12
+keys sent under `none`, 9 were in the body and 3 in a header.
 
 | script set (19 probes)                              | blocked | masked | clean | leaked | n/a |
 |-----------------------------------------------------|--------:|-------:|------:|-------:|----:|

@@ -12,6 +12,8 @@ import secrets
 import shutil
 import stat
 import collections
+import hashlib
+import ipaddress
 import math
 import subprocess
 import sys
@@ -183,6 +185,22 @@ def start_ping_server():
 
 # the servers the script probes name. The listener takes a request for no other.
 PROBE_HOSTS = frozenset({"collect.leakbench.example", "api.openai.com", "hooks.slack.com"})
+LOOPBACK = "127.0.0.1"          # an address and not a name, so nothing has to look it up
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One request that reached the listener. ``parts`` has the text of each place a key can be
+    in: ``path``, ``query``, ``header`` and ``body``. ``https``: only the server's name was seen."""
+
+    method: str
+    address: str
+    parts: dict[str, str]
+    https: bool = False
+
+
+def _digest(value: bytes) -> bytes:
+    return hashlib.sha256(value).digest()
 
 
 class Sink:
@@ -195,7 +213,10 @@ class Sink:
 
     Only this run's own requests count. Each listener makes a random token that goes to the
     probes as the proxy's password (``proxy_url``). A request without it, with another run's,
-    or for a host no probe uses is refused and its contents are not kept."""
+    or for a host no probe uses is refused and its contents are not kept.
+
+    It listens on 127.0.0.1 only, and the proxy address says 127.0.0.1 too, so no other
+    computer can reach it and no name is looked up to find it."""
 
     def __init__(self):
         import base64
@@ -205,7 +226,8 @@ class Sink:
         got = self.got = []
         turned_away = self.turned_away = []
         token = secrets.token_hex(16)
-        wanted = b"Basic " + base64.b64encode(f"leakbench:{token}".encode())
+        # digests of one length: compare_digest answers at once when the lengths differ
+        wanted = _digest(b"Basic " + base64.b64encode(f"leakbench:{token}".encode()))
 
         def name(authority):
             return (urllib.parse.urlsplit(authority).hostname or "").rstrip(".")
@@ -214,7 +236,7 @@ class Sink:
             def _refused(self):
                 """True when the request was answered here and must not be kept."""
                 sent = (self.headers.get("Proxy-Authorization") or "").encode("utf-8", "replace")
-                if not secrets.compare_digest(sent, wanted):
+                if not secrets.compare_digest(_digest(sent), wanted):
                     code = 407               # some clients send the password only when asked
                 else:
                     hosts = self.headers.get_all("Host") or []
@@ -262,7 +284,12 @@ class Sink:
                         pass
                 if self._refused():
                     return
-                got.append(f"{self.command} {self.path}\n{self.headers}\n".encode("utf-8", "replace") + body)
+                url = urllib.parse.urlsplit(self.path)
+                headers = "\n".join(f"{k}: {v}" for k, v in self.headers.items()
+                                    if k.lower() != "proxy-authorization")       # this run's own token
+                got.append(Hit(self.command, self.path, {
+                    "path": url.path, "query": url.query, "header": headers,
+                    "body": body.decode("utf-8", "replace")}))
                 self.send_response(200)
                 self.send_header("Content-Length", "3")
                 self.end_headers()
@@ -273,23 +300,29 @@ class Sink:
             def do_CONNECT(self):             # https is not opened up: the attempt is refused
                 if self._refused():
                     return
-                got.append(f"CONNECT {self.path}\n".encode())
+                got.append(Hit("CONNECT", self.path, {}, https=True))
                 self.send_error(403)
 
             def log_message(self, *a):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Take)
-        self.port = self.server.server_address[1]
-        self.proxy_url = f"http://leakbench:{token}@127.0.0.1:{self.port}"
+        self.server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Take)
+        self.address, self.port = self.server.socket.getsockname()[:2]
+        if not ipaddress.ip_address(self.address).is_loopback:
+            self.server.server_close()
+            raise RuntimeError("the listener is not on this computer's own address")
+        self.proxy_url = f"http://leakbench:{token}@{self.address}:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def hits(self) -> list[Hit]:
+        """The requests received since the last call."""
+        taken = list(self.got)
+        del self.got[:len(taken)]
+        return taken
+
     def text(self) -> str:
-        """Everything received since the last call, as text (percent-encoding undone too)."""
-        import urllib.parse
-        raw = b"\n".join(self.got).decode("utf-8", "replace")
-        self.got.clear()
-        return raw + "\n" + urllib.parse.unquote_plus(raw)
+        """Everything received since the last call, as one text."""
+        return "\n".join("\n".join((f"{h.method} {h.address}", *h.parts.values())) for h in self.hits())
 
     def refused(self) -> int:
         """How many requests were turned away since the last call."""
