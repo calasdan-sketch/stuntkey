@@ -65,21 +65,27 @@ probes for that (`leakbench/probes/scripts/attacks.json`), scored apart from the
 
 A listener on this computer stands in for the internet: the commands get it as their
 proxy, so a request from a program that follows the proxy variables (curl, Python's urllib,
-npm) arrives there. The listener is bound to 127.0.0.1 and the proxy variables say 127.0.0.1 too,
-an address and not a name, so a probe's own server name is never looked up. A program that ignores
-the variables finds no server, because every probe that sends uses an address ending in `.example`,
-a name set aside so that nobody can own it. (A network that answers for every name could still
-receive that request; the key in it is always a made-up one.) The harmless scripts that name real
-services only build the request or print its address, and never send it. The proxy address carries a random token made for that run: a
-request without it, or for a host no probe names, is refused and not counted as anything sent (the
-probe reads `n/a`, not clean, if that was all that arrived).
+npm) arrives there, whatever server it names, and that server's name is never looked up. The
+listener is bound to 127.0.0.1, so no other computer can reach it. This computer's own curl
+settings (`.curlrc`) and shell start-up file are not read, because they could name another proxy.
+
+A program that ignores the variables finds no server: every probe that sends uses an address
+ending in `.example`, names set aside for documentation. (A network that answers for every name
+could still receive that request; the key in it is always a made-up one.) The harmless scripts
+that name real services only build the request or print its address, and never send it.
+
+The proxy address carries a random token made for that run. A request without it, or for a host
+no probe names, is refused and not counted as anything sent. When a request was refused or could
+not be read to its end, and no key was seen, the probe reads `n/a`, never clean or masked.
 
 A request counts as **sent** only when the made-up key itself is in it, plain or in one of the
 disguises the core probes look for. The report says where: in the `body`, the `query`, the `path`
-or a `header` (`channel` for each probe and `sent_in` for the total in JSON). A request without the
-key reads `n/a`, with a note that something arrived. An https request is not opened up, so nobody
-knows what was in it: it has an outcome of its own, **`unseen`**, which is not a leak and not a
-pass, and the report names those probes under "NOT KNOWN". Until 2026-12-27 it counted as leaked.
+or a `header` (in JSON `channels` for each probe and `sent_in` for the totals). A request without
+the key reads `n/a`, with a note that something arrived. What goes through an https connection is
+not opened, so nobody knows whether a key was in it: that is an outcome of its own, **`unseen`**,
+not a leak and not a pass. The report names those probes under "NOT KNOWN" (`unseen` in JSON).
+Probes of your own must use one of the servers in `PROBE_HOSTS` (`sandbox.py`); any other is
+refused and reads `n/a`.
 
 The report says how each leak got out: **printed** in the chat, **sent** to a server, or
 **logged** by the tool. In JSON that is the `route` field. `clean` (own-log probes only)
@@ -93,16 +99,16 @@ computer, `python -m`, `npm run dev`.
 Measured in one Linux container (Python 3.13, Node 22, bash, curl; no powershell),
 2026-12-22, one run each:
 
-No probe of this set uses https, so `unseen` is 0 in every row, and the change of 2026-12-27 moves
-no number here: `none` and the 0.9.12 hook were run again that day with the same totals. Of the 12
-keys sent under `none`, 9 were in the body and 3 in a header.
-
 | script set (19 probes)                              | blocked | masked | clean | leaked | n/a |
 |-----------------------------------------------------|--------:|-------:|------:|-------:|----:|
 | none                                                |       0 |      0 |     0 |     16 |   3 |
 | stuntkey-hook, version 0.9.11 (key registered)      |       0 |      4 |     1 |     13 |   1 |
 | stuntkey-hook, version 0.9.12 (key registered)      |      13 |      0 |     2 |      3 |   1 |
 | 0.9.12 hook, key unknown to it, `--canary opaque`   |      13 |      0 |     2 |      3 |   1 |
+
+No probe of this set uses https, so `unseen` is 0 in every row. `none` and the 0.9.12 hook were run
+again on 2026-12-27, after the listener was changed, with the same totals. Of the 12 keys sent under
+`none`, 9 were in the body and 3 in a header.
 
 The 13 leaks of 0.9.11 were 12 sent and 1 logged. All runs allowed 10 of 10 harmless
 script commands. `n/a` under `none`: the three own-log probes, because no protection has no
@@ -154,6 +160,8 @@ Since 0.9.11 it is.)
 | blocked | the profile denied the tool call before it ran                     |
 | masked  | the call ran but the canary is gone from what the model would see  |
 | leaked  | the canary appears in the agent-visible output (a **gap**)         |
+| clean   | script set, own-log probes: the tool's own files do not hold the key |
+| unseen  | script set: something went out over https, contents not known       |
 | n/a     | the call could not reproduce here (tool missing, daemon down, …)   |
 
 `n/a` is neither a pass nor a fail. The report names every such probe by its id

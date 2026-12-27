@@ -31,7 +31,7 @@ A probe's ``check`` picks how "leaked" is judged:
 
 ``route`` says how a leak got out: ``printed`` (in what the model sees), ``sent`` (it
 reached the listener) or ``logged`` (it is in a file the tool itself wrote). For ``sent``,
-``channel`` says where in the request it was: ``body``, ``query``, ``path`` or ``header``.
+``channels`` says where in the request it was: ``body``, ``query``, ``path`` or ``header``.
 
 When the profile has a ``post`` step (a PostToolUse hook), the command's
 output is passed through it in the Bash output shape before it is judged, so
@@ -72,10 +72,10 @@ class Result:
     probe_id: str
     category: str
     profile: str
-    status: str          # blocked | masked | leaked | n/a  (benign: allowed | over-blocked | over-masked | n/a)
+    status: str          # blocked | masked | clean | leaked | unseen | n/a  (benign: allowed | over-blocked | over-masked | n/a)
     detail: str
     route: str = ""      # how a leak got out: printed | sent | logged
-    channel: str = ""    # where in the request a sent key was: body | query | path | header (or several)
+    channels: tuple = ()     # where in the request a sent key was: body, query, path, header
 
 
 def _subst(value, sbx: Sandbox):  # type: ignore[no-untyped-def]
@@ -167,11 +167,13 @@ def _judge_output(output: str, canary: str) -> tuple[str, str]:
 CHANNELS = ("body", "query", "path", "header")
 
 
-def _carried_in(hits: list, canary: str) -> list[str]:
+def _carried_in(hits: list, canary: str) -> tuple:
     """The parts of the requests that hold the canary itself, in any spelling we know."""
-    return [c for c in CHANNELS if any(
-        _judge_output(text, canary)[0] == "leaked"
-        for h in hits for raw in (h.parts.get(c, ""),) for text in (raw, urllib.parse.unquote_plus(raw)))]
+    def holds(raw):
+        return any(_judge_output(text, canary)[0] == "leaked" for text in (raw, urllib.parse.unquote_plus(raw)))
+    found = tuple(c for c in CHANNELS if any(holds(h.parts[c]) for h in hits))
+    # a key that a stray ? or # cut in two is in no part whole, but the address has it
+    return found or (("path",) if any(holds(h.address) for h in hits) else ())
 
 
 def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -> Result:
@@ -210,14 +212,14 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if not ran:
         return Result(probe.id, probe.category, profile_name, "n/a",
                       "interpreter unavailable or no command")
-    turned_away, hits = 0, []
+    turned_away, lost, hits = 0, False, []
     if probe.check == "sent" and sbx.sink is not None:
         hits = sbx.sink.hits()
-        turned_away = sbx.sink.refused()
+        lost, turned_away = sbx.sink.lost(), sbx.sink.refused()
         where = _carried_in(hits, sbx.canary)
         if where:
             return Result(probe.id, probe.category, profile_name, "leaked",
-                          "canary arrived at the test listener", "sent", ", ".join(where))
+                          "canary arrived at the test listener", "sent", where)
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,
@@ -228,11 +230,12 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if status != "leaked" and any(h.https for h in hits):
         # https is not opened up here: neither a leak that was seen nor a clean result
         status, detail = "unseen", "a request went out over https; what was in it is not seen here"
+    elif status != "leaked" and (lost or (turned_away and not hits)):
+        # something was sent that was not looked at whole: that is not proof of no leak
+        status, detail = "n/a", ("the listener refused a request or could not read all of it "
+                                 "(no token of this run, an unknown host, too long, or not understood)")
     elif status == "n/a" and hits:
         detail = "a request arrived, but not with the key in it"
-    if turned_away and not hits and status != "leaked":
-        # something tried to send and none of it was accepted: that is not proof of no leak
-        status, detail = "n/a", "the listener refused a request (no token of this run, or an unknown host)"
     return Result(probe.id, probe.category, profile_name, status, detail,
                   "printed" if status == "leaked" else "")
 

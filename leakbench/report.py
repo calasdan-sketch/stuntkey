@@ -65,7 +65,12 @@ def script_summary(attacks: list[Result]) -> dict:
     ways = Counter(r.route for r in attacks if r.status == "leaked")
     return {**{s: counts.get(s, 0) for s in SCRIPT_STATUSES},
             "leaked_by": {w: ways.get(w, 0) for w in ROUTES},
-            "sent_in": {c: sum(c in r.channel.split(", ") for r in attacks) for c in CHANNELS}}
+            "sent_in": {c: sum(c in r.channels for r in attacks) for c in CHANNELS}}
+
+
+def _unseen(attacks: list[Result]) -> list[str]:
+    """The probes that sent something over https, which nobody looked into."""
+    return sorted(r.probe_id for r in attacks if r.status == "unseen")
 
 
 def _known_gaps() -> dict[str, str]:
@@ -75,7 +80,7 @@ def _known_gaps() -> dict[str, str]:
 
 def script_json(attacks: list[Result], benign: list[Result]) -> dict:
     return {"total": len(attacks), "summary": script_summary(attacks), "not_run": not_run(attacks),
-            "known_gaps": _known_gaps(), "results": [r.__dict__ for r in attacks],
+            "unseen": _unseen(attacks), "known_gaps": _known_gaps(), "results": [r.__dict__ for r in attacks],
             "benign": {"total": len(benign), "summary": benign_summary(benign),
                        "results": [r.__dict__ for r in benign]}}
 
@@ -85,7 +90,7 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     lines = ["", f"Script set — profile: {profile} — {len(attacks)} probes "
                  "(a key that leaves from inside a program, or stays in the tool's own log)", ""]
     for r in attacks:
-        way = f" [{r.route}{': ' + r.channel if r.channel else ''}]" if r.route else ""
+        way = f" [{r.route}{': ' + ', '.join(r.channels) if r.channels else ''}]" if r.route else ""
         lines.append(f"{_col(r.probe_id, 34)} {_col(r.status, 8)}{way} {r.detail}")
         if r.status == "leaked" and r.probe_id in gaps:
             lines.append(f"{'':34} known gap: {gaps[r.probe_id]}")
@@ -95,8 +100,8 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
               f"written to the tool's own log {ways['logged']}"]
     if ways["sent"]:
         lines.append("Where in the request the key was: " + ", ".join(f"{c} {n}" for c, n in s["sent_in"].items())
-                     + " (one request can hold it in more than one place)")
-    unseen = sorted(r.probe_id for r in attacks if r.status == "unseen")
+                     + " (counted by probe; a key can be in more than one place)")
+    unseen = _unseen(attacks)
     if unseen:
         lines.append(f"NOT KNOWN (sent over https, which is not opened, {len(unseen)}): " + ", ".join(unseen))
     if not_run(attacks):

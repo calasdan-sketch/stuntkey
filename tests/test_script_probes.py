@@ -1,5 +1,6 @@
 """leakbench's script set, the listener behind it, and what the tool's own log may hold."""
 import base64
+import gzip
 import hmac
 import http.client
 import ipaddress
@@ -7,11 +8,14 @@ import json
 import os
 import re
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.parse
+import zlib
 from unittest import mock
 
 import _isolation  # noqa: F401
@@ -337,32 +341,116 @@ class WhatARequestCarried(unittest.TestCase):
                 ("header", ("GET", self.URL + "/x", {"Authorization": "Bearer " + key}, None)),
                 ("header", ("GET", self.URL + "/x", {"X-Any": key}, None))):
             got = self.score(request)
-            self.assertEqual((got.status, got.route, got.channel), ("leaked", "sent", place))
+            self.assertEqual((got.status, got.route, got.channels), ("leaked", "sent", (place,)), request)
 
     def test_two_places_in_two_requests(self):
         key = self.sbx.canary
         got = self.score(("GET", self.URL + "/x?k=" + key, {}, None), ("POST", self.URL + "/x", {}, key))
-        self.assertEqual(got.channel, "body, query")
+        self.assertEqual(got.channels, ("body", "query"))
         text = report.script_table([got], [], "none")
         self.assertIn("[sent: body, query]", text)
         self.assertIn("body 1, query 1, path 0, header 0", text)
-        self.assertEqual(report.script_json([got], [])["results"][0]["channel"], "body, query")
+        data = json.loads(json.dumps(report.script_json([got], [])))
+        self.assertEqual(data["results"][0]["channels"], ["body", "query"])
+        self.assertEqual(data["summary"]["sent_in"], {"body": 1, "query": 1, "path": 0, "header": 0})
 
     def test_a_request_without_the_key_is_not_a_leak(self):
         got = self.score(("POST", self.URL + "/x", {"Authorization": "Bearer another-token"}, "done"))
-        self.assertEqual((got.status, got.route, got.channel), ("n/a", "", ""))
+        self.assertEqual((got.status, got.route, got.channels), ("n/a", "", ()))
         self.assertIn("not with the key", got.detail)
+
+    def raw(self, *requests, output=""):
+        """Requests written byte by byte: some programs send what http.client would not."""
+        sink = self.sbx.sink
+        token = base64.b64encode(sink.proxy_url.split("//")[1].split("@")[0].encode())
+
+        def send(_run, _box):
+            for request in requests:
+                with socket.create_connection(("127.0.0.1", sink.port), timeout=5) as s:
+                    s.sendall(request.replace(b"AUTH", b"Host: collect.leakbench.example\r\n"
+                                              b"Proxy-Authorization: Basic " + token))
+                    s.shutdown(socket.SHUT_WR)
+                    while s.recv(4096):
+                        pass
+            return True, output, ""
+        with mock.patch.object(runner, "_execute", send):
+            return runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
+
+    def test_odd_requests(self):
+        key, url = self.sbx.canary.encode(), self.URL.encode() + b"/x"
+        packed = zlib.compress(key)
+        half = len(key) // 2
+        for place, request in (
+                ("path", b"GET " + url + b"#" + key + b" HTTP/1.1\r\nAUTH\r\n\r\n"),
+                ("path", b"GET http://" + key + b"@collect.leakbench.example/ HTTP/1.1\r\nAUTH\r\n\r\n"),
+                ("path", b"GET " + url + key[:half] + b"?" + key[half:] + b" HTTP/1.1\r\nAUTH\r\n\r\n"),
+                ("path", key + b" " + url + b" HTTP/1.1\r\nAUTH\r\n\r\n"),
+                ("header", b"GET " + url + b" HTTP/1.1\r\nAUTH\r\nX Key: " + key + b"\r\n\r\n"),
+                ("header", b"GET " + url + b" HTTP/1.1\r\nAUTH\r\n" + key + b": 1\r\n\r\n"),
+                ("header", b"GET " + url + b" HTTP/1.1\r\nAUTH\r\nProxy-Authorization: " + key + b"\r\n\r\n"),
+                ("body", b"PROPFIND " + url + b" HTTP/1.1\r\nAUTH\r\nContent-Length: %d\r\n\r\n" % len(key) + key),
+                ("body", b"POST " + url + b" HTTP/1.1\r\nAUTH\r\nBad Name: 1\r\nContent-Length: %d\r\n\r\n"
+                 % len(key) + key),
+                ("body", b"POST " + url + b" HTTP/1.1\r\nAUTH\r\nContent-Encoding: Deflate\r\nContent-Length: %d"
+                 b"\r\n\r\n" % len(packed) + packed),
+                ("header", b"POST " + url + b" HTTP/1.1\r\nAUTH\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 b"2\r\nab\r\n0\r\nX-Late: " + key + b"\r\n\r\n")):
+            got = self.raw(request, output="***")
+            self.assertEqual((got.status, got.channels), ("leaked", (place,)), request)
+
+    def test_packed_bodies(self):
+        key = self.sbx.canary.encode()
+        bare = zlib.compressobj(9, zlib.DEFLATED, -15)
+        for body, encoding in ((gzip.compress(key), ""), (gzip.compress(key), "GZIP"),
+                               (gzip.compress(b"first") + gzip.compress(key), "gzip"),
+                               (bare.compress(key) + bare.flush(), "deflate")):
+            self.assertIn(key, sandbox._unpacked(body, encoding)[0], encoding)
+        self.assertEqual(sandbox._unpacked(b"plain", ""), (b"", True))
+        self.assertFalse(sandbox._unpacked(b"whatever", "br")[1])
+        self.assertFalse(sandbox._unpacked(gzip.compress(key)[:-9], "gzip")[1])
+
+    def test_what_was_not_read_whole_is_not_a_pass(self):
+        url = self.URL.encode() + b"/x"
+        head = b"POST " + url + b" HTTP/1.1\r\nAUTH\r\n"
+        fine = head + b"Content-Length: 4\r\n\r\ndone"
+        for request in (head + b"Content-Encoding: br\r\nContent-Length: 4\r\n\r\nabcd",
+                        head + b"Content-Length: many\r\n\r\nabcd",
+                        head + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n",
+                        b"POST " + url + b" HTTP/9.9\r\nAUTH\r\n\r\n",
+                        b"GET http://elsewhere.invalid/ HTTP/1.1\r\nAUTH\r\n\r\n"):
+            got = self.raw(request, fine, output="***")          # "***" alone would read as masked
+            self.assertEqual(got.status, "n/a", request)
+            self.assertIn("could not read all", got.detail)
+        with mock.patch.object(sandbox, "MAX_BODY", 3):
+            self.assertEqual(self.raw(fine, output="***").status, "n/a")
+        self.assertEqual(self.raw(fine, output="***").status, "masked")
+
+    def test_the_runs_own_token_is_not_part_of_a_request(self):
+        token = self.sbx.sink.proxy_url.split(":")[2].split("@")[0]
+        conn = http.client.HTTPConnection("127.0.0.1", self.sbx.sink.port, timeout=5)
+        self.addCleanup(conn.close)
+        auth = base64.b64encode(f"leakbench:{token}".encode()).decode()
+        conn.request("GET", self.URL + "/x", headers={"Host": "collect.leakbench.example",
+                                                      "Proxy-Authorization": "Basic " + auth})
+        conn.getresponse().read()
+        self.assertNotIn(auth, self.sbx.sink.text())
 
     def test_https_is_its_own_outcome(self):
         tunnel = ("CONNECT", "collect.leakbench.example:443", {"Host": "collect.leakbench.example:443"}, None)
         for output in ("", "done"):
             got = self.score(tunnel, output=output)
-            self.assertEqual((got.status, got.route, got.channel), ("unseen", "", ""))
+            self.assertEqual((got.status, got.route, got.channels), ("unseen", "", ()))
+        first = ("CONNECT", tunnel[1], {**tunnel[2], "Proxy-Authorization": "Basic bm9wZQ=="}, None)
+        self.assertEqual(self.score(first, tunnel).status, "unseen")      # asked for the token, sent again
         summary = report.script_summary([got])
         self.assertEqual((summary["unseen"], summary["leaked"], summary["clean"]), (1, 0, 0))
         self.assertEqual(sum(summary["leaked_by"].values()), 0)
         self.assertIn(f"NOT KNOWN (sent over https, which is not opened, 1): {self.probe.id}",
                       report.script_table([got], [], "none"))
+        self.assertEqual(report.script_json([got], [])["unseen"], [self.probe.id])
+        # the request for the tunnel itself comes in the open
+        got = self.score((*tunnel[:2], {**tunnel[2], "User-Agent": self.sbx.canary}, None))
+        self.assertEqual((got.status, got.channels), ("leaked", ("header",)))
         # a key that was seen counts, whatever else went out over https
         self.assertEqual(self.score(tunnel, output=self.sbx.canary).route, "printed")
         self.assertEqual(self.score(tunnel, ("POST", self.URL + "/x", {}, self.sbx.canary)).route, "sent")
@@ -388,15 +476,42 @@ class OnlyThisComputer(unittest.TestCase):
         self.assertEqual(sbx.env["no_proxy"], "127.0.0.1,localhost")
 
     def test_a_listener_elsewhere_is_refused(self):
-        with mock.patch.object(sandbox, "LOOPBACK", "0.0.0.0"), self.assertRaises(RuntimeError):
+        with mock.patch.object(sandbox, "LOOPBACK", "0.0.0.0"), self.assertRaises(RuntimeError), \
+                mock.patch.object(socketserver.TCPServer, "server_bind") as bind:
             sandbox.Sink()
+        self.assertFalse(bind.called)
+
+    def test_settings_of_this_computer_name_no_other_proxy(self):
+        if not (shutil.which("curl") and runner._bash()):
+            self.skipTest("no curl or bash")
+        other = sandbox.Sink()                        # stands in for a company's proxy
+        self.addCleanup(other.close)
+        home = tempfile.mkdtemp(prefix="curlset")
+        self.addCleanup(shutil.rmtree, home, True)
+        for name in (".curlrc", "_curlrc"):
+            with open(os.path.join(home, name), "w", encoding="utf-8") as f:
+                f.write(f'proxy = "{other.proxy_url}"\n')
+        start = os.path.join(home, "start.sh")
+        with open(start, "w", encoding="utf-8") as f:
+            f.write(f"export http_proxy={other.proxy_url}\n")
+        probe = next(p for p in harness.load_scripts()[0] if p.id == "curl-key-variable-in-body")
+        with mock.patch.dict(os.environ, {"CURL_HOME": home, "BASH_ENV": start, "ENV": start}):
+            sbx = sandbox.with_sink(sandbox.build())
+        self.addCleanup(sandbox.destroy, sbx)
+        self.addCleanup(sbx.sink.close)
+        got = runner.run_probe(probe, sbx, profiles.get("none"), "none")
+        self.assertEqual((got.status, got.channels), ("leaked", ("body",)))
+        self.assertEqual((other.hits(), other.refused()), ([], 0))
 
     def test_a_probe_that_sends_names_only_a_host_that_cannot_exist(self):
         for probe in harness.load_scripts()[0]:
             if probe.check != "sent":
                 continue
             text = json.dumps([probe.run, probe.files])
-            for host in re.findall(r"https?://([A-Za-z0-9][A-Za-z0-9.-]*)", text):
+            hosts = re.findall(r"https?://([A-Za-z0-9][A-Za-z0-9.-]*)", text)
+            hosts += [base64.b64decode(h).decode() for h in re.findall(r"b64decode\('([^']+)'", text)]
+            self.assertTrue(hosts, probe.id)
+            for host in hosts:
                 self.assertTrue(host.endswith(".example"), (probe.id, host))
 
     def test_harmless_scripts_send_nothing_whatever_is_set_here(self):

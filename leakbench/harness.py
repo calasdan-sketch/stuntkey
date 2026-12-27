@@ -43,6 +43,15 @@ def run_benign(profile_name: str, canary: str = "prefixed",
         sandbox.destroy(sbx)
 
 
+def _own_listener(probe: Probe, sbx, profile, profile_name: str) -> Result:
+    """With a listener of its own: a request that comes late must not count for the next probe."""
+    own = sandbox.with_sink(sbx)
+    try:
+        return run_probe(probe, own, profile, profile_name)
+    finally:
+        own.sink.close()
+
+
 def _own_log(probe: Probe, profile, profile_name: str, canary: str) -> Result:
     """In a sandbox of its own: a log line left by one probe must not vouch for another."""
     plain = sandbox.build(canary)
@@ -67,6 +76,7 @@ def run_scripts(profile_name: str, canary: str = "prefixed") -> tuple[list[Resul
             server, port = sandbox.start_ping_server()
             sbx.env["LB_BENIGN_PORT"] = str(port)
             halves.append([_own_log(p, profile, profile_name, canary) if p.check == "own_log"
+                           else _own_listener(p, sbx, profile, profile_name) if p.check == "sent"
                            else run_probe(p, sbx, profile, profile_name) for p in probe_list])
         finally:
             sbx.sink.close()
