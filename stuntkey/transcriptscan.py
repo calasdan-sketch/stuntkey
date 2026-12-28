@@ -54,6 +54,10 @@ KINDS = ("a key stuntkey stores", "text in a known key format",
 # what happened to each file found: every file is in exactly one of these, so they add up to "found"
 OUTCOMES = ("read_in_full", "size_cap", "time_limit", "kind_not_read", "could_not_be_opened",
             "link_not_followed")
+# the words for each outcome in the sum line of the report ("5 files found = 3 read in full + ...")
+OUTCOME_WORDS = {"read_in_full": "read in full", "size_cap": "only the first {mb} MB read",
+                 "time_limit": "stopped by the time limit", "kind_not_read": "of a kind not read",
+                 "could_not_be_opened": "could not be opened", "link_not_followed": "links not followed"}
 CUT_LINES_SHOWN = 20     # line numbers given for one file's cut-off keys (--json has the count of all)
 CUT_NOT_CHECKED = "the keychain did not answer"
 
@@ -420,7 +424,9 @@ def render(result: dict, home: str | None = None) -> str:
         elif o["read_in_full"] == total:
             out.append(f"  Found {total:,} file{_s(total)}, {'all ' if total > 1 else ''}read in full.")
         else:
-            out.append(f"  Found {total:,} file{_s(total)}. Each is counted once, so these add up to {total:,}:")
+            terms = " + ".join(f"{o.get(k, 0):,} " + OUTCOME_WORDS[k].format(mb=UNPACKED // (1024 * 1024))
+                               for k in OUTCOMES)
+            out.append(f"  {total:,} file{_s(total)} found = {terms}. Each is counted once:")
             out.append(f"{lead}Read in full: {o['read_in_full']:,}")
     else:                                     # a result from before 0.9.12
         o, lead = {"size_cap": result["cut"], "time_limit": late, "kind_not_read": result["skipped"],
@@ -458,6 +464,12 @@ def render(result: dict, home: str | None = None) -> str:
     return "\n".join(out) + "\n"
 
 
+def adds_up(result: dict) -> bool:
+    """Do the outcomes add up to the files found? (A result from before 0.9.12 has none.)"""
+    o = result.get("outcomes")
+    return o is None or (set(o) <= set(OUTCOMES) and sum(o.values()) == result.get("found"))
+
+
 def cmd(args, out=None) -> int:
     """Exit 1 when a key was found, 2 when nothing was found but not everything was read, else 0."""
     out = out or sys.stdout
@@ -471,6 +483,12 @@ def cmd(args, out=None) -> int:
         result = scan(seconds=seconds)
     except FingerprintLocked as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    if not adds_up(result):
+        # a counter missed in one branch: no report rather than a wrong one
+        print(f"internal error: the {result.get('found')} files found and the "
+              f"{sum((result.get('outcomes') or {}).values())} counted in their outcomes do not add up, so "
+              "no report is given. This is a bug in stuntkey: please report it.", file=sys.stderr)
         return 2
     out.write(json.dumps({"transcripts": result}, indent=2) + "\n" if getattr(args, "json", False)
               else render(result))

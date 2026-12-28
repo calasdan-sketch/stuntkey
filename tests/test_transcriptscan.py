@@ -302,7 +302,8 @@ class TheReport(Home):
         self.assertEqual((code, got["partial"], got["read"]["files"]), (2, True, 1))
         code, out = self.run_cli()
         self.assertEqual(code, 2)
-        self.assertIn("Found 2 files. Each is counted once, so these add up to 2:", out)
+        self.assertIn("2 files found = 1 read in full + 0 only the first 256 MB read + 0 stopped by the time "
+                      "limit + 0 of a kind not read + 0 could not be opened + 1 links not followed.", out)
         self.assertIn("NOT LOOKED AT: 1 link to a file (links are not followed).", out)
         self.assertIn("NOT LOOKED AT: 1 link to a folder (links are not followed), so the files in it are "
                       "not counted above.", out)
@@ -339,7 +340,9 @@ class TheReport(Home):
         # "files" (looked at) AND in "cut"; the new numbers count it once
         self.assertEqual((got["files"], got["cut"], got["skipped"], got["unreadable"]), (2, 1, 1, 2))
         self.assertEqual(got["read"]["files"], 2)
-        for line in ("Found 5 files. Each is counted once, so these add up to 5:", "Read in full: 1",
+        for line in ("5 files found = 1 read in full + 1 only the first 0 MB read + 0 stopped by the time limit "
+                     "+ 1 of a kind not read + 2 could not be opened + 0 links not followed. Each is counted once:",
+                     "Read in full: 1",
                      "Only the first 0 MB looked at, once unpacked: 1 file",
                      "NOT LOOKED AT: 1 file of a kind", "Could not be opened: 2"):
             self.assertIn(line, text)
@@ -414,6 +417,26 @@ class TheReport(Home):
             self.assertEqual(sum(got["outcomes"].values()), got["found"], round_)
             self.assertLessEqual(got["read"]["files"], got["found"] + 1, round_)     # (+ stuntkey's own log)
             self.assertEqual(code, 2 if got["partial"] else 0, round_)
+
+    def test_counts_that_do_not_add_up_give_no_report(self):
+        self.chat("a.jsonl", "fine")
+        real = transcriptscan.scan
+
+        def miscounted(*a, **k):
+            got = real(*a, **k)
+            got["outcomes"]["read_in_full"] += 1           # a counter bumped twice in one branch
+            return got
+        for argv in ([], ["--json"]):
+            err = io.StringIO()
+            with mock.patch.object(transcriptscan, "scan", miscounted), contextlib.redirect_stderr(err):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = cli.main(["scan", "--transcripts", *argv])
+            self.assertEqual((code, out.getvalue()), (2, ""), argv)
+            self.assertIn("internal error: the 1 files found and the 2 counted in their outcomes do not add up",
+                          err.getvalue())
+        self.assertTrue(transcriptscan.adds_up(real()))
+        self.assertTrue(transcriptscan.adds_up({"found": 3}))           # a result from before 0.9.12
 
     def test_all_read_in_full_is_one_line(self):
         self.chat("a.jsonl", "fine")
