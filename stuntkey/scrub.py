@@ -611,6 +611,7 @@ class _Prints(frozenset):
     lengths: tuple = ()      # key lengths searched for inside a word by HMAC (older files)
     delimited: tuple = ()
     crcs: tuple = ()         # ((length, {16-bit checksums}), ...): the quick way to find them
+    shortest: int = MIN_LEN  # the length of the shortest stored key (MIN_LEN when one is not known)
 
 
 # A key with one of these in it is cut into pieces by _WORD_RE, so no word of
@@ -721,6 +722,191 @@ def stored_secrets(path: str | None = None, limit: int = 64) -> list[str]:
         if v and len(v) >= MIN_LEN and v not in out:
             out.append(v)
     return out
+
+
+# ---- the start of a stored key, cut short ----------------------------------------------
+#
+# A key printed with its end cut off (`echo ${KEY:0:40}`, a column cut, a tool's output limit)
+# is not the whole key, so its fingerprint does not match it. `stuntkey scan` and `scan
+# --transcripts` compare the start of it with the keys themselves: read from the keychain when
+# the scan starts, held in this process only, never written anywhere.
+#
+# The start of a key is often the same for every key of its kind (`sk-ant-api03-` for every
+# Anthropic key), so on its own it says nothing. How much of a key's start is such shared text
+# is worked out when the scan starts, with no list of starts in the code (a new key format has a
+# new start, and a list would go out of date without anyone noticing). It is the most of:
+#   * the start the key shares with any OTHER stored key, of any service (two formats of one
+#     service, an API key and an admin key, share little; the same format in two services
+#     shares its whole start);
+#   * by the key's own shape: the opening run of short lowercase words, each followed by - or _,
+#     within its first CUT_FORMAT_SPAN characters (`sk-ant-api03-`, `github_pat_`, `sk_live_`).
+#     It stops at the first word longer than CUT_FORMAT_WORD or with a capital in it, which is
+#     where the random part of a key usually starts; a short random piece can still pass for a
+#     word, so the warning says "up to" for this part. And for a JWT (three parts with dots, the
+#     first starting with `eyJ`) up to the second dot: anyone can read its header and claims,
+#     only the signature is secret.
+# CUT_MORE = 8 characters must follow that part. 8 characters of the random part of a key are
+# about 48 bits (letters, digits, - and _), so the chance that other text matches them is about
+# 1 in 10^14 at each place looked at. 8 is also more than the 3 or 4 characters that vendors
+# show on purpose in a hint (`sk-ant-api03-R2D...igAA`) and than `stuntkey scan` shows (the
+# first 4), so a hint is not reported; and it is short enough to catch a cut-off key long before
+# most of it is out. CUT_LEAST = 16: never fewer characters in all. A short shared start, or
+# none (keys made of hex digits share nothing), would leave only 8 hex digits, 32 bits, and
+# gigabytes of chats are full of hex (commit ids, UUIDs): a chance match would then be likely.
+#
+# And the copy must STOP where the key's characters stop (a space, a quote, `...`, the end of a
+# line): a cut-off key ends there, while another key that only starts the same way goes on with
+# more key characters. So a whole key of someone else's, of the same format, is not reported.
+CUT_MORE = 8
+CUT_LEAST = 16
+CUT_FORMAT_SPAN = 24     # the format words of a key's start are looked for in its first 24 characters
+CUT_FORMAT_WORD = 7      # the longest word taken as format text: sk, ant, api03, admin01, svcacct ...
+_FORMAT_WORD_RE = re.compile(r"[a-z0-9]{1,%d}[-_]" % CUT_FORMAT_WORD)
+_CUT_ANCHOR = 8          # a place is looked at only where the key's first 8 characters are
+_JWS_RE = re.compile(r"\AeyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
+_CUT_BASE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_CUT_MAYBE_CHARS = "-_+/="   # key characters too, for a key that has them ("." is not: a cut ends in "...")
+CUT_PLAIN_ONLY = ("Looked for as plain text only: a base64 or URL-encoded copy of the start of a "
+                  "key is not found.")
+
+
+def format_part(key: str) -> tuple[int, bool]:
+    """(how many of the key's first characters may be format text by its shape alone, is it a
+    JWT). Not a fact for a key that is not a JWT: a short random piece can look like a word."""
+    if _JWS_RE.match(key):
+        return key.rindex(".") + 1, True
+    end = 0
+    while True:
+        m = _FORMAT_WORD_RE.match(key, end)
+        if not m or m.end() > CUT_FORMAT_SPAN:
+            return end, False
+        end = m.end()
+
+
+def cut_label(service: str, seen: int, total: int, fixed: int, kind: str = "") -> str:
+    """What one warning says: how many characters of which stored key were seen, and what is known
+    about its start (kind: "jwt", "shared" with another stored key, or "shape": only a guess, so
+    "up to"). Never a character of the key, and never more than is known."""
+    part = {"jwt": f"; the first {fixed} are its header and claims, which anyone can read",
+            "shared": f"; the first {fixed} are the same as in another key you stored",
+            "shape": f"; up to the first {fixed} may be text that every key of its kind starts with",
+            }.get(kind if fixed else "", "")
+    return f"the first {seen} of the {total} characters of your stored {service} key{part}"
+
+
+def cut_labels(hits: dict) -> list:
+    """{(service, total, fixed, kind): characters seen} -> the labels, the most seen first."""
+    return [cut_label(svc, seen, total, fixed, kind)
+            for (svc, total, fixed, kind), seen in sorted(hits.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def stored_by_service(path: str | None = None, limit: int = 64) -> tuple[dict, int]:
+    """({service: [its stored keys]}, how many names in the fingerprint file have no key in the
+    keychain). Read from the keychain by the names the fingerprint file lists, as
+    stored_secrets() does. In this process only; nothing is written. Raises FingerprintLocked
+    when the keychain itself did not answer: the start of a key could then not be looked for,
+    and a scan must not say it was."""
+    try:
+        data = _read_fingerprints(path or fingerprint_path())
+    except (OSError, ValueError):
+        return {}, 0
+    from . import keychain
+    test_run = os.environ.get("STUNTKEY_TEST_HOME") and not os.environ.get(keychain.TEST_ENV)
+    out: dict[str, list[str]] = {}
+    missing = 0
+    for name in list(data.get("keys", {}))[:limit]:
+        service, _, var = name.partition("/")
+        value = None
+        if service and var and not test_run:       # (a test run never reaches the real keychain)
+            try:
+                value = keychain.read(service, var) or None
+            except keychain.KeychainUnavailable as e:
+                raise FingerprintLocked(f"the keychain did not answer ({e}), so the start of a "
+                                        "stored key could not be looked for") from None
+            except Exception:                       # noqa: BLE001 - one entry that cannot be read
+                value = None
+        if value and len(value) >= MIN_LEN:
+            out.setdefault(service, []).append(value)
+        else:
+            missing += 1
+    return out, missing
+
+
+class KeyStarts:
+    """Where a text holds the start of a stored key but not the whole key. Built when a scan
+    starts (from_keychain), from the keys themselves; held in this process only.
+
+    No copy of the text a key may be in is made beyond the window that is compared: the text is
+    searched for a key's first 8 characters, and at each place found only as many characters as
+    the key has are sliced out and compared with it."""
+
+    def __init__(self, by_service: dict | None = None, missing: int = 0, not_checked: str = ""):
+        self.missing = missing                 # names listed with no key in the keychain
+        self.not_checked = not_checked         # why it could not be looked for (the keychain did not answer)
+        owner: dict[str, str] = {}
+        for service, keys in sorted((by_service or {}).items()):
+            for k in keys:
+                if isinstance(k, str) and k:
+                    owner.setdefault(k, str(service))
+        distinct = sorted(owner)
+        self.keys = len(distinct)              # stored keys whose start is looked for
+        self._at: dict[str, list] = {}         # first 8 characters -> [(key, the part needed, chars, label key)]
+        for n, key in enumerate(distinct):
+            # the most a key shares with any other is with its neighbour in sorted order
+            shared = max([len(os.path.commonprefix([key, other]))
+                          for other in distinct[max(n - 1, 0):n] + distinct[n + 1:n + 2]] or [0])
+            shape, jwt = format_part(key)
+            fixed = max(shared, shape)
+            # what the warning may say of that part: a fact (a JWT's readable parts, or what
+            # another stored key has too), or only "up to" (the shape)
+            kind = "jwt" if jwt and shape >= shared else "shared" if shared >= shape else "shape"
+            need = max(fixed + CUT_MORE, CUT_LEAST)
+            if need < len(key):                # a key this short can only be there whole
+                chars = _CUT_BASE_CHARS | (set(key) & set(_CUT_MAYBE_CHARS))
+                self._at.setdefault(key[:_CUT_ANCHOR], []).append(
+                    (key, key[:need], frozenset(chars), (owner[key], len(key), fixed, kind)))
+
+    @classmethod
+    def from_keychain(cls, path: str | None = None) -> "KeyStarts":
+        return cls(*stored_by_service(path))
+
+    @classmethod
+    def unread(cls, why: str) -> "KeyStarts":
+        """None to look for, and why (a keychain that did not answer): the scan goes on without it."""
+        return cls(not_checked=why)
+
+    def __bool__(self) -> bool:
+        return bool(self._at)
+
+    def find(self, text: str, deadline: float | None = None):
+        """(offset, (service, length, shared part, what is known of it), characters seen) for each place in
+        `text` that holds the start of a stored key, as plain text, cut where the key's
+        characters stop, without the whole key there (a whole key is a key finding, not this)."""
+        for anchor, entries in self._at.items():
+            i = text.find(anchor)
+            while i >= 0:
+                _tick(deadline)
+                for key, head, chars, what in entries:
+                    if not text.startswith(head, i):          # the quick test first: most places fail here
+                        continue
+                    seen = len(head) + len(os.path.commonprefix([text[i + len(head):i + len(key)], key[len(head):]]))
+                    end = i + seen
+                    if seen < len(key) and (end >= len(text) or text[end] not in chars):
+                        yield i, what, seen
+                        break
+                i = text.find(anchor, i + 1)
+
+    def lines(self, text: str, first: int = 1, deadline: float | None = None) -> dict:
+        """{line number: {(service, length, shared part, what is known of it): the most characters seen}};
+        `first` is the number of the text's first line. cut_labels() says them in words."""
+        out: dict[int, dict] = {}
+        line, done = first, 0
+        for at, what, seen in sorted(self.find(text, deadline)):
+            line += text.count("\n", done, at)
+            done = at
+            got = out.setdefault(line, {})
+            got[what] = max(got.get(what, 0), seen)
+        return out
 
 
 def _add_entry(data: dict, salt: bytes, name: str, secret: str) -> None:
@@ -845,6 +1031,11 @@ def load_fingerprints(path: str | None = None) -> tuple[bytes, frozenset]:
                 and isinstance(d.get("roll"), int)):
             found.setdefault(d["length"], {})[d["roll"]] = d["fp"]
     prints.delimited = tuple((n, found[n]) for n in sorted(found)[:MAX_LENGTHS])
+    # a text shorter than every stored key cannot hold one whole (clean_env skips such values)
+    known = [ls for name, hs in data["keys"].items() if isinstance(hs, list) and hs
+             for ls in [lens.get(name) if isinstance(lens, dict) else None]]
+    if known and all(isinstance(ls, list) and ls and all(isinstance(n, int) for n in ls) for ls in known):
+        prints.shortest = max(MIN_LEN, min(n for ls in known for n in ls))
     return _effective_salt(data, path or fingerprint_path()), prints
 
 
@@ -1001,6 +1192,20 @@ def has_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float |
         return next(_all_stored_spans(text, salt, hashes, deadline), None) is not None
     except (CheckTimeout, MemoryError, RecursionError):
         return True
+
+
+def stored_key_in(text: str, prints: tuple[bytes, frozenset], deadline: float | None = None) -> bool | None:
+    """has_stored_key(), for a caller that must not act on a guess: None, not yes, when the
+    check ran out of time (clean_env removes a variable only for a key that is really there)."""
+    salt, hashes = prints
+    if not hashes:
+        return False
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    try:
+        return next(_all_stored_spans(text, salt, hashes, deadline), None) is not None
+    except (CheckTimeout, MemoryError, RecursionError):
+        return None
 
 
 # Round 21: a stored key written with ONE filler character after each of its characters

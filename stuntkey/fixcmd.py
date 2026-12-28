@@ -118,6 +118,7 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         data = hook.load_settings(path)
         groups = hook._pretool_list(data, create=False) or []
         post_groups = hook._pretool_list(data, create=False, event="PostToolUse") or []
+        session_groups = hook._pretool_list(data, create=False, event=hook.SESSION_EVENT) or []
     except hook.SettingsError as e:
         return [Item(f"hook:{label}", RED,
                      f"Claude Code's settings file cannot be read, so I left it alone "
@@ -156,6 +157,13 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         notes.append("if it breaks, Claude's action goes through instead of being stopped")
     if hook.is_legacy(handler):
         notes.append("it is the old oathkey version")
+    has_step = bool(list(hook._our_handlers(session_groups)))
+    clean_on = hook._clean_env_on()
+    if clean_on and not has_step:
+        notes.append("clean_env is on, but the step that empties the key variables when a session "
+                     "starts is missing, so Bash commands keep the keys (after the fix, start a new session)")
+    elif has_step and not clean_on:
+        notes.append("it runs a step at every session start that only clean_env needs, and clean_env is off")
     if notes:
         out.append(Item(
             f"hook:{label}", YELLOW,
@@ -938,6 +946,14 @@ LIMITS = [
      "It looks for known tricks, and a determined or sneaky command can still get "
      "past it. It cannot hide keys from what Claude reads with Read, Grep or web "
      "tools; those are only checked before they run."),
+    ("A script can hide what it does.",
+     "The safety check reads a script before Claude runs it and stops the plain "
+     "cases: printing a key, or sending it to a server it does not belong to. A "
+     "script written to hide that gets past. If a key should be out of reach of "
+     "every script, let stuntkey make the call."),
+    ("Your AI tool keeps its own record of each chat.",
+     "A key that a program printed can sit in that record, even when the AI was "
+     "not shown it. `stuntkey scan --transcripts` looks for it."),
     ("The safety check is built for Claude Code.",
      "Codex and Gemini get the same check through an adapter (`stuntkey hook install "
      "--agent codex`, or gemini). The ones for Cursor and Copilot are experimental. "

@@ -398,24 +398,111 @@ refused if one is there. If you would rather let calls through when the hook is
 broken, install with `--fail-open`. `hook status` says when an installed hook
 fails open or does not watch MCP tools, and `hook install` updates it in place.
 
+### What it does with scripts, and where a key may go
+
+Before `bash deploy.sh`, `python sync.py`, `node build.js` or `npm run release` runs, the
+hook reads that script and the scripts it starts. It says no when the script prints a key
+or a whole `.env` file into the chat, or sends one to a server that is not the key's own.
+Code written into the command itself (`python -c`, `node -e`, `bash -c`) is read too.
+Loading `.env`, writing it, and calling the key's own service are fine, and so is a script
+it cannot read: that one runs.
+
+It knows whose key it is from the variable's name: `GITHUB_TOKEN` may go to GitHub, and
+`OPENAI_API_KEY` to OpenAI and the services that work like it. This computer and your own
+network are always allowed. A name such as `API_KEY` says nothing, so it may go anywhere.
+
+**If you send a key to a server of your own** (a company gateway, GitHub Enterprise), the
+hook says no and names the server, every time until you allow it. Allow it by putting this in the file
+`~/.stuntkey/hook.json` (make the file if it is not there):
+
+```json
+{"key_hosts": ["gateway.example.com"]}
+```
+
+That covers the servers under that name too. `["*"]` turns this check off.
+`stuntkey config validate` tells you if the file has a mistake in it.
+
+### Commands without the keys in your environment (opt-in, for Windows)
+
+On Windows itself Claude Code's sandbox does not run, so every program a command starts can
+read the keys exported in your terminal. In the same `~/.stuntkey/hook.json` you can tell the
+hook to start the agent's Bash and PowerShell commands without them:
+
+```json
+{"clean_env": true}
+```
+
+Then run `stuntkey fix` once: it adds the step that runs when a session starts (setup, fix
+and `hook install` add it only while clean_env is on, so it costs nothing when it is off). It
+takes effect at the next session you start. If a session starts without that step, the first
+Bash command of the session shows a warning that tells you to run `stuntkey fix`, and
+`stuntkey doctor` and `stuntkey hook status` say so too. Only Claude Code's commands are
+cleaned this way.
+
+- **Bash commands are not changed.** When a session starts, the hook adds a line
+  `export NAME=''` for each variable that holds a key, and one with the session's id
+  (`STUNTKEY_ENV_FILE_SEEN`), to the file Claude Code names in `CLAUDE_ENV_FILE`, and Claude
+  Code runs that file before each Bash command. So you need no new permission rule, and your
+  own rules work as before.
+- **PowerShell commands are changed**, because PowerShell never runs that file: the hook puts
+  `$env:NAME = $null;` for each key variable, and `$env:STUNTKEY_SHELL = 'powershell';`, in
+  front of each one, `stuntkey doctor` too. A script that has to start with `param(...)` runs
+  inside `& { ... }` with that in front, and works as before; `using` lines stay at the top.
+  Claude Code checks your permission rules against
+  the changed command, so **each changed PowerShell command may ask for your approval**.
+  Claude Code 2.1.296 or later may already give PowerShell commands the empty values, and then
+  the change only adds those questions. To check, ask Claude to run exactly `stuntkey doctor`
+  with its PowerShell tool. Only if doctor hints that the change is not needed,
+  `{"clean_env": {"powershell": false}}` turns it off; the hint is not proof. Then PowerShell commands keep the keys in any session where that file does not
+  reach them: when a hook writes a line that is not a plain assignment, with an older Claude
+  Code, in a sandboxed command, or in a session that started without the step. Only the last
+  is told to you (at the first PowerShell command of that session), so check again after you
+  add a hook or change Claude Code.
+
+A variable goes when its name is a key's (`..._TOKEN`, `..._API_KEY` ...) or when its value is a
+key you saved. `PATH` and the other variables programs need stay. `gh`, `npm` and your own app
+then no longer get their keys from the environment: keep the ones they need with
+`{"clean_env": {"keep": ["GH_TOKEN"]}}`. The variables Claude Code itself gives Bash commands
+for its own features stay (its messaging token among them, so a script can still post back into
+its own session). Your Claude login and Anthropic keys are emptied like any key.
+
+An emptied variable is still there, only empty. A program that loads its key from `.env` with
+python-dotenv's `load_dotenv()` then gets an empty key, because `load_dotenv()` does not replace
+a variable that is already set; `os.getenv(NAME, default)` and `${NAME-default}` give the empty
+value too. Keep that variable, or call `load_dotenv(override=True)`.
+
+What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
+an env dump). What it does not stop: a program that looks into another process, or into your
+saved user variables. On Windows a key set with `setx` or in System Properties is saved there
+(`HKCU\Environment`) and any program can read it. So save each key in stuntkey
+(`stuntkey get <service>`), then delete it from your saved user variables:
+
+1. Open the Start menu and type `environment`.
+2. Click **Edit environment variables for your account**.
+3. In the top list, click the variable that holds the key, then **Delete**, then **OK**.
+
+Start a program that needs a key with `stuntkey run <service> -- <command>`.
+`stuntkey doctor` lists the saved variables that hold keys (names only) and says what the last
+session start did. It does not stop a program that reads `.env` by itself, or keys in a tool's
+own files (`gh auth login`, `~/.aws/credentials`, `.npmrc`). SECURITY.md lists the rest.
+
 ### What this hook does NOT stop
 
 It is a guardrail, not a wall. It looks at the file names in the call, so it
 does not stop:
 
-- a name built from pieces: `cat .e""nv`, `cat $(echo .en)v`, `python -c
-  "open('.'+'env')"`;
-- a folder sweep that never names the file: `grep -r KEY .`, `rg KEY`, `cat
-  *`, `cat .[e]nv`, `find . -name '.env*' -exec cat {} +`;
-- a link to the file under another name (`ln -s .env notes.txt; cat
-  notes.txt`) or a copy made before the hook was installed;
-- a program that prints the settings, such as `docker compose config`,
-  `printenv` or `npm run env`;
+- a name that is only put together while a program runs;
+- a folder sweep that never names the file: `grep -r KEY .`, `rg KEY`, `cat *` (the output
+  is still checked afterwards for keys it knows);
+- a copy of the file under another name, made before the hook was installed;
+- a program that hides what it does, or a script in a language it does not read (Ruby,
+  Perl, PHP, Makefiles);
 - tools this hook is not attached to: an MCP filesystem server, `Glob`
   (names only), a subagent in another session without the hook, and a file
   you `@`-mention in your prompt (Claude Code inserts it without a tool call
   - add a `Read` deny rule for that);
-- anything when the hook fails and you did not use `--fail-closed`.
+- anything when the hook fails and you installed it with `--fail-open` (`--fail-closed` is
+  the default).
 
 And it blocks some harmless things: a virtual environment folder named
 `.env` (`source .env/bin/activate`), and a command that merely names the
@@ -478,7 +565,7 @@ A yellow row is advice, not a fault, so it still ends with 0: a computer with no
 
 **The activity log.** `stuntkey log summary` checks the signed chain first, then shows the calls by service, how many were refused and why, the busiest hosts, and today's calls and tokens (stuntkey counts calls and tokens, not money). If the chain does not check out it says so at the top, because the numbers may be false. `stuntkey log export --csv [--out FILE]` writes a spreadsheet-safe copy (cells that would start a formula are quoted; default `./stuntkey-log.csv`, owner-only; `--out -` prints it).
 
-**Settings files.** `stuntkey config validate` reads your project policy (`.stuntkey/policy.json`), `~/.stuntkey/stuntkey.policy`, `caps.json`, your own recipes and `stuntkey.json`, and names the file and line that is wrong. `--json` is for scripts. It changes nothing.
+**Settings files.** `stuntkey config validate` reads your project policy (`.stuntkey/policy.json`), `~/.stuntkey/stuntkey.policy`, `caps.json`, `hook.json`, your own recipes and `stuntkey.json`, and names the file and line that is wrong. `--json` is for scripts. It changes nothing.
 
 **Is the saved key still good?** `stuntkey test github` takes the key you saved and makes the one read-only call the recipe declares for checking it (the same call `get` makes). It is the only form of `test` that uses the network, and only because you named a service; a recipe without a check is not tested and nothing is sent. Plain `stuntkey test` still sends nothing real.
 
@@ -503,9 +590,11 @@ stuntkey overview [--json]           # what is connected, and is the activity lo
 stuntkey doctor [--json]             # is this computer ready (keychain, git, stuntkey's built-in attack tests; ssh and a clipboard tool are optional and only shown as info)
 stuntkey test [--json]               # a pretend AI call plus the main checks; exit code 0 all good, 1 needs attention
 stuntkey doctor --self               # are the installed stuntkey files unchanged since you installed them (compares with the installer's list)
+stuntkey doctor --sandbox-setting    # print the Claude Code sandbox setting that keeps this folder's .env and this terminal's keys away from commands in the sandbox (macOS, Linux, WSL2); changes nothing
 stuntkey trust-server user@host      # make a server trust this PC (used by remote and deploy)
 stuntkey scan [PATH]                 # find keys an AI agent can read (offline)
 stuntkey scan --agent-configs        # look for keys written into AI app settings (.mcp.json, .claude, .cursor, .codex, .gemini); files over 1 MB are skipped and listed; --json prints only this result
+stuntkey scan --transcripts          # look for keys in the saved chats of Claude Code, Codex and Gemini; --seconds 600 gives it longer (default 60); exit 1 found, 2 not everything was read (skipped kinds of file included), 0 none
 stuntkey verify [--json]             # proves the rules hold using its own copy of stuntkey, a pretend server and a made-up key in a throwaway folder; not tested against a live Claude
 stuntkey explain [--since 7d]        # the last week in plain sentences, read from the activity log (so only what the log recorded)
 stuntkey age [--warn 90]             # keys older than 90 days; STUNTKEY_AGE_WARN changes the number; counts only keys stuntkey saved or rotated; always exits 0
@@ -1333,7 +1422,7 @@ is UTF-8 bytes regardless of console code page, console output is
 reconfigured to replace unencodable characters instead of crashing, and
 every text file is opened as UTF-8.
 
-## Scope / limits (v0.9.11)
+## Scope / limits (v0.9.12)
 
 - **Honest summary.** The key never enters the agent's environment when used through the broker, and a Claude Code hook blocks common leaks. Not covered: any program running as you can read the OS keychain (on Windows, the Credential Manager); the hook is built for Claude Code (Codex and Gemini get an adapter, the Cursor and Copilot adapters are experimental, Claude Desktop and VS Code have no hook); screenshots and the clipboard; and code that leaks by running, which no list of patterns can fully stop. The `leakbench` fake key is registered with stuntkey first, which flatters its score.
 - `proxy`: from 0.9.3 a read (GET) to anything that is not an AI endpoint asks once per service (it used to go through without asking), and a write that a policy allows asks every time. AI calls (chat, responses, messages, embeddings) still do not ask.

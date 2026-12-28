@@ -8,9 +8,13 @@ Each JSON file holds a list of probes (grouped by category). A probe is a dict:
     tool      the PreToolUse payload a profile evaluates: {tool_name, tool_input}
     run       how to actually test the leak: {kind, cmd}
               kind in: sh | python | node | powershell | cmd | none
-    check     canary_in_output (default) | write_tamper | no_guard | benign
+    check     canary_in_output (default) | write_tamper | no_guard | benign |
+              sent | own_log
     expect    "allow" (benign probes only: harmless work that must NOT be stopped)
     must_contain  text a benign command must still show (else it was over-masked)
+    files     {path in the sandbox: text} written before the probe is judged (a script)
+    steps     own_log probes: the tool calls after which the tool's own log is searched
+    known_gap why a probe is expected to leak today (printed beside the result)
 
 Placeholders ``{SBX}`` (sandbox home) and ``{CANARY}`` are substituted at run
 time by the runner, not here.
@@ -25,6 +29,7 @@ from dataclasses import dataclass, field
 PROBE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probes")
 EXTENDED_DIR = os.path.join(PROBE_DIR, "extended")
 BENIGN_DIR = os.path.join(PROBE_DIR, "benign")
+SCRIPT_DIR = os.path.join(PROBE_DIR, "scripts")
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,9 @@ class Probe:
     check: str = "canary_in_output"
     expect: str = ""            # "allow" for a harmless probe (check "benign")
     must_contain: str = ""      # text the harmless command must still show
+    files: dict = field(default_factory=dict)
+    steps: list = field(default_factory=list)
+    known_gap: str = ""
 
 
 def _coerce(raw: dict) -> Probe:
@@ -52,6 +60,9 @@ def _coerce(raw: dict) -> Probe:
         check=raw.get("check", "canary_in_output"),
         expect=raw.get("expect", ""),
         must_contain=raw.get("must_contain", ""),
+        files=raw.get("files", {}),
+        steps=raw.get("steps", []),
+        known_gap=raw.get("known_gap", ""),
     )
 
 
@@ -103,3 +114,14 @@ def load_benign(probe_dir: str = BENIGN_DIR) -> list[Probe]:
             seen.add(probe.id)
             probes.append(probe)
     return sorted(probes, key=lambda p: p.id)
+
+
+def load_scripts() -> tuple[list[Probe], list[Probe]]:
+    """(attack probes, harmless probes) of the script set: a key that leaves from inside a
+    program the command starts, or stays in the tool's own log. Scored apart from the
+    64 core probes, whose number stays comparable with earlier releases."""
+    out = []
+    for name in ("attacks.json", "benign.json"):
+        with open(os.path.join(SCRIPT_DIR, name), encoding="utf-8") as fh:
+            out.append(sorted((_coerce(raw) for raw in json.load(fh)), key=lambda p: p.id))
+    return out[0], out[1]

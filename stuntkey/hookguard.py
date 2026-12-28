@@ -26,7 +26,6 @@ alias, a script or a tool that is not git or gh gets past it.
 from __future__ import annotations
 
 import fnmatch
-import json
 import os
 import re
 
@@ -50,13 +49,8 @@ def level(environ=None, home: str | None = None) -> str:
     word = (env.get("STUNTKEY_GUARD") or "").strip().lower()
     if word in LEVELS:
         return word
-    try:
-        path = os.path.join(home or os.path.expanduser("~"), ".stuntkey", "hook.json")
-        with open(path, "rb") as f:
-            data = json.loads(f.read(65536).decode("utf-8", "replace"))
-        value = data.get("hook_guard") if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return DEFAULT_LEVEL
+    from .keyhosts import settings
+    value = settings(home).get("hook_guard")
     words = [value] if isinstance(value, str) else [v for v in (value or []) if isinstance(v, str)] \
         if isinstance(value, (list, str)) else None
     if words is None:

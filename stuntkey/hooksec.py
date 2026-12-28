@@ -154,6 +154,9 @@ _ANSI_RE = _rx(r"\$'((?:[^'\\]|\\.)*)'", re.S)
 _ESC_RE = _rx(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|([0-7]{1,3})|(.))", re.S)
 _ESC_MAP = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
             "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+# a program that sends something over the network (hook.py and scriptguard.py)
+SENDER_RE = _rx(r"(?<![\w-])(?:curl|wget|http|https|xh|nc|ncat|netcat|socat|scp|sftp|ftp|"
+                r"Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?![\w-])", re.I, hint=None)
 _PARAM_RE = _rx(r"\$\{([^{}]*)\}")
 _NAME = r"[A-Za-z_][A-Za-z0-9_]{0,60}"
 _NAMEONLY_RE = _rx(r"(" + _NAME + r")\Z")

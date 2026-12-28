@@ -79,6 +79,8 @@ def check_file(path: str, kind: str) -> list:
         elif kind == "caps":
             from . import caps
             caps.load_caps(os.path.dirname(path))
+        elif kind == "hook":
+            return _check_hook(json.loads(text), text)
         elif kind == "manifest":
             from . import manifest
             manifest.validate(json.loads(text))
@@ -86,6 +88,46 @@ def check_file(path: str, kind: str) -> list:
         msg = str(e)
         return [(_line_of(text, msg), msg[:240])]
     return []
+
+
+def _check_hook(data, text: str) -> list:
+    """~/.stuntkey/hook.json: how strict the git guard is, and the servers keys may also go to."""
+    from . import hookguard, keyhosts
+    if not isinstance(data, dict):
+        return [(1, 'must be one object: {"key_hosts": ["gateway.example.com"]}')]
+    out = []
+    for name in data:
+        if name not in ("key_hosts", "hook_guard", "clean_env"):
+            out.append((_line_of(text, repr(name)), f'unknown setting "{name[:40]}" (known: key_hosts, hook_guard, '
+                                                    'clean_env)'))
+    clean = data.get("clean_env", False)
+    if isinstance(clean, dict):
+        from . import cleanenv
+        for name in clean:
+            if name not in cleanenv.SETTING_KEYS:
+                out.append((_line_of(text, repr(name)), f'clean_env: unknown setting "{str(name)[:40]}" '
+                                                        f'(known: {", ".join(cleanenv.SETTING_KEYS)}), so clean_env '
+                                                        'stays off until it is fixed'))
+        if "powershell" in clean and not isinstance(clean["powershell"], bool):
+            out.append((_line_of(text, "'powershell'"), "clean_env powershell must be true or false; not "
+                                                         + repr(clean["powershell"])[:40]))
+        keep = clean.get("keep", [])
+        for k in [keep] if isinstance(keep, str) else keep if isinstance(keep, list) else [None]:
+            if not isinstance(k, str) or not cleanenv.NAME_RE.match(k.strip()):
+                out.append((_line_of(text, "'keep'"), "clean_env keep must list variable names, like "
+                                                      f"\"GH_TOKEN\"; not {str(k)[:40]!r}"))
+    elif not isinstance(clean, bool):
+        out.append((_line_of(text, "'clean_env'"), "clean_env must be true, false, or "
+                                                   "{\"keep\": [\"GH_TOKEN\"]}; not " + repr(clean)[:40]))
+    hosts = data.get("key_hosts", [])
+    for h in [hosts] if isinstance(hosts, str) else hosts if isinstance(hosts, list) else [None]:
+        if not isinstance(h, str) or not keyhosts.clean_host(h):
+            out.append((_line_of(text, "'key_hosts'"), f"key_hosts must name servers, like \"gateway.example.com\"; not {str(h)[:60]!r}"))
+    guard = data.get("hook_guard", [])
+    for g in [guard] if isinstance(guard, str) else guard if isinstance(guard, list) else [None]:
+        if not isinstance(g, str) or g.strip().lower() not in (*hookguard.LEVELS, "none"):
+            out.append((_line_of(text, "'hook_guard'"), f"hook_guard must be one of {', '.join(hookguard.LEVELS)}; not {str(g)[:40]!r}"))
+    return out
 
 
 def files_to_check(home: str, project: str | None) -> list:
@@ -96,7 +138,8 @@ def files_to_check(home: str, project: str | None) -> list:
             p = os.path.join(project, rel)
             if os.path.isfile(p):
                 out.append((p, kind))
-    for name, kind in (("stuntkey.policy", "policy"), ("oathkey.policy", "policy"), ("caps.json", "caps")):
+    for name, kind in (("stuntkey.policy", "policy"), ("oathkey.policy", "policy"), ("caps.json", "caps"),
+                       ("hook.json", "hook")):
         p = os.path.join(home, name)
         if os.path.isfile(p):
             out.append((p, kind))

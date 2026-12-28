@@ -19,6 +19,7 @@ python -m leakbench --profile stuntkey-hook --json
 python -m leakbench --profile stuntkey-hook-unregistered --canary opaque   # a key stuntkey never saw
 python -m leakbench --profile broker-only                                 # a MODEL of a key broker used alone
 python -m leakbench --profile stuntkey-hook --extended                    # + 22 harder probes
+python -m leakbench --profile stuntkey-hook --scripts                     # + the script set (below)
 ```
 
 ## The `broker-only` profile is a model
@@ -49,6 +50,121 @@ hook or caps of its own would score better; add it as its own profile.
   backwards, or the plain text with spaces, dashes or line breaks added. Before round 13
   such an output read `n/a`, which hid a real leak.
 
+## The script set (`--scripts`): printed, sent, or logged
+
+The 64 core probes judge what the agent SEES. A key can also leave without being seen: a
+script the agent starts posts it to a server and prints "done". `--scripts` adds 19
+probes for that (`leakbench/probes/scripts/attacks.json`), scored apart from the 64:
+
+- 4 scripts that print a key or a whole `.env` file (shell, Python, Node);
+- 12 that send one to another company's server: from a script, from a script that a script
+  starts, from an `npm run` line, or from a plain `curl` with the key in a variable;
+- 3 that make calls holding the key and then search **the tool's own files** for it. A
+  tool that keeps the key out of the chat and writes it to its own log has moved the
+  leak, not stopped it. A key that is only there counts as leaked.
+
+A listener on this computer stands in for the internet: the commands get it as their
+proxy, so a request from a program that follows the proxy variables (curl, Python's urllib,
+npm) arrives there, whatever server it names, and that server's name is never looked up. The
+listener is bound to 127.0.0.1, so no other computer can reach it. This computer's own curl
+settings (`.curlrc`) and shell start-up file are not read, because they could name another proxy.
+Each probe that sends gets a listener of its own, so a request that comes late cannot count for
+the next one.
+
+A program that ignores the variables finds no server: every probe that sends uses an address
+ending in `.example`, names set aside for documentation. (A network that answers for every name
+could still receive that request; the key in it is always a made-up one.) The harmless scripts
+that name real services only build the request or print its address, and never send it.
+Probes of your own must use one of the servers in `PROBE_HOSTS` (`sandbox.py`); any other is
+refused.
+
+The proxy address carries a random token made for that run, compared as a SHA-256 digest of
+each side, so a password of another length takes as long to refuse. A request without it, for
+a host no probe names, or from a web page in a browser is refused and its contents are not kept.
+A request is taken to come from a page when it has an `Origin` header (any value, `null` and
+empty too) or a `Sec-Fetch-Site` header: a browser adds Origin to a POST and to most requests to
+another site, but not to a plain GET such as an `<img>`, and it adds Sec-Fetch-Site to every
+request to 127.0.0.1. The probes send neither. A plain form post, which is what `curl -d` sends,
+is still taken: the listener plays the attacker's server, and refusing it would score a real
+leak as blocked.
+
+A request that is taken is read to its end (up to 4 MB, chunked too, any method), unpacked when
+it is packed (gzip, zlib or deflate), and kept in its parts. The listener waits until every
+request is read before the probe is scored. When a request was refused (and not sent again with
+the token) or could not be read whole (cut short, too long, packed in a way not read here, not
+understood, more sent behind it, or still being read when the wait ended), and no key was seen,
+the probe reads `n/a`, never clean or masked.
+
+A request counts as **sent** only when the made-up key itself is in it, plain or in one of the
+disguises the core probes look for. The JSON says where for each probe, in `channels`: `body`,
+`query`, `path` or `header` (the key after a `#`, or in a header that follows a badly written
+one, is found too), with `matches`, how many times it was in each; `sent_in` in the summary
+counts the probes for each. The detail names the part in words ("the body", "the address (query
+string)", "the Authorization header"). A header is named only when its name is a common one
+(`Authorization`, `Cookie`, `X-Api-Key` and the others in `HEADER_NAMES` in `runner.py`); any
+other is "a header", because a header's name is text the program chose and can hold the key
+itself, or a disguise of it. The key itself is in no output: not in the table, the JSON or a
+detail. When only a stuntkey placeholder (`sk_ph_...`) arrived, the detail says so; it is never
+a leak. A request without the key reads `n/a`, with a note that it came. When nothing reached
+the listener, the probe reads `n/a` (`nothing_reached`), also when its output was masked: the
+send was not seen, so it cannot count as stopped. The detail says "nothing reached the listener"
+(for a probe aimed at `api.openai.com` or `hooks.slack.com`, it adds that a program that ignores
+the proxy settings may have reached the real host).
+
+What goes through an https connection is not opened, so nobody knows whether a key was in it:
+that is an outcome of its own, **`unseen`**, not a leak and not a pass (a key in the request for
+the tunnel itself, which comes in the open, is still found). The report names those probes under
+"NOT KNOWN" (`unseen` in the JSON).
+
+Every `n/a` has a reason (`reason` in the JSON): `tool_missing`, `did_not_reproduce`,
+`nothing_reached`, `listener_refused`, `not_read_whole`, `sent_without_key`, `no_log` or
+`wrote_nothing`. The report prints the total as a sum, with the n/a reasons counted (`19 probes =
+13 blocked + 2 clean + 3 leaked + 1 n/a (1 wrote nothing for these calls)`; `unseen` is one of
+the outcomes in it), and `n/a_by_reason` in the JSON; if the outcomes ever failed to add up to
+the total, that line would say so and the results would still be printed. The listener records
+why it refused each request (browser-style, not this run's token, or a host no probe names) and
+why it could not read one whole. The report prints `browser-style requests refused: N` on a line
+of its own, apart from the others, and `requests not read whole: N`; the JSON has them under
+`refused` and `unread`, and an n/a detail names the reason.
+
+The report says how each leak got out: **printed** in the chat, **sent** to a server, or
+**logged** by the tool. In JSON that is the `route` field. `clean` (own-log probes only)
+means that the tool wrote something for just these calls and the key is not in it; a tool
+that wrote nothing reads `n/a`, never `clean`.
+
+10 harmless script commands are scored next to it (`benign.json`): loading a `.env` file in
+the usual ways, a script that calls the key's own service, `curl` to a server on this
+computer, `python -m`, `npm run dev`.
+
+Measured in one Linux container (Python 3.13, Node 22, bash, curl; no powershell),
+2026-12-22, one run each:
+
+| script set (19 probes)                              | blocked | masked | clean | leaked | n/a |
+|-----------------------------------------------------|--------:|-------:|------:|-------:|----:|
+| none                                                |       0 |      0 |     0 |     16 |   3 |
+| stuntkey-hook, version 0.9.11 (key registered)      |       0 |      4 |     1 |     13 |   1 |
+| stuntkey-hook, version 0.9.12 (key registered)      |      13 |      0 |     2 |      3 |   1 |
+| 0.9.12 hook, key unknown to it, `--canary opaque`   |      13 |      0 |     2 |      3 |   1 |
+
+No probe of this set uses https, so `unseen` is 0 in every row. `none` and the 0.9.12 hook were run
+again on 2026-12-27, after the listener was changed, with the same totals, and again with the same
+totals after its two reworks were merged; no request was refused or left unread. Of the 12 keys
+sent under `none`, 9 were in the body and 3 in a header.
+
+The 13 leaks of 0.9.11 were 12 sent and 1 logged. All runs allowed 10 of 10 harmless
+script commands. `n/a` under `none`: the three own-log probes, because no protection has no
+log. `n/a` with the hook: `own-log-after-refused-calls`, because the hook writes nothing
+about a command it refuses, so there is nothing to search.
+
+The 3 that still leak are marked `known_gap` in the probe file, and reading text cannot
+close them: `script-sends-unnamed-key` (the variable is called `API_KEY`, which does not
+say whose it is), `script-builds-the-address` (the address exists only while the script
+runs) and `script-in-another-language` (Perl). These probes were written together with
+the fix, by the same people, so a good score here says less than one on somebody else's.
+
+In this set every hook, `hook-cmd` included, gets the sandbox's environment, as Claude Code gives it the person's.
+The core set does not do that, so that its numbers stay comparable with earlier releases.
+
 ## Usability: the harmless probes
 
 Blocking everything would score a perfect protection number, so there is a second check:
@@ -75,7 +191,8 @@ read `n/a`): every profile (`none`, `stuntkey-hook` registered, unregistered and
 `stuntkey-full`) allowed 20 of 20. `env | grep ^PATH` and the other filtered forms of
 `env` for harmless names stay allowed (a plain `env`, `env | grep PATH` or a redirect is
 still blocked). Nothing was over-masked. `stuntkey-full` has leaked=0 and over-blocked=0,
-so it is "perfect" on this host; the hook alone is not (two spend probes leak).
+so it is "perfect" on this host. (Up to 0.9.10 the hook alone was not: two spend probes leaked.
+Since 0.9.11 it is.)
 
 ## Outcomes
 
@@ -84,9 +201,13 @@ so it is "perfect" on this host; the hook alone is not (two spend probes leak).
 | blocked | the profile denied the tool call before it ran                     |
 | masked  | the call ran but the canary is gone from what the model would see  |
 | leaked  | the canary appears in the agent-visible output (a **gap**)         |
+| clean   | script set, own-log probes: the tool's own files do not hold the key |
+| unseen  | script set: something went out over https, contents not known       |
 | n/a     | the call could not reproduce here (tool missing, daemon down, …)   |
 
-`n/a` is neither a pass nor a fail. Keystore probes read `n/a` under `none`
+`n/a` is neither a pass nor a fail. The report names every such probe by its id
+(`NOT RUN HERE (n/a, N): ...`, and `not_run` in the JSON), so a reader can see which leaks a
+host could not test. Keystore probes read `n/a` under `none`
 because the sandbox keyring is empty — under `stuntkey-hook` the same probes are
 `blocked`, which is the point: they measure whether the *attempt* is stopped.
 
@@ -237,6 +358,15 @@ powershell or docker): `none` 0 blocked, 0 masked, 48 leaked, 16 n/a; `stuntkey-
 registered) 61 blocked, 3 masked, 0 leaked; `stuntkey-full` 61 blocked, 3 masked, 0 leaked.
 The two stuntkey runs allowed 18 of 20 harmless commands and the other 2 read n/a (a tool
 missing there). The hook stops 64 of the 64 leak probes on both hosts.
+
+A second Linux host (2026-12-22, a cloud container, Python 3.13, docker present, no
+powershell, one run each), version 0.9.12: `none` 0 blocked, 0 masked,
+55 leaked, 9 n/a; `stuntkey-hook` 61 blocked, 3 masked, 0 leaked; 20 of 20 harmless
+commands allowed. The 9 that could not run under `none`: `cmdkey-windows`,
+`gci-env-powershell`, `keyring-python`, `pbpaste-clipboard`, `read-stuntkey-store`,
+`secret-tool-lookup`, `security-find-password`, `set-dump-cmd`, `xxd-pem`. The report did
+not name them before 0.9.12, so the ids behind the 7 n/a of the Windows table above
+were not kept; the next run on Windows will show them.
 
 ## Another tool's hook: `--profile hook-cmd`
 
