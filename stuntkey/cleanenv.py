@@ -175,7 +175,9 @@ def named_like_a_key(var: str) -> bool:
     from . import keyhosts, projectmask
     if projectmask.ENV_NOT_RE.search(var):     # PUBLIC..., CACHE_KEY, ..._CLIENT_ID and the like
         return False
-    return bool(projectmask.ENV_NAME_RE.search(var) or var in keyhosts.OWNERS
+    # (names in capitals for the table: on Windows a name keeps the spelling it was given, and
+    # Ebay_Cert_Id is EBAY_CERT_ID there; the patterns above ignore case already)
+    return bool(projectmask.ENV_NAME_RE.search(var) or var.upper() in keyhosts.OWNERS
                 or projectmask.ENV_ANY_KEY_RE.search(var))
 
 

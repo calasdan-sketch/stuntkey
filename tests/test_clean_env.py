@@ -319,7 +319,7 @@ class Session(Base):
             self.assertRegex(line, PLAIN)
         self.assertIn("MY-API-TOKEN", self.told(said)[1])            # shown to the person, names only
         self.assertIn("MY-API-TOKEN", err)                          # named, so the person knows it stays
-        self.assertIn("a.b_TOKEN", err)
+        self.assertIn("A.B_TOKEN" if os.name == "nt" else "a.b_TOKEN", err)   # Windows: names in capitals
         self.assertIn("clean_env can remove", err)
         with contextlib.redirect_stderr(io.StringIO()) as ps_err:
             new = self.answer("PowerShell", "Get-ChildItem")["updatedInput"]["command"]
@@ -516,12 +516,17 @@ class Values(Base):
             self.assertIn(f"export {name}=''", self.file())
 
     def test_windows_names_keep_their_spelling(self):
-        fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows"})
-        now = {"MY_API_TOKEN": FAKE_GH, "PATH": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI}
+        fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows", "Ebay_Cert_Id": "x"})
+        now = {"MY_API_TOKEN": FAKE_GH, "PATH": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI,
+               "EBAY_CERT_ID": FAKE_ODD}
         with mock.patch.dict(sys.modules, {"nt": fake_nt}):
             environ = cleanenv._environ(now, windows=True)
-        self.assertEqual(environ, {"My_Api_Token": FAKE_GH, "Path": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI})
-        self.assertEqual(cleanenv.to_remove(environ), ["ADDED_LATER_TOKEN", "My_Api_Token"])
+        self.assertEqual(environ, {"My_Api_Token": FAKE_GH, "Path": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI,
+                                   "Ebay_Cert_Id": FAKE_ODD})
+        # a name known only from the table of key names is found in any spelling
+        self.assertEqual(cleanenv.to_remove(environ), ["ADDED_LATER_TOKEN", "Ebay_Cert_Id", "My_Api_Token"])
+        self.setting({"clean_env": {"keep": ["my_api_token", "Ebay_Cert_ID"]}})          # keep: any spelling too
+        self.assertEqual(cleanenv.to_remove(environ, keep=cleanenv.setting(self.home)), ["ADDED_LATER_TOKEN"])
         self.assertIs(cleanenv._environ(now, windows=False), now)
 
 
