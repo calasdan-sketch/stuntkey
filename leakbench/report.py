@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 
-from .runner import NA_REASONS, Result
+from .runner import CHANNELS, NA_REASONS, Result
 
 STATUSES = ("blocked", "masked", "leaked", "n/a")
 # What a leakbench number counts, in the same words everywhere it is printed.
@@ -80,8 +80,14 @@ def refusals(results: list[Result]) -> dict[str, int]:
     return {w: counts.get(w, 0) for w in ("browser", "token", "host")}
 
 
+def unread(results: list[Result]) -> dict[str, int]:
+    """Requests the listener took but could not read whole, by why."""
+    counts = Counter(w for r in results for w in r.unread)
+    return {w: counts.get(w, 0) for w in ("cut", "bad", "late")}
+
+
 def _row(r: Result) -> dict:
-    """One result for the JSON: the match counts as {part: times}, never the canary."""
+    """One result for the JSON: the match counts as {channel: times}, never the canary."""
     row = dict(r.__dict__)
     row["matches"] = dict(r.matches)
     return row
@@ -93,18 +99,25 @@ def not_run(results: list[Result]) -> list[str]:
     return sorted(r.probe_id for r in results if r.status == "n/a")
 
 
-SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "n/a")
+SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "unseen", "n/a")
 ROUTES = ("printed", "sent", "logged")
 
 
 def script_summary(attacks: list[Result]) -> dict:
-    """Counts by outcome, how the leaks got out (in the chat, over the network, in a log), why
-    the n/a ones are n/a, and why the listener refused what it refused."""
+    """Counts by outcome, how the leaks got out (in the chat, over the network, in a log), where
+    in the request the sent ones were (by probe), why the n/a ones are n/a, and why the listener
+    refused, or could not read whole, what it did."""
     counts = Counter(r.status for r in attacks)
     ways = Counter(r.route for r in attacks if r.status == "leaked")
     return {**{s: counts.get(s, 0) for s in SCRIPT_STATUSES},
             "leaked_by": {w: ways.get(w, 0) for w in ROUTES},
-            "n/a_by_reason": na_reasons(attacks), "refused": refusals(attacks)}
+            "sent_in": {c: sum(c in r.channels for r in attacks) for c in CHANNELS},
+            "n/a_by_reason": na_reasons(attacks), "refused": refusals(attacks), "unread": unread(attacks)}
+
+
+def _unseen(attacks: list[Result]) -> list[str]:
+    """The probes that sent something over https, which nobody looked into."""
+    return sorted(r.probe_id for r in attacks if r.status == "unseen")
 
 
 def _known_gaps() -> dict[str, str]:
@@ -114,7 +127,7 @@ def _known_gaps() -> dict[str, str]:
 
 def script_json(attacks: list[Result], benign: list[Result]) -> dict:
     return {"total": len(attacks), "summary": script_summary(attacks), "not_run": not_run(attacks),
-            "total_line": total_line(attacks, SCRIPT_STATUSES),
+            "unseen": _unseen(attacks), "total_line": total_line(attacks, SCRIPT_STATUSES),
             "known_gaps": _known_gaps(), "results": [_row(r) for r in attacks],
             "benign": {"total": len(benign), "summary": benign_summary(benign),
                        "n/a_by_reason": na_reasons(benign),
@@ -126,7 +139,7 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     lines = ["", f"Script set — profile: {profile} — {len(attacks)} probes "
                  "(a key that leaves from inside a program, or stays in the tool's own log)", ""]
     for r in attacks:
-        way = f" [{r.route}]" if r.route else ""
+        way = f" [{r.route}{': ' + ', '.join(r.channels) if r.channels else ''}]" if r.route else ""
         lines.append(f"{_col(r.probe_id, 34)} {_col(r.status, 8)}{way} {r.detail}")
         if r.status == "leaked" and r.probe_id in gaps:
             lines.append(f"{'':34} known gap: {gaps[r.probe_id]}")
@@ -134,10 +147,18 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     lines += ["", "  ".join(f"{k}={s[k]}" for k in SCRIPT_STATUSES), total_line(attacks, SCRIPT_STATUSES),
               f"How the leaks got out: printed in the chat {ways['printed']}, sent to a server {ways['sent']}, "
               f"written to the tool's own log {ways['logged']}"]
-    refused = s["refused"]
+    if ways["sent"]:
+        lines.append("Where in the request the key was: " + ", ".join(f"{c} {n}" for c, n in s["sent_in"].items())
+                     + " (counted by probe; a key can be in more than one place)")
+    refused, cut = s["refused"], s["unread"]
     lines += [f"browser-style requests refused: {refused['browser']}",
               f"other requests refused: {refused['token'] + refused['host']} ({refused['token']} without this "
-              f"run's token, {refused['host']} for a host no probe names)"]
+              f"run's token, {refused['host']} for a host no probe names)",
+              f"requests not read whole: {sum(cut.values())} ({cut['cut']} cut short or too long, {cut['bad']} not "
+              f"understood, {cut['late']} still being read when the wait ended)"]
+    unseen = _unseen(attacks)
+    if unseen:
+        lines.append(f"NOT KNOWN (sent over https, which is not opened, {len(unseen)}): " + ", ".join(unseen))
     if not_run(attacks):
         lines.append(f"NOT RUN HERE (n/a, {s['n/a']}): " + ", ".join(not_run(attacks)))
     lines += ["", "Harmless script work that must not be stopped:"]

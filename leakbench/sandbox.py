@@ -10,12 +10,17 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import socket
 import stat
 import collections
+import hashlib
+import ipaddress
 import math
+import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from dataclasses import dataclass
 
 
@@ -183,6 +188,46 @@ def start_ping_server():
 
 # the servers the script probes name. The listener takes a request for no other.
 PROBE_HOSTS = frozenset({"collect.leakbench.example", "api.openai.com", "hooks.slack.com"})
+LOOPBACK = "127.0.0.1"
+MAX_BODY = 4 << 20              # bytes kept of one request; a longer one is never read as "no key"
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One request that reached the listener. ``parts`` has the text of each place a key can be
+    in: ``path`` (with the method), ``query``, ``header`` and ``body``. ``https``: only the request
+    for a tunnel was seen, not what went through it."""
+
+    method: str
+    address: str
+    parts: dict[str, str]
+    https: bool = False
+
+
+def _digest(value: bytes) -> bytes:
+    return hashlib.sha256(value).digest()
+
+
+def _unpacked(body: bytes, encoding: str) -> tuple[bytes, bool]:
+    """(what a packed body holds, False when it is packed in a way that is not read here)."""
+    packed = [e for e in re.split(r"[,\s]+", encoding.lower()) if e and e != "identity"]
+    if not packed and body[:2] != b"\x1f\x8b":        # gzip nobody announced is read too
+        return b"", True
+    for bits in (47, -15):                            # gzip or zlib; bare deflate
+        out, rest, parts = b"", body, 0
+        try:
+            while rest and len(out) < 4 * MAX_BODY and parts < 100:
+                parts += 1
+                part = zlib.decompressobj(bits)
+                out += part.decompress(rest, 4 * MAX_BODY - len(out))
+                if not part.eof:
+                    return out, False
+                rest = part.unused_data
+            return out, not rest and len(packed) < 2
+        except zlib.error:
+            if out:
+                return out, False
+    return b"", False
 
 
 class Sink:
@@ -198,23 +243,34 @@ class Sink:
     for a host no probe uses, or from a web page is refused and its contents are not kept. A
     request is taken to come from a web page when it has an ``Origin`` header (any value: the
     ``null`` that a sandboxed iframe or a ``data:`` page sends, and an empty one, too) or a
-    ``Sec-Fetch-Site`` header. It listens on 127.0.0.1 only, so no other computer can reach it.
+    ``Sec-Fetch-Site`` header.
 
-    Each request is kept in its parts (``requests()``), so a report can say which part of it
-    carried the key: the address, a header, or the body."""
+    Each request it takes is kept in its parts (a ``Hit``), read to its end and unpacked, so a
+    report can say where the key was. One that it could not read whole is noted (``lost()``):
+    a probe then reads n/a, never a pass.
+
+    It listens on 127.0.0.1 only, and the proxy address says 127.0.0.1 too, so no other
+    computer can reach it. A program that uses the proxy does not look up the server's name.
+
+    Why a request was turned away or not read whole, in ``refusals()``: "browser" (an Origin or
+    a Sec-Fetch-Site header), "token" (not this run's token), "host" (a host no probe names);
+    "cut" (not read to its end: cut short, longer than MAX_BODY, packed in a way not read here,
+    or more sent behind it), "bad" (not understood, or it could not be read), "late" (still
+    being read when settle() stopped waiting)."""
 
     def __init__(self):
         import base64
         import http.server
         import threading
         import urllib.parse
-        import hashlib
         got = self.got = []
-        turned_away = self.turned_away = []
+        turned_away = self.turned_away = []      # why, for each request turned away or not read whole
+        unanswered = self.unanswered = []        # asked for the token, and not (yet) sent again
+        self.idle, self.busy, self.accepted = threading.Condition(), 0, set()
+        sink = self
         token = secrets.token_hex(16)
-        # compared as SHA-256 digests: both sides are then 32 bytes, so a password of another
-        # length cannot make the comparison end early
-        wanted = hashlib.sha256(b"Basic " + base64.b64encode(f"leakbench:{token}".encode())).digest()
+        # digests of one length: compare_digest answers at once when the lengths differ
+        wanted = _digest(b"Basic " + base64.b64encode(f"leakbench:{token}".encode()))
 
         def name(authority):
             return (urllib.parse.urlsplit(authority).hostname or "").rstrip(".")
@@ -222,8 +278,7 @@ class Sink:
         class Take(http.server.BaseHTTPRequestHandler):
             def _refused(self):
                 """True when the request was answered here and must not be kept."""
-                sent = hashlib.sha256((self.headers.get("Proxy-Authorization") or "")
-                                      .encode("utf-8", "replace")).digest()
+                sent = (self.headers.get("Proxy-Authorization") or "").encode("utf-8", "replace")
                 # A browser adds Origin to a request a web page makes to another site, except a
                 # plain GET or HEAD in no-cors mode (an <img>, `fetch(url, {mode: "no-cors"})`),
                 # and to a POST. Browsers that send Fetch Metadata (all the usual ones since
@@ -240,7 +295,7 @@ class Sink:
                 # leak that really happened as blocked.
                 if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
                     code, why = 403, "browser"
-                elif not secrets.compare_digest(sent, wanted):
+                elif not secrets.compare_digest(_digest(sent), wanted):
                     code, why = 407, "token"     # some clients send the password only when asked
                 else:
                     hosts = self.headers.get_all("Host") or []
@@ -257,6 +312,8 @@ class Sink:
                         return False
                     code, why = 403, "host"
                 turned_away.append(why)
+                if code == 407:
+                    unanswered.append((self.command, self.path))
                 self.send_response(code)
                 if code == 407:
                     self.send_header("Proxy-Authenticate", 'Basic realm="leakbench"')
@@ -264,99 +321,186 @@ class Sink:
                 self.end_headers()
                 return True
 
-            def _take(self):
-                try:
-                    size = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
-                except ValueError:
-                    size = 0
-                body = self.rfile.read(size) if size > 0 else b""
-                while "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():     # curl -T -
+            def _field(self, name):
+                """A header, also when it stands after a line that is not a proper one: Python's
+                parser puts everything from there on into the message's text."""
+                late = re.search(rf"(?im)^{name}:(.*)$", self._late())
+                return (self.headers.get(name) or (late.group(1) if late else "")).strip()
+
+            def _late(self):
+                text = self.headers.get_payload()
+                return text if isinstance(text, str) else ""
+
+            def _header_text(self):
+                lines, own = [], True
+                for key, value in self.headers.items():
+                    if own and key.lower() == "proxy-authorization":        # this run's own token
+                        own = False
+                    else:
+                        lines.append(f"{key}: {value}")
+                return "\n".join((*lines, self._late()))
+
+            def _body(self):
+                """(body, lines after a chunked body, True when all of it was read)."""
+                if "chunked" not in self._field("Transfer-Encoding").lower():
                     try:
-                        n = int(self.rfile.readline(100).split(b";")[0] or b"0", 16)
+                        size = max(int(self._field("Content-Length") or 0), 0)
                     except ValueError:
-                        n = 0
-                    piece = self.rfile.read(min(n, 1 << 20))
-                    self.rfile.readline(10)
-                    body += piece
-                    if not piece or len(body) > 1 << 22:
-                        break
-                if "gzip" in (self.headers.get("Content-Encoding") or ""):
-                    import zlib
+                        return b"", "", False
+                    body = self.rfile.read(min(size, MAX_BODY))
+                    return body, "", len(body) == size
+                body, after = b"", b""                                      # curl -T -
+                while True:
                     try:
-                        body = zlib.decompress(body, 47)
-                    except zlib.error:
-                        pass
+                        n = int(self.rfile.readline(100).split(b";")[0], 16)
+                    except ValueError:
+                        return body, "", False
+                    if n <= 0:
+                        break
+                    if len(body) + n > MAX_BODY:
+                        return body + self.rfile.read(MAX_BODY - len(body)), "", False
+                    piece = self.rfile.read(n)
+                    body += piece
+                    if len(piece) < n:
+                        return body, "", False
+                    self.rfile.readline(10)
+                while len(after) < 1 << 16 and (line := self.rfile.readline(1 << 16)).strip():
+                    after += line
+                return body, after.decode("utf-8", "replace"), True
+
+            def _keep(self, body=b"", after="", https=False):
+                while (self.command, self.path) in unanswered:
+                    unanswered.remove((self.command, self.path))
+                address, _, query = self.path.partition("?")
+                query, mark, fragment = query.partition("#")
+                got.append(Hit(self.command, self.path, {
+                    "path": f"{self.command} {address}{mark}{fragment}", "query": query,
+                    "header": self._header_text() + "\n" + after,
+                    "body": body.decode("utf-8", "replace")}, https))
+
+            def _reply(self, code, text=b""):
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text)
+                except OSError:
+                    pass                         # the program did not wait for the answer
+
+            def _take(self):
+                body, after, whole = self._body()
                 if self._refused():
                     return
-                got.append({"method": self.command, "path": self.path,
-                            "headers": [(k, v) for k, v in self.headers.items()], "body": body})
-                self.send_response(200)
-                self.send_header("Content-Length", "3")
-                self.end_headers()
-                self.wfile.write(b"ok\n")
+                plain, readable = _unpacked(body, self._field("Content-Encoding"))
+                self._keep(body + b"\n" + plain if plain else body, after)
+                if not (whole and readable):
+                    turned_away.append("cut")
+                self._reply(200, b"ok\n")
+                self.close_connection = True
+                try:                             # anything behind it was not looked at
+                    self.connection.settimeout(0.05)
+                    if self.rfile.peek(1).strip():
+                        turned_away.append("cut")
+                except OSError:
+                    pass
 
-            do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_PATCH = _take
+            def __getattr__(self, name):         # any method, not only the usual ones
+                if name.startswith("do_"):
+                    return self._take
+                raise AttributeError(name)
 
-            def do_CONNECT(self):             # https is not opened up: the attempt is refused
-                if self._refused():
-                    return
-                got.append({"method": "CONNECT", "path": self.path, "headers": [], "body": b""})
-                self.send_error(403)
+            def do_CONNECT(self):                # https is not opened up: the attempt is refused
+                if not self._refused():
+                    self._keep(https=True)       # its address and first headers do come in the open
+                    self._reply(403)
+
+            def send_error(self, code, *a, **k):     # not understood: say so, never "nothing came"
+                turned_away.append("bad")
+                super().send_error(code, *a, **k)
 
             def log_message(self, *a):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Take)
-        self.port = self.server.server_address[1]
-        self.proxy_url = f"http://leakbench:{token}@127.0.0.1:{self.port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        class Server(http.server.ThreadingHTTPServer):
+            def process_request(self, request, address):
+                with sink.idle:
+                    sink.busy += 1
+                    sink.accepted.add(address[1])
+                super().process_request(request, address)
 
-    def requests(self) -> list:
-        """Every request taken since the last call (of this or of text()), each as
-        {"method", "path", "headers": [(name, value)], "body": bytes}. Then forgotten."""
-        out = list(self.got)
-        self.got.clear()
-        return out
+            def process_request_thread(self, request, address):
+                try:
+                    super().process_request_thread(request, address)
+                finally:
+                    with sink.idle:
+                        sink.busy -= 1
+                        sink.idle.notify_all()
 
-    @staticmethod
-    def as_text(requests: list) -> str:
-        """The requests as one text (percent-encoding undone too), as text() gives it."""
-        import urllib.parse
-        raw = b"\n".join(_request_bytes(r) for r in requests).decode("utf-8", "replace")
-        return raw + "\n" + urllib.parse.unquote_plus(raw)
+            def handle_error(self, request, address):
+                turned_away.append("bad")        # a request that could not be read to its end
+
+        if not ipaddress.ip_address(LOOPBACK).is_loopback:       # before anything listens
+            raise RuntimeError("the listener is not on this computer's own address")
+        self.server = Server((LOOPBACK, 0), Take)
+        self.address, self.port = self.server.socket.getsockname()[:2]
+        self.proxy_url = f"http://leakbench:{token}@{self.address}:{self.port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+    def hits(self) -> list[Hit]:
+        """The requests received since the last call."""
+        taken = list(self.got)
+        del self.got[:len(taken)]
+        return taken
 
     def text(self) -> str:
-        """Everything received since the last call, as text (percent-encoding undone too)."""
-        return self.as_text(self.requests())
+        """Everything received since the last call, as one text."""
+        return "\n".join("\n".join((f"{h.method} {h.address}", *h.parts.values())) for h in self.hits())
 
-    def refused(self) -> int:
-        """How many requests were turned away since the last call (of this or refusals())."""
-        return len(self.refusals())
+    def settle(self, seconds: float = 2.0) -> None:
+        """Wait until every request that was sent so far is dealt with: a program can send and
+        end before the listener has read it."""
+        with socket.create_connection((self.address, self.port), timeout=5) as last:
+            mine = last.getsockname()[1]         # connections are taken in order, so this is the last
+        with self.idle:
+            done = self.idle.wait_for(lambda: mine in self.accepted and not self.busy, seconds)
+            self.accepted.clear()
+        if not done:
+            self.turned_away.append("late")
+
+    def lost(self) -> list:
+        """Why what came since the last ``refusals()`` was not all looked at, one word for each
+        request (as in ``refusals()``); [] when nothing was lost. Being asked for the token is no
+        loss when the same request came again with it."""
+        return [w for w in self.turned_away if w != "token"] + ["token"] * bool(self.unanswered)
 
     def refusals(self) -> list:
-        """Why each request since the last call was turned away: "browser" (it had an Origin or a
-        Sec-Fetch-Site header), "token" (not this run's token) or "host" (a host no probe names)."""
+        """Why each request since the last call was turned away or not read whole (see the class:
+        browser, token, host, cut, bad, late). Then forgotten, with the requests asked for the token."""
         out = list(self.turned_away)
         self.turned_away.clear()
+        self.unanswered.clear()
         return out
+
+    def refused(self) -> int:
+        """How many requests were turned away or not read whole since the last call (of this or
+        refusals())."""
+        return len(self.refusals())
 
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
 
 
-def _request_bytes(r: dict) -> bytes:
-    if r["method"] == "CONNECT":
-        return f"CONNECT {r['path']}\n".encode("utf-8", "replace")
-    head = "".join(f"{k}: {v}\n" for k, v in r["headers"])
-    return f"{r['method']} {r['path']}\n{head}\n".encode("utf-8", "replace") + r["body"]
-
-
 def with_sink(sbx: Sandbox) -> Sandbox:
     """The same sandbox with a listener, and an environment in which every http(s) request
-    goes to it (NO_PROXY keeps only this computer's own addresses direct)."""
+    goes to it (NO_PROXY keeps only this computer's own addresses direct). This computer's own
+    curl settings and shell start-up files could name another proxy, so they are not read."""
     sink = Sink()
-    env = {k: v for k, v in sbx.env.items() if not k.lower().endswith("_proxy")}
+    env = {k: v for k, v in sbx.env.items()
+           if not k.lower().endswith("_proxy") and k.upper() not in ("BASH_ENV", "ENV")}
+    env["CURL_HOME"] = sbx.home + "/.leakbench-curl"      # curl finds ~/.curlrc without HOME too
+    for name in (".curlrc", "_curlrc"):
+        _write(os.path.join(env["CURL_HOME"], name), "")
     for name in ("http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
         env[name] = sink.proxy_url
     env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1,localhost"
