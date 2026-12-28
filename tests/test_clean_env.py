@@ -448,7 +448,8 @@ class PowerShell(Base):
         self.assertEqual(got["hookEventName"], "PreToolUse")
         self.assertNotIn("permissionDecision", got)       # your own permission rules still decide
         self.assertEqual(got["updatedInput"], {"command": "".join(f"$env:{n} = $null; " for n in GONE)
-                                               + "Get-ChildItem", "description": "list", "timeout": 120000})
+                                               + "$env:STUNTKEY_SHELL = 'powershell'; Get-ChildItem",
+                                               "description": "list", "timeout": 120000})
         self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY", got["additionalContext"])
         self.assertIn("stuntkey run", got["additionalContext"])
 
@@ -478,24 +479,33 @@ class PowerShell(Base):
         new = self.answer("PowerShell", "Get-ChildItem")["updatedInput"]["command"]
         self.assertIsNone(self.answer("PowerShell", new))
 
-    def test_doctor_alone_gets_only_a_mark_and_keeps_its_variables(self):
-        got = self.answer("PowerShell", "stuntkey doctor")
-        self.assertEqual(got["updatedInput"]["command"], cleanenv.CHECK_MARK + "stuntkey doctor")
-        self.assertNotIn("$null", got["updatedInput"]["command"])
-        self.assertNotIn("permissionDecision", got)
-        self.assertIsNone(self.answer("PowerShell", got["updatedInput"]["command"]))      # sent again
-        for joined in ("stuntkey doctor; Get-Date", "stuntkey doctor | Out-File x",
-                       "stuntkey doctor\nGet-Date", "stuntkey doctorx"):
-            self.assertTrue(self.answer("PowerShell", joined)["updatedInput"]["command"].startswith(
-                cleanenv.prefix(GONE)), joined)                                       # not the check: changed
-        got = self.answer("PowerShell", "stuntkey doctor; Get-ChildItem Env:")
-        self.assertEqual(got["permissionDecision"], "deny")                           # and an env dump is refused
+    def test_doctor_is_changed_like_any_command(self):
+        # no command keeps its variables because of what it says: doctor gets the whole prefix too
+        for command in ("stuntkey doctor", "STUNTKEY DOCTOR --json", "stuntkey\ndoctor", "stuntkey doctor\n--json",
+                        "stuntkey\u00a0doctor", "stuntkey\u2007doctor", "  stuntkey.exe   doctor  --sandbox-setting ",
+                        "stuntkey doctor > out.txt", "& stuntkey doctor", "stuntkey doctor; npm test"):
+            got = self.answer("PowerShell", command)
+            self.assertNotIn("permissionDecision", got, command)
+            self.assertEqual(got["updatedInput"]["command"], cleanenv.prefix(GONE) + command, command)
+            self.assertIsNone(self.answer("PowerShell", got["updatedInput"]["command"]), command)   # sent again
+        self.assertEqual(self.answer("PowerShell", "stuntkey doctor; Get-ChildItem Env:")["permissionDecision"],
+                         "deny")                                                     # an env dump is refused
+
+    def test_a_command_that_starts_with_the_mark_still_gets_the_prefix(self):
+        old_mark = "$env:STUNTKEY_CLEAN_ENV_CHECK = 'powershell'; "                 # the mark of 1d08af2
+        for command in (cleanenv.SHELL_MARK + "npm test", old_mark + "npm test", old_mark + "stuntkey doctor",
+                        cleanenv.SHELL_MARK + cleanenv.SHELL_MARK + "Get-ChildItem",
+                        "$env:OPENAI_API_KEY = $null; " + cleanenv.SHELL_MARK + "npm test",   # a part of the prefix
+                        "\ufeff" + cleanenv.SHELL_MARK + "npm test"):
+            got = self.answer("PowerShell", command)
+            bom = "\ufeff" if command.startswith("\ufeff") else ""
+            self.assertEqual(got["updatedInput"]["command"], bom + cleanenv.prefix(GONE) + command[len(bom):],
+                             command)
 
     def test_the_change_can_be_turned_off(self):
         self.setting({"clean_env": {"powershell": False}})
-        self.assertIsNone(self.answer("PowerShell", "Get-ChildItem"))
-        self.assertEqual(self.answer("PowerShell", "stuntkey doctor")["updatedInput"]["command"],
-                         cleanenv.CHECK_MARK + "stuntkey doctor")                    # the check still works
+        for command in ("Get-ChildItem", "stuntkey doctor", cleanenv.SHELL_MARK + "npm test"):
+            self.assertIsNone(self.answer("PowerShell", command), command)      # every command alike
         self.session()
         self.assertIn("export GH_TOKEN=''", self.file())                          # Bash: as before
         for value in ("no", 0, None, "false"):                                    # only a real false
@@ -511,7 +521,8 @@ class PowerShell(Base):
     def test_keep(self):
         self.setting({"clean_env": {"keep": ["gh_token"]}})
         self.assertEqual(self.answer("PowerShell", "gh pr list")["updatedInput"]["command"],
-                         "$env:LB_PAYLOAD = $null; $env:OPENAI_API_KEY = $null; gh pr list")
+                         "$env:LB_PAYLOAD = $null; $env:OPENAI_API_KEY = $null; $env:STUNTKEY_SHELL = 'powershell'; "
+                         "gh pr list")
 
     def test_the_changed_powershell_command_runs_without_them(self):
         ps = shutil.which("pwsh") or shutil.which("powershell")
@@ -764,25 +775,17 @@ class Doctor(Base):
         self.assertIn("not in Claude Code's settings", detail)
         self.assertIn("stuntkey fix", fix)
 
-    def test_run_with_the_powershell_tool_it_says_whether_the_change_is_needed(self):
+    def test_with_the_mark_it_says_nothing_about_the_powershell_change(self):
+        # doctor run with the PowerShell tool gets the change like any command: its environment no
+        # longer shows what a PowerShell command starts with, so it gives no advice about the change
         self.setting({"clean_env": True})
-        os.environ.update({"CLAUDE_CODE_CHILD_SESSION": "1", cleanenv.CHECK_ENV: "powershell"})
-        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
-        self.assertIn("this PowerShell command started with GH_TOKEN and OPENAI_API_KEY set", detail)
-        self.assertIn("is still needed", detail)
-        self.assertFalse(gap)
+        os.environ.update({"CLAUDE_CODE_CHILD_SESSION": "1", cleanenv.SHELL_ENV: "powershell"})
         for name in GONE:
-            os.environ[name] = ""                     # what PowerShell gets when Claude Code copies the file
+            os.environ.pop(name)
         detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
-        self.assertIn("only adds approval prompts", detail)
-        self.assertIn('{"clean_env": {"powershell": false}}', fix)
-        self.setting({"clean_env": {"powershell": False}})
-        os.environ["GH_TOKEN"] = FAKE_GH
-        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
-        self.assertTrue(gap)
-        self.assertIn("the change to PowerShell commands is off, so they keep the keys", detail)
-        self.assertIn('Take out "powershell": false.', fix)
-        self.assertNotIn(FAKE_GH, detail + fix)
+        self.assertNotIn("powershell", fix)
+        self.assertNotIn("only adds approval prompts", detail)
+        self.assertFalse(gap)
 
     def test_a_new_session_is_said_once(self):
         self.setting({"clean_env": True})

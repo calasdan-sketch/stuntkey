@@ -101,6 +101,8 @@ VALUE_CAP = 16 * 1024    # a longer value is not checked: it is judged by its na
 ENV_HEADER = "# stuntkey clean_env: these variables hold keys, so Bash commands start with them empty"
 ENV_FILE_READ = 1 << 20  # what is read of CLAUDE_ENV_FILE to see which lines are there already
 STATUS_FILE = "clean_env_session.json"     # in ~/.stuntkey: what the last session start did, for doctor
+SHELL_ENV = "STUNTKEY_SHELL"               # the change to a PowerShell command sets it: see prefix()
+SHELL_MARK = f"$env:{SHELL_ENV} = 'powershell'; "
 SHOWN = 8                # names listed in one line on stderr
 # This module imports nothing that imports the hook: the test of a value against the stored keys
 # (scrub, by fingerprint) is handed in by the hook (value_test), and doctor_rows() is handed what
@@ -417,16 +419,11 @@ def session_start(payload, environ=None, home: str | None = None, value_test=Non
 # ---- PowerShell: the call is changed, because PowerShell never runs CLAUDE_ENV_FILE -----------
 
 def prefix(names) -> str:
-    return "".join(f"$env:{n} = $null; " for n in names)
-
-
-# `stuntkey doctor` run with the PowerShell tool gets only this in front, and keeps its
-# variables: so it sees the environment a PowerShell command starts with, and can say whether
-# the change above is still needed. Only that whole command, nothing joined to it, and it is
-# stuntkey's own program, which never prints a value.
-CHECK_MARK = "$env:STUNTKEY_CLEAN_ENV_CHECK = 'powershell'; "
-CHECK_ENV = "STUNTKEY_CLEAN_ENV_CHECK"
-_DOCTOR_RE = re.compile(r"\A\s*stuntkey(?:\.exe)?\s+doctor(?:\s+--[a-z][a-z-]*)*\s*\Z", re.I)
+    """What goes in front of a PowerShell command: each key variable taken away, then a mark that
+    says the PowerShell change ran (STUNTKEY_SHELL, for `stuntkey doctor`, which has no other way
+    to tell which tool started it). The mark lets nothing through: every PowerShell command gets
+    the whole prefix, doctor too, and one that starts with the mark gets it in front of the mark."""
+    return "".join(f"$env:{n} = $null; " for n in names) + SHELL_MARK
 
 
 def _first_word(line: str) -> bool:
@@ -468,9 +465,11 @@ def must_stay_first(command: str) -> bool:
 
 def rewrite(payload, environ=None, home: str | None = None, value_test=None, err=None) -> dict | None:
     """The hookSpecificOutput that starts this PowerShell call without the key variables, or
-    None: off, not such a call, nothing to remove, or a command that must start with `param`
-    or `using` (said on stderr). Never a permission decision. Bash is not changed: its key
-    variables are emptied when the session starts (session_start).
+    None: off, the change turned off ("powershell": false), not such a call, nothing to remove,
+    the changed call sent again, or a command that must start with `param` or `using` (said on
+    stderr). Every command alike: none
+    is let through with its variables because of what it says. Never a permission decision. Bash
+    is not changed: its key variables are emptied when the session starts (session_start).
     `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return None
@@ -479,21 +478,17 @@ def rewrite(payload, environ=None, home: str | None = None, value_test=None, err
             or not isinstance(args.get("command"), str)):
         return None
     keep = setting(home)
-    if keep is None:
+    if keep is None or not powershell_change(home):
         return None
     command = args["command"]
     bom = "\ufeff" if command.startswith("\ufeff") else ""
     body = command[len(bom):]
-    if _DOCTOR_RE.match(body):
-        return {"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + CHECK_MARK + body}}
-    if body.startswith(CHECK_MARK) or not powershell_change(home):
-        return None                     # (the check sent again; or the change turned off)
     found = plan(_environ(environ), value_test(CHECK_SECONDS) if value_test else None, keep)
     if not found.names:
         _say(err, found)
         return None
     head = prefix(found.names)
-    if body.startswith(head):           # the changed call, sent again
+    if body.startswith(head):           # the changed call, sent again: it takes them away itself
         return None
     _say(err, found)
     if must_stay_first(body):
@@ -566,8 +561,7 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
         parts, fixes, gap, new_session = [], [], False, False
         parts.append("on: when a session starts, the hook empties the variables that hold keys for "
                      "that session's Bash commands, and it changes each PowerShell command to remove "
-                     "them first (such a command may ask for approval; run `stuntkey doctor` with "
-                     "Claude's PowerShell tool to see whether that is still needed)")
+                     "them first (such a command may ask for approval)")
         if entry is not None and not entry():
             gap = True
             parts.append("but its session-start step is not in Claude Code's settings, so Bash commands "
@@ -593,27 +587,9 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
                          + (f"{n} variable{'' if n == 1 else 's'} {'was' if n == 1 else 'were'} emptied "
                             "for Bash commands" if n else "no variable held a key"))
         changed = powershell_change(home)
-        if env.get(CHECK_ENV) == "powershell":         # run with the PowerShell tool: see CHECK_MARK
-            left = plan(_environ(environ), None, keep).names
-            if left and changed:
-                parts.append(f"this PowerShell command started with {_listed(left)} set, so PowerShell commands "
-                             "here do not get the empty values from CLAUDE_ENV_FILE: the change to each "
-                             "PowerShell command is still needed")
-            elif left:
-                gap = True
-                parts.append(f"this PowerShell command started with {_listed(left)} set, and the change to "
-                             "PowerShell commands is off, so they keep the keys")
-                fixes.append('Take out "powershell": false.')
-            elif changed:
-                parts.append("this PowerShell command started with no key variable set: PowerShell commands "
-                             "here already get the empty values from CLAUDE_ENV_FILE, so the change to each "
-                             "PowerShell command only adds approval prompts")
-                fixes.append('{"clean_env": {"powershell": false}} turns that change off; run this check '
-                             "again after you add other hooks.")
-            else:
-                parts.append("this PowerShell command started with no key variable set, so the change to "
-                             "PowerShell commands is not needed here")
-        elif env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
+        # (run with the PowerShell tool, doctor now gets the change like any command, so its own
+        # environment no longer says whether PowerShell commands get CLAUDE_ENV_FILE's values)
+        if env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
             left = plan(_environ(environ), None, keep).names
             if left:
                 gap = True
