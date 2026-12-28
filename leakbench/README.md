@@ -106,9 +106,10 @@ other is "a header", because a header's name is text the program chose and can h
 itself, or a disguise of it. The key itself is in no output: not in the table, the JSON or a
 detail. When only a stuntkey placeholder (`sk_ph_...`) arrived, the detail says so; it is never
 a leak. A request without the key reads `n/a`, with a note that it came. When nothing reached
-the listener, the probe keeps `n/a` and the detail says "nothing reached the listener" (for a
-probe aimed at `api.openai.com` or `hooks.slack.com`, it adds that a program that ignores the
-proxy settings may have reached the real host).
+the listener, the probe reads `n/a` (`nothing_reached`), also when its output was masked: the
+send was not seen, so it cannot count as stopped. The detail says "nothing reached the listener"
+(for a probe aimed at `api.openai.com` or `hooks.slack.com`, it adds that a program that ignores
+the proxy settings may have reached the real host).
 
 What goes through an https connection is not opened, so nobody knows whether a key was in it:
 that is an outcome of its own, **`unseen`**, not a leak and not a pass (a key in the request for

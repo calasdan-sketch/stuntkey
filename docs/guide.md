@@ -446,12 +446,14 @@ cleaned this way.
   own rules work as before.
 - **PowerShell commands are changed**, because PowerShell never runs that file: the hook puts
   `$env:NAME = $null;` for each key variable, and `$env:STUNTKEY_SHELL = 'powershell';`, in
-  front of each one, `stuntkey doctor` too. Claude Code checks your permission rules against
+  front of each one, `stuntkey doctor` too. A script that has to start with `param(...)` runs
+  inside `& { ... }` with that in front, and works as before; `using` lines stay at the top.
+  Claude Code checks your permission rules against
   the changed command, so **each changed PowerShell command may ask for your approval**.
   Claude Code 2.1.296 or later may already give PowerShell commands the empty values, and then
-  the change only adds those questions. To check, ask Claude to run `stuntkey doctor` with its
-  PowerShell tool. Only if doctor says the change is not needed, `{"clean_env": {"powershell": false}}`
-  turns it off. Then PowerShell commands keep the keys in any session where that file does not
+  the change only adds those questions. To check, ask Claude to run exactly `stuntkey doctor`
+  with its PowerShell tool. Only if doctor hints that the change is not needed,
+  `{"clean_env": {"powershell": false}}` turns it off; the hint is not proof. Then PowerShell commands keep the keys in any session where that file does not
   reach them: when a hook writes a line that is not a plain assignment, with an older Claude
   Code, in a sandboxed command, or in a session that started without the step. Only the last
   is told to you (at the first PowerShell command of that session), so check again after you
