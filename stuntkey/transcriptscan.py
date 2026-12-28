@@ -24,8 +24,10 @@ like `stuntkey scan`). The same goes for a file of a kind this does not read
 unpacks to more than UNPACKED. .gz is read; .zst only where Python itself can
 unpack it (3.14 and newer).
 
-The report says which days the files read are from, and what happened to every
-file found, each counted once, so the numbers add up to the total (OUTCOMES).
+The report says between which days the files read were last changed (the files' own
+times, not the dates of the chats in them), and what happened to every file found, each
+counted once, so the numbers add up to the total (OUTCOMES). A link is counted, never
+followed, and makes the result partial.
 """
 from __future__ import annotations
 
@@ -50,7 +52,8 @@ UNPACKED = 256 * 1024 * 1024   # bytes read out of one packed file, however smal
 KINDS = ("a key stuntkey stores", "text in a known key format",
          "the value of a key in your environment or .env")
 # what happened to each file found: every file is in exactly one of these, so they add up to "found"
-OUTCOMES = ("read_in_full", "size_cap", "time_limit", "kind_not_read", "could_not_be_opened")
+OUTCOMES = ("read_in_full", "size_cap", "time_limit", "kind_not_read", "could_not_be_opened",
+            "link_not_followed")
 CUT_LINES_SHOWN = 20     # line numbers given for one file's cut-off keys (--json has the count of all)
 CUT_NOT_CHECKED = "the keychain did not answer"
 
@@ -75,17 +78,18 @@ def _reads(name: str) -> bool:
 
 def files(folders, tally: dict | None = None) -> list:
     """Every record under the folders, newest first, links not followed. What is left out
-    is added to `tally`: "skipped" (a kind of file not read) and "unreadable" (a file or
-    a folder that could not be looked at; "folders" counts the folders among them)."""
+    is added to `tally`: "skipped" (a kind of file not read; a pipe or a device is left out),
+    "unreadable" (a file or a folder that could not be looked at; "folders" counts the folders
+    among them), "links" (a link to a file) and "folder_links" (a link to a folder: what is in
+    it is not counted)."""
     return [p for _t, p in records(folders, tally)]
 
 
 def records(folders, tally: dict | None = None) -> list:
     """files(), as (modification time, path)."""
     tally = {} if tally is None else tally
-    tally.setdefault("skipped", 0)
-    tally.setdefault("unreadable", 0)
-    tally.setdefault("folders", 0)
+    for name in ("skipped", "unreadable", "folders", "links", "folder_links"):
+        tally.setdefault(name, 0)
 
     def lost(error):
         if not isinstance(error, FileNotFoundError):      # a tool that is not installed
@@ -95,7 +99,9 @@ def records(folders, tally: dict | None = None) -> list:
     out = []
     for folder in folders:
         for root, dirs, names in os.walk(folder, onerror=lost):
-            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            linked = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+            tally["folder_links"] += len(linked)
+            dirs[:] = [d for d in dirs if d not in linked]
             for name in names:
                 path = os.path.join(root, name)
                 try:
@@ -103,7 +109,10 @@ def records(folders, tally: dict | None = None) -> list:
                 except OSError:
                     tally["unreadable"] += 1
                     continue
-                if not stat.S_ISREG(info.st_mode):         # a link, a pipe or a device
+                if stat.S_ISLNK(info.st_mode):              # not followed, but counted
+                    tally["links"] += 1
+                    continue
+                if not stat.S_ISREG(info.st_mode):         # a pipe or a device: nothing kept in it
                     continue
                 if _reads(name):
                     out.append((info.st_mtime, path))
@@ -214,8 +223,10 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     each, so they add up to "found"; "time_limit_in_part": of those stopped by the time limit, the
     one that was being read; "damaged_part_way": of those that could not be opened, the ones that
     broke after their start was read; "folders_not_opened": folders that could not be listed (the
-    files in them are not in "found"); "read": {"files", "from", "to"}: the files read in full or in part,
-    and the days of the oldest and newest of them; "partial": not everything was read (exit 2
+    files in them are not in "found"); "folder_links_not_followed": links to folders (not followed,
+    so what is in them is not in "found"); "read": {"files", "from", "to"}: the files read in full
+    or in part, an empty file too, and the days the oldest and the newest of them were last
+    changed (file times, not the dates of the chats in them); "partial": not everything was read (exit 2
     when nothing was found); "cut_short": [{file, lines, line_numbers, kinds, note}], the start
     of a stored key with its end cut off (a warning, not a finding); "cut_short_keys":
     {"looked_for", "not_in_keychain", "not_checked"} ("not_checked": why the start of a key was not
@@ -251,6 +262,7 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     outcomes["kind_not_read"] = tally["skipped"]
     unseen = tally["unreadable"] - tally["folders"]          # files that could not even be looked at
     outcomes["could_not_be_opened"] = unseen
+    outcomes["link_not_followed"] = tally["links"]
     read_times: list = []
     stopped = {"at": None, "in_part": 0}
     damaged = [0]                           # of could_not_be_opened: broken part-way, the start was read
@@ -258,13 +270,15 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     def result() -> dict:
         late = 0 if stopped["at"] is None else len(todo) - stopped["at"]
         outcomes["time_limit"] = late
-        partial = bool(late or tally["skipped"] or cut or tally["unreadable"])
+        partial = bool(late or tally["skipped"] or cut or tally["unreadable"] or tally["links"]
+                       or tally["folder_links"])
         dated = [t for t in read_times if t is not None]
         return {"files": looked, "chats": chats, "findings": found, "not_reached": late,
                 "skipped": tally["skipped"], "cut": cut, "unreadable": tally["unreadable"],
-                "found": len(todo) + tally["skipped"] + unseen,
+                "found": len(todo) + tally["skipped"] + unseen + tally["links"],
                 "outcomes": dict(outcomes), "time_limit_in_part": stopped["in_part"],
                 "damaged_part_way": damaged[0], "folders_not_opened": tally["folders"],
+                "folder_links_not_followed": tally["folder_links"],
                 "read": {"files": len(read_times), "from": _day(min(dated)) if dated else None,
                          "to": _day(max(dated)) if dated else None},
                 "partial": partial, "cut_short": cut_short,
@@ -301,7 +315,7 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
         short = cap is not None and cap.cut
         cut += short
         looked += bool(kinds) or (done and not failed and not short)
-        if began:                                 # read, in full or in part
+        if began or not failed:                   # read, in full or in part (an empty file is read in full)
             read_times.append(mtime)
         if kinds:
             found.append({"file": path, "lines": len(lines), "kinds": [KINDS[k] for k in sorted(kinds)]})
@@ -350,9 +364,9 @@ def render(result: dict, home: str | None = None) -> str:
     read = result.get("read") or {"files": result["files"], "from": None, "to": None}
     n = read["files"]
     if n and read["from"] and read["to"] != read["from"]:
-        what = f"from {read['from']} to {read['to']}, {n:,} files"
+        what = f"{n:,} files, last changed between {read['from']} and {read['to']}"
     elif n and read["from"]:
-        what = f"{n:,} file{_s(n)}, {'all ' if n > 1 else ''}dated {read['from']}"
+        what = f"{n:,} file{_s(n)}, {'all ' if n > 1 else ''}last changed on {read['from']}"
     else:
         what = f"{n:,} file{_s(n)}"
     out = ["", f"  stuntkey scan --transcripts: read {what}: "
@@ -429,6 +443,14 @@ def render(result: dict, home: str | None = None) -> str:
         out.append(f"{lead}Could not be opened: {o['could_not_be_opened']:,}" + (
             f" ({broke:,} of them {'was' if broke == 1 else 'were'} damaged part-way; what came before "
             "the damage was read)" if broke else ""))
+    links = o.get("link_not_followed", 0)
+    if links:
+        out.append(f"{lead}NOT LOOKED AT: {links:,} link{_s(links)} to a file (links are not followed). "
+                   "A key in the file a link points to is not found here.")
+    folder_links = result.get("folder_links_not_followed", 0)
+    if folder_links:
+        out.append(f"  NOT LOOKED AT: {folder_links} link{_s(folder_links)} to a folder (links are not "
+                   f"followed), so the files in {'it are' if folder_links == 1 else 'them are'} not counted above.")
     folders = result.get("folders_not_opened", 0)
     if folders:
         out.append(f"  NOT LOOKED AT: {folders} folder{_s(folders)} could not be opened, so the files in "
@@ -454,4 +476,4 @@ def cmd(args, out=None) -> int:
               else render(result))
     if result["findings"]:
         return 1
-    return 2 if any(result[k] for k in ("not_reached", "skipped", "cut", "unreadable")) else 0
+    return 2 if result["partial"] else 0

@@ -233,7 +233,7 @@ class PackedAndSkipped(Home):
         tally = {}
         with mock.patch.object(transcriptscan.os, "walk", walk):
             transcriptscan.files(["x"], tally)
-        self.assertEqual(tally, {"skipped": 0, "unreadable": 1, "folders": 1})
+        self.assertEqual(tally, {"skipped": 0, "unreadable": 1, "folders": 1, "links": 0, "folder_links": 0})
 
 
 def _at_noon(path, day):
@@ -267,12 +267,46 @@ class TheReport(Home):
         self.assertEqual(got["read"], {"files": 2, "from": "2026-11-01", "to": "2026-12-24"})
         code, out = self.run_cli()
         self.assertEqual(code, 0)
-        self.assertIn("read from 2026-11-01 to 2026-12-24, 2 files", out)
+        self.assertIn("read 2 files, last changed between 2026-11-01 and 2026-12-24:", out)
         self.assertNotIn("PARTIAL", out)
 
     def test_one_day(self):
         _at_noon(self.chat("a.jsonl", "fine"), "2026-12-24")
-        self.assertIn("read 1 file, dated 2026-12-24:", self.run_cli()[1])
+        self.assertIn("read 1 file, last changed on 2026-12-24:", self.run_cli()[1])
+        _at_noon(self.chat("b.jsonl", "fine"), "2026-12-24")
+        self.assertIn("read 2 files, all last changed on 2026-12-24:", self.run_cli()[1])
+
+    def test_an_empty_file_is_read(self):
+        self.raw("a.jsonl", b"")
+        _at_noon(self.path("a.jsonl"), "2026-12-20")
+        _at_noon(self.chat("b.jsonl", "fine"), "2026-12-24")
+        code, got = self.result()
+        self.assertEqual((code, got["outcomes"]["read_in_full"], got["read"]["files"], got["found"]), (0, 2, 2, 2))
+        self.assertEqual(got["read"]["from"], "2026-12-20")
+        self.assertIn("Found 2 files, all read in full.", self.run_cli()[1])
+
+    def test_links_are_counted_not_followed_and_not_clean(self):
+        target = self.chat("real.jsonl", "fine", folder=("elsewhere",))
+        folder = os.path.join(self.home, "elsewhere")
+        self.chat("a.jsonl", "fine")
+        try:
+            os.symlink(target, os.path.join(self.home, ".claude", "projects", "p", "linked.jsonl"))
+            os.symlink(folder, os.path.join(self.home, ".claude", "projects", "linked-folder"),
+                       target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("links cannot be made here")
+        code, got = self.result()
+        self.assertEqual(got["outcomes"]["link_not_followed"], 1)
+        self.assertEqual(got["folder_links_not_followed"], 1)
+        self.assertEqual((got["found"], sum(got["outcomes"].values())), (2, 2))
+        self.assertEqual((code, got["partial"], got["read"]["files"]), (2, True, 1))
+        code, out = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("Found 2 files. Each is counted once, so these add up to 2:", out)
+        self.assertIn("NOT LOOKED AT: 1 link to a file (links are not followed).", out)
+        self.assertIn("NOT LOOKED AT: 1 link to a folder (links are not followed), so the files in it are "
+                      "not counted above.", out)
+        self.assertIn("No key found in them. PARTIAL", out)
 
     def test_every_file_found_is_counted_once(self):
         self.chat("a.jsonl", "fine")                                            # read in full
@@ -297,7 +331,7 @@ class TheReport(Home):
             code, got = self.result()
             text = self.run_cli()[1]
         self.assertEqual(got["outcomes"], {"read_in_full": 1, "size_cap": 1, "time_limit": 0,
-                                           "kind_not_read": 1, "could_not_be_opened": 2})
+                                           "kind_not_read": 1, "could_not_be_opened": 2, "link_not_followed": 0})
         self.assertEqual(got["found"], 5)
         self.assertEqual(sum(got["outcomes"].values()), got["found"])
         self.assertEqual(code, 1)
@@ -342,6 +376,44 @@ class TheReport(Home):
         self.assertEqual(sum(got["outcomes"].values()), 1)
         self.assertIn("NOT LOOKED AT: 1 folder could not be opened, so the files in it are not counted above.",
                       out)
+
+    def test_the_numbers_always_add_up(self):
+        import random
+        rng = random.Random(1227)
+        base = os.path.join(self.home, ".claude", "projects")
+        for round_ in range(12):
+            shutil.rmtree(base, True)
+            os.makedirs(os.path.join(base, "p"))
+            made = []
+            for i in range(rng.randint(0, 9)):
+                kind = rng.choice(("chat", "empty", "gz", "badgz", "bin", "link", "dirlink"))
+                path = os.path.join(base, "p", f"f{i}")
+                if kind == "chat":
+                    made.append(self.chat(f"f{i}.jsonl", "fine"))
+                elif kind == "empty":
+                    open(path + ".jsonl", "wb").close()
+                elif kind == "gz":
+                    with open(path + ".jsonl.gz", "wb") as f:
+                        f.write(gzip.compress(b"fine\n"))
+                elif kind == "badgz":
+                    with open(path + ".jsonl.gz", "wb") as f:
+                        f.write(b"\x1f\x8bnot gzip")
+                elif kind == "bin":
+                    with open(path + ".bin", "wb") as f:
+                        f.write(b"x")
+                else:
+                    try:
+                        if kind == "link" and made:
+                            os.symlink(made[0], path + ".jsonl")
+                        elif kind == "dirlink":
+                            os.symlink(os.path.join(base, "p"), os.path.join(base, f"d{i}"),
+                                       target_is_directory=True)
+                    except (OSError, NotImplementedError):
+                        pass
+            code, got = self.result()
+            self.assertEqual(sum(got["outcomes"].values()), got["found"], round_)
+            self.assertLessEqual(got["read"]["files"], got["found"] + 1, round_)     # (+ stuntkey's own log)
+            self.assertEqual(code, 2 if got["partial"] else 0, round_)
 
     def test_all_read_in_full_is_one_line(self):
         self.chat("a.jsonl", "fine")
