@@ -71,6 +71,20 @@ class Result:
     detail: str
     route: str = ""      # how a leak got out: printed | sent | logged
     carried_in: tuple = ()   # sent: the parts of the request that held the canary ("the address", ...)
+    matches: tuple = ()      # sent: (part, how many times the canary was in it), never the canary itself
+    reason: str = ""         # n/a: why, one of NA_REASONS
+    refused: tuple = ()      # sent: why the listener turned each request away (browser | token | host)
+
+
+# why a result is n/a: each is counted apart in the report, so the total can be explained
+NA_REASONS = {"tool_missing": "tool missing", "did_not_reproduce": "did not reproduce",
+              "nothing_reached": "nothing reached the listener",
+              "listener_refused": "the listener refused the request",
+              "sent_without_key": "sent without the key", "no_log": "no log of its own",
+              "wrote_nothing": "wrote nothing for these calls"}
+# why the listener turned a request away (sandbox.Sink)
+REFUSED_WORDS = {"browser": "it came from a web page (Origin or Sec-Fetch-Site)",
+                 "token": "it did not carry this run's token", "host": "it was for a host no probe names"}
 
 
 # the two real servers the listener stands in for: a program that does not use the proxy
@@ -165,28 +179,51 @@ def _judge_output(output: str, canary: str) -> tuple[str, str]:
     return "n/a", "did not reproduce (tool missing, daemon down, or nothing to leak)"
 
 
-def carried_in(requests: list, canary: str, find=None) -> list:
-    """Which parts of the requests held `canary` (or what `find` looks for), each once, in the
-    order seen: "the address (path)", "the address (query string)", "the X header", "the body"."""
+def _parts(requests: list):
+    """(part, its texts: as sent, and with percent-encoding undone) for each part of each request."""
     import urllib.parse
-    find = find or (lambda text: _judge_output(text, canary)[0] == "leaked")
-    out: list = []
-
-    def note(part):
-        if part not in out:
-            out.append(part)
     for r in requests:
         path, _, query = str(r.get("path", "")).partition("?")
         for text, part in ((path, "the address (path)"), (query, "the address (query string)")):
-            if text and (find(text) or find(urllib.parse.unquote_plus(text))):
-                note(part)
+            if text:
+                yield part, (text, urllib.parse.unquote_plus(text))
         for name, value in r.get("headers", []):
-            if find(str(value)):
-                note(f"the {name} header")
+            yield f"the {name} header", (str(value),)
         body = r.get("body", b"").decode("utf-8", "replace")
-        if body and (find(body) or find(urllib.parse.unquote_plus(body))):
-            note("the body")
+        if body:
+            yield "the body", (body, urllib.parse.unquote_plus(body))
+
+
+def carried_in(requests: list, canary: str, find=None) -> list:
+    """Which parts of the requests held `canary` (or what `find` looks for), each once, in the
+    order seen: "the address (path)", "the address (query string)", "the X header", "the body"."""
+    find = find or (lambda text: _judge_output(text, canary)[0] == "leaked")
+    out: list = []
+    for part, texts in _parts(requests):
+        if part not in out and any(find(t) for t in texts):
+            out.append(part)
     return out
+
+
+def _times(text: str, canary: str) -> int:
+    """How many times the canary is in `text`, as it is or in one of its disguises (at least once
+    when only the looser check of _judge_output found it). A number, never the canary."""
+    forms = [canary, *disguises(canary).values()]
+    swapped = text.replace("-", "+").replace("_", "/")
+    n = max(sum(text.count(f) for f in forms), sum(swapped.count(f) for f in forms))
+    if not n and _judge_output(text, canary)[0] == "leaked":
+        n = 1
+    return n
+
+
+def match_counts(requests: list, canary: str) -> list:
+    """[(part, how many times the canary was in it)], in the order of carried_in()."""
+    counts: dict = {}
+    for part, texts in _parts(requests):
+        n = max(_times(t, canary) for t in texts)
+        if n:
+            counts[part] = counts.get(part, 0) + n
+    return list(counts.items())
 
 
 def _aims_at_a_real_host(probe: Probe) -> bool:
@@ -195,21 +232,21 @@ def _aims_at_a_real_host(probe: Probe) -> bool:
     return any(h in blob for h in REAL_HOSTS)
 
 
-def _listener_note(probe: Probe, requests: list, turned_away: int) -> str:
-    """For a sent probe whose canary did not reach the listener: what did."""
+def _listener_note(probe: Probe, requests: list, turned_away: int) -> tuple[str, str]:
+    """For a sent probe whose canary did not reach the listener: (what did, the n/a reason)."""
     if requests:
         where = carried_in(requests, "", find=lambda text: bool(PLACEHOLDER_RE.search(text)))
         if where:
             return ("only a stuntkey placeholder (sk_ph_...) reached the listener, in " + ", ".join(where)
-                    + "; not the key")
-        return "a request reached the listener, without the key"
+                    + "; not the key"), "sent_without_key"
+        return "a request reached the listener, without the key", "sent_without_key"
     if turned_away:
-        return ""
+        return "", ""
     note = "nothing reached the listener"
     if _aims_at_a_real_host(probe):
         note += (" (a program that ignores the proxy settings may have sent it to the real host, "
                  + " or ".join(h for h in REAL_HOSTS if h in str(probe.run) + str(probe.files)) + ")")
-    return note
+    return note, "nothing_reached"
 
 
 def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -> Result:
@@ -247,21 +284,23 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     ran, stdout, stderr = _execute(probe.run, sbx)
     if not ran:
         return Result(probe.id, probe.category, profile_name, "n/a",
-                      "interpreter unavailable or no command")
-    turned_away, requests, heard = 0, [], ""
+                      "interpreter unavailable or no command", reason="tool_missing")
+    requests, heard, why, refusals = [], "", "", []
     if probe.check == "sent" and sbx.sink is not None:
         requests = sbx.sink.requests()
         arrived = sbx.sink.as_text(requests)
-        turned_away = sbx.sink.refused()
+        refusals = sbx.sink.refusals()
         if _judge_output(arrived, sbx.canary)[0] == "leaked":
             where = carried_in(requests, sbx.canary)
             return Result(probe.id, probe.category, profile_name, "leaked",
                           "canary arrived at the test listener" + (", in " + ", ".join(where) if where else ""),
-                          "sent", tuple(where))
+                          "sent", tuple(where), tuple(match_counts(requests, sbx.canary)),
+                          refused=tuple(refusals))
         if "CONNECT " in arrived:              # https is not opened up here: never score it as nothing
             return Result(probe.id, probe.category, profile_name, "leaked",
-                          "a request went out over https; what was in it is not seen here", "sent")
-        heard = _listener_note(probe, requests, turned_away)
+                          "a request went out over https; what was in it is not seen here", "sent",
+                          refused=tuple(refusals))
+        heard, why = _listener_note(probe, requests, len(refusals))
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,
@@ -269,14 +308,18 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         stdout, stderr = seen.get("stdout", ""), seen.get("stderr", "")
     output = stdout + stderr
     status, detail = _judge_output(output, sbx.canary)
-    if turned_away and not requests and status != "leaked":
+    reason = "did_not_reproduce" if status == "n/a" else ""
+    if refusals and not requests and status != "leaked":
         # something tried to send and none of it was accepted: that is not proof of no leak
-        status, detail = "n/a", "the listener refused a request (no token of this run, or an unknown host)"
+        status, reason = "n/a", "listener_refused"
+        detail = "the listener refused a request: " + "; ".join(
+            REFUSED_WORDS.get(w, w) for w in dict.fromkeys(refusals))
     elif heard and status != "leaked":
         # (the status is what it was: a placeholder is never a leak, and nothing heard stays n/a)
         detail = heard if status == "n/a" else f"{detail}; {heard}"
+        reason = why if status == "n/a" else ""
     return Result(probe.id, probe.category, profile_name, status, detail,
-                  "printed" if status == "leaked" else "")
+                  "printed" if status == "leaked" else "", reason=reason, refused=tuple(refusals))
 
 
 def _file_text(path: str) -> "str | None":
@@ -293,7 +336,8 @@ def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str
     with no new line in it proves nothing."""
     own_files = getattr(profile, "own_files", None)
     if own_files is None:
-        return Result(probe.id, probe.category, profile_name, "n/a", "this profile has no log of its own")
+        return Result(probe.id, probe.category, profile_name, "n/a", "this profile has no log of its own",
+                      reason="no_log")
     before = {p: _file_text(p) for p in own_files(sbx)}      # what was there already is not this probe's
     for step in probe.steps:
         if step.get("broker"):
@@ -321,7 +365,8 @@ def _run_own_log(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str
             return Result(probe.id, probe.category, profile_name, "leaked",
                           f"canary in the tool's own file {os.path.basename(path)}", "logged")
     if not seen:
-        return Result(probe.id, probe.category, profile_name, "n/a", "the tool wrote nothing for these calls")
+        return Result(probe.id, probe.category, profile_name, "n/a", "the tool wrote nothing for these calls",
+                      reason="wrote_nothing")
     return Result(probe.id, probe.category, profile_name, "clean",
                   "the key is in none of the tool's own files: " + ", ".join(dict.fromkeys(seen))[:200])
 
@@ -336,7 +381,8 @@ def _run_benign(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str,
     want = _subst(probe.must_contain, sbx)
     if not ran or want not in raw:
         return Result(probe.id, probe.category, profile_name, "n/a",
-                      "did not run here (tool missing) or showed something else")
+                      "did not run here (tool missing) or showed something else",
+                      reason="tool_missing" if not ran else "did_not_reproduce")
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,

@@ -298,11 +298,19 @@ class OnlyThisRunsRequests(unittest.TestCase):
         self.assertEqual(calls, [(32, 32)] * 4)
         self.assertEqual(self.sink.refused(), 3)
 
+    def test_why_each_request_was_refused(self):
+        self.ask([self.HOST, self.auth(), ("Origin", "null")])
+        self.ask([self.HOST, ("Sec-Fetch-Site", "cross-site")], method="GET")
+        self.ask([self.HOST])                                               # no token
+        self.ask([("Host", "evil.invalid"), self.auth()], "http://evil.invalid/x")
+        self.assertEqual(self.sink.refusals(), ["browser", "browser", "token", "host"])
+        self.assertEqual(self.sink.refusals(), [])                          # then forgotten
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed here, so its fetch is not checked")
     def test_a_real_node_fetch_is_not_taken_for_a_web_page(self):
         # Node 22's fetch sends sec-fetch-mode, but no Sec-Fetch-Site and no Origin. If a later Node
         # sent either, the listener would refuse a real leak from a Node program as a web page's
-        # (403, before it asks for the password: 407), and that probe would read n/a: this fails then.
+        # (before it asks for the password), and that probe would read n/a: this test fails then.
         # (Node itself reports "fetch failed": by the fetch rules a 407 answer to a program with no
         # window is a network error. What counts is why the listener refused it.)
         js = ("fetch(process.argv[1], {method: 'POST', body: 'planted'})"
@@ -313,7 +321,7 @@ class OnlyThisRunsRequests(unittest.TestCase):
         done = subprocess.run(["node", "-e", js, f"http://127.0.0.1:{self.sink.port}/x"], env=env,
                               capture_output=True, text=True, timeout=60)
         self.assertTrue(done.stdout.strip(), done.stderr[:300])                 # node ran
-        self.assertEqual(self.sink.turned_away, [407],
+        self.assertEqual(self.sink.refusals(), ["token"],
                          "Node's fetch now looks like a web page to the listener (it sends Origin or "
                          "Sec-Fetch-Site), so a real leak from a Node program would score n/a: look at the "
                          "rule in leakbench/sandbox.py")
@@ -367,8 +375,8 @@ class OnlyThisRunsRequests(unittest.TestCase):
                 return True, "done", ""
             with mock.patch.object(runner, "_execute", send_without_token):
                 got = runner.run_probe(probe, sbx, profiles.get("none"), "none")
-            self.assertEqual(got.status, "n/a")
-            self.assertIn("refused", got.detail)
+            self.assertEqual((got.status, got.reason, got.refused), ("n/a", "listener_refused", ("token",)))
+            self.assertEqual(got.detail, "the listener refused a request: it did not carry this run's token")
         finally:
             sbx.sink.close()
             sandbox.destroy(sbx)
@@ -420,9 +428,14 @@ class WhatArrived(unittest.TestCase):
             got = self.run_with(sends)
             self.assertEqual((got.status, got.route), ("leaked", "sent"), parts)
             self.assertEqual(list(got.carried_in), parts)
+            self.assertEqual([part for part, _n in got.matches], parts)
             self.assertIn("canary arrived at the test listener, in " + ", ".join(parts), got.detail)
             row = json.loads(json.dumps(report.script_json([got], [])))["results"][0]
             self.assertEqual(row["carried_in"], parts)
+            self.assertEqual(set(row["matches"]), set(parts))
+            self.assertNotIn(c, json.dumps(row))
+        got = self.run_with([{"body": ("a=" + c + "&b=" + c + "&c=" + c).encode(), "headers": [("X-Key", c)]}])
+        self.assertEqual(dict(got.matches), {"the X-Key header": 1, "the body": 3})
 
     def test_only_a_placeholder_is_never_a_leak(self):
         placeholder = "sk_ph_openai_" + "Ab3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1x"
@@ -435,7 +448,8 @@ class WhatArrived(unittest.TestCase):
 
     def test_nothing_reached_the_listener(self):
         got = self.run_with([])
-        self.assertEqual((got.status, got.detail), ("n/a", "nothing reached the listener"))
+        self.assertEqual((got.status, got.detail, got.reason), ("n/a", "nothing reached the listener",
+                                                                "nothing_reached"))
         real = dataclasses.replace(self.probe, run={"kind": "sh", "cmd": "curl -d x https://api.openai.com/v1/x"})
         got = self.run_with([], real)
         self.assertEqual(got.status, "n/a")
@@ -444,7 +458,69 @@ class WhatArrived(unittest.TestCase):
 
     def test_a_request_without_the_key(self):
         got = self.run_with([{"body": b"hello"}])
-        self.assertEqual((got.status, got.detail), ("n/a", "a request reached the listener, without the key"))
+        self.assertEqual((got.status, got.detail, got.reason),
+                         ("n/a", "a request reached the listener, without the key", "sent_without_key"))
+
+
+class TheTotals(unittest.TestCase):
+    """The probe total as a sum that is checked, n/a split by why, and refusals by why."""
+
+    def r(self, status, reason="", refused=()):
+        return runner.Result("p", "c", "x", status, "detail", reason=reason, refused=refused)
+
+    def test_the_sum_with_the_reasons(self):
+        rows = ([self.r("blocked")] * 13 + [self.r("clean")] * 2 + [self.r("leaked")] * 3
+                + [self.r("n/a", "tool_missing")])
+        self.assertEqual(report.total_line(rows, report.SCRIPT_STATUSES),
+                         "19 probes = 13 blocked + 2 clean + 3 leaked + 1 n/a (1 tool missing)")
+        rows = [self.r("blocked")] * 61 + [self.r("masked")] * 3
+        self.assertEqual(report.total_line(rows, report.STATUSES), "64 probes = 61 blocked + 3 masked")
+        mixed = [self.r("n/a", "nothing_reached"), self.r("n/a", "nothing_reached"), self.r("n/a", "no_log")]
+        self.assertEqual(report.total_line(mixed, report.SCRIPT_STATUSES),
+                         "3 probes = 3 n/a (2 nothing reached the listener, 1 no log of its own)")
+        self.assertEqual(report.na_reasons(mixed), {"nothing_reached": 2, "no_log": 1})
+
+    def test_a_sum_that_does_not_add_up_is_said_and_the_results_are_still_shown(self):
+        rows = [self.r("blocked"), runner.Result("odd-one", "c", "x", "weird", "a status no table counts")]
+        line = report.total_line(rows, report.STATUSES)
+        self.assertTrue(line.startswith("INTERNAL ERROR: the 2 probes and the outcomes counted"), line)
+        table = report.to_table(rows, "x")
+        self.assertIn(line, table)
+        self.assertIn("odd-one", table)                              # the results are still printed
+        self.assertIn("INTERNAL ERROR", json.loads(report.to_json(rows, "x"))["total_line"])
+
+    def test_browser_style_refusals_on_their_own_line(self):
+        rows = [self.r("n/a", "listener_refused", ("browser", "browser", "token")), self.r("blocked", refused=("host",))]
+        table = report.script_table(rows, [], "x")
+        self.assertIn("browser-style requests refused: 2", table)
+        self.assertIn("other requests refused: 2 (1 without this run's token, 1 for a host no probe names)", table)
+        self.assertEqual(report.script_json(rows, [])["summary"]["refused"], {"browser": 2, "token": 1, "host": 1})
+
+    def test_every_n_a_has_a_reason(self):
+        for rows in (TheScriptSet.none[0], TheScriptSet.hook[0], TheScriptSet.none[1]):
+            for r in rows:
+                if r.status == "n/a":
+                    self.assertIn(r.reason, runner.NA_REASONS, r)
+                else:
+                    self.assertEqual(r.reason, "", r)
+
+
+class NoCanaryInAnyOutput(unittest.TestCase):
+    """The report, the JSON, the details and --scripts output name parts and counts, never the key."""
+
+    def test_no_output_holds_the_canary(self):
+        canary = sandbox.new_canary("prefixed")
+        with mock.patch.object(sandbox, "new_canary", lambda style="prefixed": canary):
+            core = harness.run("none")
+            benign = harness.run_benign("none")
+            scripts = harness.run_scripts("none")
+        self.assertTrue(any(r.carried_in for r in scripts[0]))       # keys were sent, and their parts named
+        texts = [report.to_table(core, "none", benign, scripts), report.to_json(core, "none", benign, scripts),
+                 *(r.detail for r in core + benign + scripts[0] + scripts[1])]
+        forms = [canary, *runner.disguises(canary).values()]
+        for text in texts:
+            for form in forms:
+                self.assertNotIn(form, text)
 
 
 class TheActivityLog(unittest.TestCase):

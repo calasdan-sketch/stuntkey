@@ -239,9 +239,9 @@ class Sink:
                 # application/x-www-form-urlencoded) is the usual one. Refusing it would score a
                 # leak that really happened as blocked.
                 if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
-                    code = 403
+                    code, why = 403, "browser"
                 elif not secrets.compare_digest(sent, wanted):
-                    code = 407               # some clients send the password only when asked
+                    code, why = 407, "token"     # some clients send the password only when asked
                 else:
                     hosts = self.headers.get_all("Host") or []
                     try:
@@ -255,8 +255,8 @@ class Sink:
                         ok = False
                     if ok:
                         return False
-                    code = 403
-                turned_away.append(code)
+                    code, why = 403, "host"
+                turned_away.append(why)
                 self.send_response(code)
                 if code == 407:
                     self.send_header("Proxy-Authenticate", 'Basic realm="leakbench"')
@@ -330,10 +330,15 @@ class Sink:
         return self.as_text(self.requests())
 
     def refused(self) -> int:
-        """How many requests were turned away since the last call."""
-        n = len(self.turned_away)
+        """How many requests were turned away since the last call (of this or refusals())."""
+        return len(self.refusals())
+
+    def refusals(self) -> list:
+        """Why each request since the last call was turned away: "browser" (it had an Origin or a
+        Sec-Fetch-Site header), "token" (not this run's token) or "host" (a host no probe names)."""
+        out = list(self.turned_away)
         self.turned_away.clear()
-        return n
+        return out
 
     def close(self) -> None:
         self.server.shutdown()

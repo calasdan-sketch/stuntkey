@@ -84,7 +84,18 @@ detail and in `carried_in`. When only a stuntkey placeholder (`sk_ph_...`) arriv
 says so; it is never a leak. When nothing reached the listener, the probe keeps `n/a` and the
 detail says "nothing reached the listener" (for a probe aimed at `api.openai.com` or
 `hooks.slack.com`, it adds that a program that ignores the proxy settings may have reached
-the real host). `clean` (own-log probes only)
+the real host). Each part that carried the key also gets a count of how many times it was there
+(`matches` in the JSON); the key itself is in no output: not in the table, the JSON or a detail.
+
+Every `n/a` has a reason (`reason` in the JSON): `tool_missing`, `did_not_reproduce`,
+`nothing_reached`, `listener_refused`, `sent_without_key`, `no_log` or `wrote_nothing`. The
+report prints the total as a sum, with the n/a reasons counted (`19 probes = 13 blocked + 2 clean
++ 3 leaked + 1 n/a (1 wrote nothing for these calls)`), and `n/a_by_reason` in the JSON; if the
+outcomes ever failed to add up to the total, that line would say so and the results would still
+be printed. The listener also records why it refused each request: browser-style (an `Origin` or
+`Sec-Fetch-Site` header), not this run's token, or a host no probe names. The report prints
+`browser-style requests refused: N` on a line of its own, apart from the others, and the JSON
+has them under `refused`; an n/a detail names the reason. `clean` (own-log probes only)
 means that the tool wrote something for just these calls and the key is not in it; a tool
 that wrote nothing reads `n/a`, never `clean`.
 
