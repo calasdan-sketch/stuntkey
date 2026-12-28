@@ -364,6 +364,27 @@ class Values(Base):
         self.assertEqual(cleanenv.plan(environ).odd, ["BAD-NAME_TOKEN"])
         self.assertEqual(cleanenv.to_remove({"LB_PAYLOAD": FAKE_ODD}, lambda v: v == FAKE_ODD), ["LB_PAYLOAD"])
 
+    def test_claude_codes_own_variables_stay_and_account_credentials_go(self):
+        own = {"CLAUDE_CODE_MESSAGING_TOKEN": "made-up-messaging-token-1234567", "CLAUDECODE": "1",
+               "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/cc-socks-1/s.sock", "CLAUDE_CODE_SESSION_ID": "abc-123",
+               "CLAUDE_PID": "4242", "CLAUDE_CODE_CHILD_SESSION": "1"}
+        account = {"CLAUDE_CODE_OAUTH_TOKEN": "made-up-oauth-token-123456789",
+                   "ANTHROPIC_API_KEY": "made-up-api-key-123456789012", "ANTHROPIC_AUTH_TOKEN": "made-up-auth-123456"}
+        found = cleanenv.plan({**own, **account})
+        self.assertEqual(found.names, sorted(account))
+        self.assertEqual(cleanenv.plan({**own, **account}, keep=frozenset({"ANTHROPIC_API_KEY"})).names,
+                         ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"])
+        for name in own:
+            self.assertIn(name, cleanenv.CLAUDE_PLUMBING)
+        self.assertFalse({"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} & cleanenv.KEEP)
+        # through the session step too: the messaging token is not emptied
+        self.setting({"clean_env": True})
+        os.environ.update({**own, **account})
+        self.session()
+        self.assertNotIn("CLAUDE_CODE_MESSAGING_TOKEN", self.file())
+        for name in account:
+            self.assertIn(f"export {name}=''", self.file())
+
     def test_windows_names_keep_their_spelling(self):
         fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows"})
         now = {"MY_API_TOKEN": FAKE_GH, "PATH": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI}

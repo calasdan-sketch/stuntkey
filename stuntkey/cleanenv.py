@@ -31,8 +31,11 @@ What goes: a variable whose NAME is a key's (the hook's rule for the environment
 ..._TOKEN, ..._API_KEY, ..._KEY, ..._SECRET, ..._PASSWORD and the usual names in keyhosts.py),
 and one whose VALUE holds a key stuntkey stores (by its fingerprint). A value is never removed
 only because its check ran out of time: what was not checked is judged by its name and named on
-stderr. What always stays: KEEP (what a program needs to start, on Windows too, and the proxy
-settings, as Claude Code's own scrub keeps them), STUNTKEY_*, LC_* and the names in "keep".
+stderr. What always stays: KEEP (what a program needs to start, on Windows too, the proxy
+settings, as Claude Code's own scrub keeps them, and CLAUDE_PLUMBING, what Claude Code itself
+gives Bash commands for its own features), STUNTKEY_*, LC_* and the names in "keep". An emptied
+variable is still there, empty: python-dotenv's load_dotenv() then does not fill it from .env,
+and os.getenv(NAME, default) or ${NAME-default} give "" (use "keep", or override=True).
 
 What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
 an env dump). What it does not stop, and SECURITY.md says so: a program that looks into another
@@ -68,6 +71,19 @@ KEEP = frozenset(n.upper() for n in (
     "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "MSYSTEM", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
     "XDG_DATA_HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"))
+# What Claude Code itself gives Bash commands for its own features, by name (FROM-DOCS,
+# https://code.claude.com/docs/en/env-vars, read 2026-12-27): never emptied. Among them is
+# CLAUDE_CODE_MESSAGING_TOKEN, a per-session token: a script that posts back into its own session's
+# inbox sends it to prove it is one of the session's own commands (on native Windows a post without
+# it is refused), and Claude Code delivers such a message where it might hold another one for your
+# approval. Your account's credentials are NOT on this list (CLAUDE_CODE_OAUTH_TOKEN,
+# ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN): they are emptied like any key, unless named in "keep".
+CLAUDE_PLUMBING = frozenset((
+    "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_REMOTE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_EFFORT", "CLAUDE_JOB_DIR", "CLAUDE_PID", "CLAUDE_ENV_FILE",
+    "TRACEPARENT"))
+KEEP = KEEP | CLAUDE_PLUMBING
 KEEP_STARTS = ("LC_", "STUNTKEY_")                  # locale settings, and stuntkey's own
 NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")       # a name either shell can remove; others stay
 _NOT_A_NAME_CHAR = re.compile(r"[^A-Za-z0-9_]")          # MY-API-TOKEN is read as MY_API_TOKEN, to say so

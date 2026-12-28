@@ -447,7 +447,14 @@ when a session starts (`stuntkey doctor` tells you if that step is missing).
 A variable goes when its name is a key's (`..._TOKEN`, `..._API_KEY` ...) or when its value is a
 key you saved. `PATH` and the other variables programs need stay. `gh`, `npm` and your own app
 then no longer get their keys from the environment: keep the ones they need with
-`{"clean_env": {"keep": ["GH_TOKEN"]}}`. Any other setting in that object leaves clean_env off.
+`{"clean_env": {"keep": ["GH_TOKEN"]}}`. The variables Claude Code itself gives Bash commands
+for its own features stay (its messaging token among them, so a script can still post back into
+its own session). Your Claude login and Anthropic keys are emptied like any key.
+
+An emptied variable is still there, only empty. A program that loads its key from `.env` with
+python-dotenv's `load_dotenv()` then gets an empty key, because `load_dotenv()` does not replace
+a variable that is already set; `os.getenv(NAME, default)` and `${NAME-default}` give the empty
+value too. Keep that variable, or call `load_dotenv(override=True)`.
 
 What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
 an env dump). What it does not stop: a program that looks into another process, or into your
