@@ -287,6 +287,15 @@ def _doctor_stuntkey_checks(add) -> None:
     except Exception as e:                                   # noqa: BLE001
         add("Claude Code sandbox", True, f"could not check ({type(e).__name__})", "", info=True, gap=gap)
     try:
+        # clean_env (when it is on) and, on Windows, the keys in your saved user variables
+        from . import cleanenv, hook as hook_mod
+        holds = hook_mod._stored_value_test(cleanenv.SESSION_SECONDS) if os.name == "nt" else None
+        for name, detail, fix, short in cleanenv.doctor_rows(entry=hook_mod.session_entry_installed,
+                                                             holds_key=holds):
+            add(name, True, detail, fix, info=True, gap=short)
+    except Exception as e:                                   # noqa: BLE001
+        add("clean_env", True, f"could not check ({type(e).__name__})", "", info=True)
+    try:
         from . import selftest
         # one short line first (to stderr, so --json stays clean), and a clean
         # result from the last few minutes is reused instead of running the attacks again

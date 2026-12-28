@@ -118,6 +118,7 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         data = hook.load_settings(path)
         groups = hook._pretool_list(data, create=False) or []
         post_groups = hook._pretool_list(data, create=False, event="PostToolUse") or []
+        session_groups = hook._pretool_list(data, create=False, event=hook.SESSION_EVENT) or []
     except hook.SettingsError as e:
         return [Item(f"hook:{label}", RED,
                      f"Claude Code's settings file cannot be read, so I left it alone "
@@ -156,6 +157,13 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         notes.append("if it breaks, Claude's action goes through instead of being stopped")
     if hook.is_legacy(handler):
         notes.append("it is the old oathkey version")
+    has_step = bool(list(hook._our_handlers(session_groups)))
+    clean_on = hook._clean_env_on()
+    if clean_on and not has_step:
+        notes.append("clean_env is on, but the step that empties the key variables when a session "
+                     "starts is missing, so Bash commands keep the keys (after the fix, start a new session)")
+    elif has_step and not clean_on:
+        notes.append("it runs a step at every session start that only clean_env needs, and clean_env is off")
     if notes:
         out.append(Item(
             f"hook:{label}", YELLOW,

@@ -422,6 +422,70 @@ hook says no and names the server, every time until you allow it. Allow it by pu
 That covers the servers under that name too. `["*"]` turns this check off.
 `stuntkey config validate` tells you if the file has a mistake in it.
 
+### Commands without the keys in your environment (opt-in, for Windows)
+
+On Windows itself Claude Code's sandbox does not run, so every program a command starts can
+read the keys exported in your terminal. In the same `~/.stuntkey/hook.json` you can tell the
+hook to start the agent's Bash and PowerShell commands without them:
+
+```json
+{"clean_env": true}
+```
+
+Then run `stuntkey fix` once: it adds the step that runs when a session starts (setup, fix
+and `hook install` add it only while clean_env is on, so it costs nothing when it is off). It
+takes effect at the next session you start. If a session starts without that step, the first
+Bash command of the session shows a warning that tells you to run `stuntkey fix`, and
+`stuntkey doctor` and `stuntkey hook status` say so too. Only Claude Code's commands are
+cleaned this way.
+
+- **Bash commands are not changed.** When a session starts, the hook adds a line
+  `export NAME=''` for each variable that holds a key, and one with the session's id
+  (`STUNTKEY_ENV_FILE_SEEN`), to the file Claude Code names in `CLAUDE_ENV_FILE`, and Claude
+  Code runs that file before each Bash command. So you need no new permission rule, and your
+  own rules work as before.
+- **PowerShell commands are changed**, because PowerShell never runs that file: the hook puts
+  `$env:NAME = $null;` for each key variable, and `$env:STUNTKEY_SHELL = 'powershell';`, in
+  front of each one, `stuntkey doctor` too. A script that has to start with `param(...)` runs
+  inside `& { ... }` with that in front, and works as before; `using` lines stay at the top.
+  Claude Code checks your permission rules against
+  the changed command, so **each changed PowerShell command may ask for your approval**.
+  Claude Code 2.1.296 or later may already give PowerShell commands the empty values, and then
+  the change only adds those questions. To check, ask Claude to run exactly `stuntkey doctor`
+  with its PowerShell tool. Only if doctor hints that the change is not needed,
+  `{"clean_env": {"powershell": false}}` turns it off; the hint is not proof. Then PowerShell commands keep the keys in any session where that file does not
+  reach them: when a hook writes a line that is not a plain assignment, with an older Claude
+  Code, in a sandboxed command, or in a session that started without the step. Only the last
+  is told to you (at the first PowerShell command of that session), so check again after you
+  add a hook or change Claude Code.
+
+A variable goes when its name is a key's (`..._TOKEN`, `..._API_KEY` ...) or when its value is a
+key you saved. `PATH` and the other variables programs need stay. `gh`, `npm` and your own app
+then no longer get their keys from the environment: keep the ones they need with
+`{"clean_env": {"keep": ["GH_TOKEN"]}}`. The variables Claude Code itself gives Bash commands
+for its own features stay (its messaging token among them, so a script can still post back into
+its own session). Your Claude login and Anthropic keys are emptied like any key.
+
+An emptied variable is still there, only empty. A program that loads its key from `.env` with
+python-dotenv's `load_dotenv()` then gets an empty key, because `load_dotenv()` does not replace
+a variable that is already set; `os.getenv(NAME, default)` and `${NAME-default}` give the empty
+value too. Keep that variable, or call `load_dotenv(override=True)`.
+
+What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
+an env dump). What it does not stop: a program that looks into another process, or into your
+saved user variables. On Windows a key set with `setx` or in System Properties is saved there
+(`HKCU\Environment`) and any program can read it. So save each key in stuntkey
+(`stuntkey get <service>`), then delete it from your saved user variables:
+
+1. Open the Start menu and type `environment`.
+2. Click **Edit environment variables for your account**.
+3. In the top list, click the variable that holds the key, then **Delete**, then **OK**.
+
+Start a program that needs a key with `stuntkey run <service> -- <command>`.
+`stuntkey doctor` lists the saved variables that hold keys (names only) and says what the last
+session start did. It does not stop a program that reads `.env` by itself, or keys in a tool's
+own files (`gh auth login`, `~/.aws/credentials`, `.npmrc`). SECURITY.md lists the rest.
+
 ### What this hook does NOT stop
 
 It is a guardrail, not a wall. It looks at the file names in the call, so it
