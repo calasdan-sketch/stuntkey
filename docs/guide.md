@@ -446,6 +446,10 @@ cleaned this way.
 - **PowerShell commands are changed**, because PowerShell never runs that file: the hook puts
   `$env:NAME = $null;` in front of each one. Claude Code checks your permission rules against
   the changed command, so **each changed PowerShell command may ask for your approval**.
+  Newer Claude Code versions may already give PowerShell commands the empty values, and then
+  the change only adds those questions. To check, ask Claude to run `stuntkey doctor` with its
+  PowerShell tool. If doctor says the change is not needed, `{"clean_env": {"powershell": false}}`
+  turns it off. Check again after you add other hooks.
 
 A variable goes when its name is a key's (`..._TOKEN`, `..._API_KEY` ...) or when its value is a
 key you saved. `PATH` and the other variables programs need stay. `gh`, `npm` and your own app

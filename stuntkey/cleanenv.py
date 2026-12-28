@@ -59,7 +59,7 @@ import tempfile
 import time
 
 SETTING = "clean_env"
-SETTING_KEYS = ("keep",)                # the only setting the object may hold
+SETTING_KEYS = ("keep", "powershell")   # the only settings the object may hold
 # what a program needs to start, on Windows too: never removed, whatever a rule below says
 KEEP = frozenset(n.upper() for n in (
     "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "LOGNAME",
@@ -122,6 +122,17 @@ def setting(home: str | None = None):
         keep = [keep] if isinstance(keep, str) else keep if isinstance(keep, list) else []
         return frozenset(k.strip().upper() for k in keep if isinstance(k, str) and k.strip())
     return None
+
+
+def powershell_change(home: str | None = None) -> bool:
+    """Is each PowerShell command changed (the prefix)? Yes, unless {"clean_env": {"powershell":
+    false}}: only a real false turns it off (any other value is a mistake, and `config validate`
+    says so). For when PowerShell commands already get the empty values from CLAUDE_ENV_FILE
+    (Claude Code 2.1.296 or later, every line in it a plain assignment): `stuntkey doctor`, run by
+    Claude with its PowerShell tool, says whether they do."""
+    from .keyhosts import settings
+    value = settings(home).get(SETTING)
+    return not (isinstance(value, dict) and value.get("powershell") is False)
 
 
 def _environ(environ=None, windows: bool | None = None):
@@ -409,6 +420,15 @@ def prefix(names) -> str:
     return "".join(f"$env:{n} = $null; " for n in names)
 
 
+# `stuntkey doctor` run with the PowerShell tool gets only this in front, and keeps its
+# variables: so it sees the environment a PowerShell command starts with, and can say whether
+# the change above is still needed. Only that whole command, nothing joined to it, and it is
+# stuntkey's own program, which never prints a value.
+CHECK_MARK = "$env:STUNTKEY_CLEAN_ENV_CHECK = 'powershell'; "
+CHECK_ENV = "STUNTKEY_CLEAN_ENV_CHECK"
+_DOCTOR_RE = re.compile(r"\A\s*stuntkey(?:\.exe)?\s+doctor(?:\s+--[a-z][a-z-]*)*\s*\Z", re.I)
+
+
 def _first_word(line: str) -> bool:
     """Does this line begin, after spaces and [attributes] (brackets inside them too, as in
     [OutputType([string])]) and a <# comment #>, with what PowerShell allows nothing before?"""
@@ -464,6 +484,10 @@ def rewrite(payload, environ=None, home: str | None = None, value_test=None, err
     command = args["command"]
     bom = "\ufeff" if command.startswith("\ufeff") else ""
     body = command[len(bom):]
+    if _DOCTOR_RE.match(body):
+        return {"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + CHECK_MARK + body}}
+    if body.startswith(CHECK_MARK) or not powershell_change(home):
+        return None                     # (the check sent again; or the change turned off)
     found = plan(_environ(environ), value_test(CHECK_SECONDS) if value_test else None, keep)
     if not found.names:
         _say(err, found)
@@ -539,15 +563,17 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
     rows = []
     keep = setting(home)
     if keep is not None:
-        parts, fixes, gap = [], [], False
+        parts, fixes, gap, new_session = [], [], False, False
         parts.append("on: when a session starts, the hook empties the variables that hold keys for "
                      "that session's Bash commands, and it changes each PowerShell command to remove "
-                     "them first (such a command may ask for approval)")
+                     "them first (such a command may ask for approval; run `stuntkey doctor` with "
+                     "Claude's PowerShell tool to see whether that is still needed)")
         if entry is not None and not entry():
             gap = True
             parts.append("but its session-start step is not in Claude Code's settings, so Bash commands "
                          "keep the keys")
-            fixes.append("Run `stuntkey hook install` (or `stuntkey fix`), then start a new session.")
+            fixes.append("Run `stuntkey fix`.")
+            new_session = True
         last = last_session(home)
         if last is None:
             parts.append("no session has started since it was turned on: it takes effect at the next one")
@@ -566,15 +592,40 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
             parts.append(f"at the last session start ({_when(last['when'])}) "
                          + (f"{n} variable{'' if n == 1 else 's'} {'was' if n == 1 else 'were'} emptied "
                             "for Bash commands" if n else "no variable held a key"))
-        if env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
+        changed = powershell_change(home)
+        if env.get(CHECK_ENV) == "powershell":         # run with the PowerShell tool: see CHECK_MARK
+            left = plan(_environ(environ), None, keep).names
+            if left and changed:
+                parts.append(f"this PowerShell command started with {_listed(left)} set, so PowerShell commands "
+                             "here do not get the empty values from CLAUDE_ENV_FILE: the change to each "
+                             "PowerShell command is still needed")
+            elif left:
+                gap = True
+                parts.append(f"this PowerShell command started with {_listed(left)} set, and the change to "
+                             "PowerShell commands is off, so they keep the keys")
+                fixes.append('Take out "powershell": false.')
+            elif changed:
+                parts.append("this PowerShell command started with no key variable set: PowerShell commands "
+                             "here already get the empty values from CLAUDE_ENV_FILE, so the change to each "
+                             "PowerShell command only adds approval prompts")
+                fixes.append('{"clean_env": {"powershell": false}} turns that change off; run this check '
+                             "again after you add other hooks.")
+            else:
+                parts.append("this PowerShell command started with no key variable set, so the change to "
+                             "PowerShell commands is not needed here")
+        elif env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
             left = plan(_environ(environ), None, keep).names
             if left:
                 gap = True
                 parts.append(f"this command, started by Claude Code, still has {_listed(left)} (a session "
                              "started before it was turned on, or one resumed, may not have the step)")
-                fixes.append("Start a new session.")
+                new_session = True
             else:
                 parts.append("this command, started by Claude Code, has no key variable left")
+        if not changed:
+            parts.append("PowerShell commands are not changed (\"powershell\": false)")
+        if new_session:
+            fixes.append("Then start a new session." if fixes else "Start a new session.")
         rows.append(("clean_env", "; ".join(parts) + ". " + LIMITS + LIMITS_NOT[windows] + ".",
                      " ".join(fixes), gap))
     if windows:

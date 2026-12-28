@@ -478,6 +478,31 @@ class PowerShell(Base):
         new = self.answer("PowerShell", "Get-ChildItem")["updatedInput"]["command"]
         self.assertIsNone(self.answer("PowerShell", new))
 
+    def test_doctor_alone_gets_only_a_mark_and_keeps_its_variables(self):
+        got = self.answer("PowerShell", "stuntkey doctor")
+        self.assertEqual(got["updatedInput"]["command"], cleanenv.CHECK_MARK + "stuntkey doctor")
+        self.assertNotIn("$null", got["updatedInput"]["command"])
+        self.assertNotIn("permissionDecision", got)
+        self.assertIsNone(self.answer("PowerShell", got["updatedInput"]["command"]))      # sent again
+        for joined in ("stuntkey doctor; Get-Date", "stuntkey doctor | Out-File x",
+                       "stuntkey doctor\nGet-Date", "stuntkey doctorx"):
+            self.assertTrue(self.answer("PowerShell", joined)["updatedInput"]["command"].startswith(
+                cleanenv.prefix(GONE)), joined)                                       # not the check: changed
+        got = self.answer("PowerShell", "stuntkey doctor; Get-ChildItem Env:")
+        self.assertEqual(got["permissionDecision"], "deny")                           # and an env dump is refused
+
+    def test_the_change_can_be_turned_off(self):
+        self.setting({"clean_env": {"powershell": False}})
+        self.assertIsNone(self.answer("PowerShell", "Get-ChildItem"))
+        self.assertEqual(self.answer("PowerShell", "stuntkey doctor")["updatedInput"]["command"],
+                         cleanenv.CHECK_MARK + "stuntkey doctor")                    # the check still works
+        self.session()
+        self.assertIn("export GH_TOKEN=''", self.file())                          # Bash: as before
+        for value in ("no", 0, None, "false"):                                    # only a real false
+            self.setting({"clean_env": {"powershell": value}})
+            self.assertTrue(cleanenv.powershell_change(self.home), value)
+            self.assertIsNotNone(cleanenv.setting(self.home), value)
+
     def test_nothing_to_remove_is_no_change(self):
         for name in GONE:
             os.environ.pop(name)
@@ -679,6 +704,8 @@ class ConfigCheck(Base):
             self.assertTrue(got, bad)
             self.assertIn("clean_env", got[0][1])
         self.assertIn("stays off", self.problems({"clean_env": {"enabled": False}})[0][1])
+        self.assertEqual(self.problems({"clean_env": {"powershell": False, "keep": ["GH_TOKEN"]}}), [])
+        self.assertIn("powershell must be true or false", self.problems({"clean_env": {"powershell": "no"}})[0][1])
 
     def test_the_cli_says_it(self):
         self.setting({"clean_env": "yes"})
@@ -735,7 +762,35 @@ class Doctor(Base):
         detail, fix, gap = self.rows(windows=False, entry=lambda: False)["clean_env"]
         self.assertTrue(gap)
         self.assertIn("not in Claude Code's settings", detail)
-        self.assertIn("stuntkey hook install", fix)
+        self.assertIn("stuntkey fix", fix)
+
+    def test_run_with_the_powershell_tool_it_says_whether_the_change_is_needed(self):
+        self.setting({"clean_env": True})
+        os.environ.update({"CLAUDE_CODE_CHILD_SESSION": "1", cleanenv.CHECK_ENV: "powershell"})
+        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
+        self.assertIn("this PowerShell command started with GH_TOKEN and OPENAI_API_KEY set", detail)
+        self.assertIn("is still needed", detail)
+        self.assertFalse(gap)
+        for name in GONE:
+            os.environ[name] = ""                     # what PowerShell gets when Claude Code copies the file
+        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
+        self.assertIn("only adds approval prompts", detail)
+        self.assertIn('{"clean_env": {"powershell": false}}', fix)
+        self.setting({"clean_env": {"powershell": False}})
+        os.environ["GH_TOKEN"] = FAKE_GH
+        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
+        self.assertTrue(gap)
+        self.assertIn("the change to PowerShell commands is off, so they keep the keys", detail)
+        self.assertIn('Take out "powershell": false.', fix)
+        self.assertNotIn(FAKE_GH, detail + fix)
+
+    def test_a_new_session_is_said_once(self):
+        self.setting({"clean_env": True})
+        os.environ["CLAUDE_CODE_CHILD_SESSION"] = "1"
+        _detail, fix, _gap = self.rows(windows=False, entry=lambda: False)["clean_env"]
+        self.assertEqual(fix, "Run `stuntkey fix`. Then start a new session.")
+        _detail, fix, _gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertEqual(fix, "Start a new session.")
 
     def test_run_by_claude_code_it_looks_at_its_own_environment(self):
         self.setting({"clean_env": True})
