@@ -2712,10 +2712,20 @@ def _clean_env_answer(payload) -> str:
     ~/.stuntkey/hook.json turns clean_env on and the environment holds a key; then the same call
     with the key variables removed first (cleanenv.rewrite), and no permission decision. Bash
     calls are never changed: their key variables are emptied when the session starts
-    (_clean_env_session). A problem here leaves the call as it was: this is an extra layer, and
-    it must not stop work."""
-    if not isinstance(payload, dict) or payload.get("tool_name") != "PowerShell":
+    (_clean_env_session); a Bash call only carries, once per session, a message for the person
+    when that did not happen (cleanenv.bash_notice). A problem here leaves the call as it was:
+    this is an extra layer, and it must not stop work."""
+    if not isinstance(payload, dict) or payload.get("tool_name") not in ("Bash", "PowerShell"):
         return ""
+    if payload.get("tool_name") == "Bash":
+        # never changed; when clean_env is on but its session step did not run for this
+        # session, the person is told once (a message shown to them, not a decision)
+        try:
+            from . import cleanenv
+            notice = cleanenv.bash_notice(payload, entry=session_entry_installed)
+        except Exception:                       # noqa: BLE001
+            return ""
+        return json.dumps({"systemMessage": notice}) + "\n" if notice else ""
     try:
         from . import cleanenv
         answer = cleanenv.rewrite(payload, value_test=_stored_value_test)
@@ -3343,6 +3353,16 @@ def project_settings_path(cwd: str | None = None) -> str:
     return os.path.join(cwd or os.getcwd(), ".claude", "settings.json")
 
 
+def local_settings_path(cwd: str | None = None) -> str:
+    return os.path.join(cwd or os.getcwd(), ".claude", "settings.local.json")
+
+
+def claude_settings_paths(cwd: str | None = None) -> list:
+    """The settings files of yours that Claude Code reads here: your own, this folder's, and this
+    folder's local one (`hook install --settings .claude/settings.local.json` writes there)."""
+    return list(dict.fromkeys((user_settings_path(), project_settings_path(cwd), local_settings_path(cwd))))
+
+
 def _in_current_folder(path: str) -> bool:
     """Is `path` a file of the folder we are running in? Compared as the
     folders themselves, not as text: the same folder has more than one
@@ -3616,25 +3636,33 @@ def _is_our_own_group(group) -> bool:
     return bool(inner) and all(is_ours(h) for h in inner)
 
 
-def merge_install(data: dict, handler: dict | str) -> str:
+def merge_install(data: dict, handler: dict | str, session: bool | None = None) -> str:
     """Put our hook into `data` in place without touching anyone else's.
     It always lives in a matcher group of its own. A group that holds other
     people's handlers is never edited, except that OUR handler is taken out
-    of it (an older install may have put it there). Returns "added",
-    "updated" or "unchanged"."""
+    of it (an older install may have put it there). `session`: also the
+    SessionStart step, which only clean_env needs (it costs a start of the hook
+    at every session start); None: when clean_env is on. When it is not wanted,
+    our SessionStart handler is taken out. Returns "added", "updated" or
+    "unchanged"."""
     if isinstance(handler, str):                    # a bare command string
         handler = dict(hook_handler(shell_form=True), command=handler)
+    if session is None:
+        session = _clean_env_on()
     _pretool_list(data, create=False)               # check every shape first
     _pretool_list(data, create=False, event="PostToolUse")
     _pretool_list(data, create=False, event=SESSION_EVENT)
     pre = _merge_group(_pretool_list(data, create=True), hook_entry(handler))
     post = _merge_group(_pretool_list(data, create=True, event="PostToolUse"),
                         post_entry(handler))
-    session = _merge_group(_pretool_list(data, create=True, event=SESSION_EVENT),
-                           session_entry(handler))
+    if session:
+        step = _merge_group(_pretool_list(data, create=True, event=SESSION_EVENT),
+                            session_entry(handler))
+    else:
+        step = "updated" if _uninstall_event(data, SESSION_EVENT) else "unchanged"
     if pre == "added":
         return "added"
-    return "unchanged" if pre == post == session == "unchanged" else "updated"
+    return "unchanged" if pre == post == step == "unchanged" else "updated"
 
 
 def _merge_group(groups: list, desired: dict) -> str:
@@ -3826,10 +3854,11 @@ def cmd_hook(args, out=None, err=None, run=None) -> int:
                       "Task and Agent results are not changed afterwards, so those are checked "
                       "before the call. If the output check itself fails or runs out of time, "
                       "the output is shown as it is (Claude Code's rule for this kind of hook), "
-                      "and `stuntkey doctor` can show the failures.\n"
-                      "  It also runs once when a session starts. That does something only if you "
-                      "turned clean_env on in ~/.stuntkey/hook.json: it then empties the variables "
-                      "that hold keys for the session's Bash commands.\n")
+                      "and `stuntkey doctor` can show the failures.\n")
+            if _clean_env_on():
+                out.write("  clean_env is on (~/.stuntkey/hook.json), so it also runs when a session "
+                          "starts and empties the variables that hold keys for that session's Bash "
+                          "commands.\n")
             out.write(_offer_agent_rules(args, out))
             if handler.get("onFailure") == "block":
                 out.write("  If the hook itself breaks or times out, the call is blocked "
@@ -3977,9 +4006,9 @@ def _describe(handler: dict) -> str:
 
 
 def is_installed() -> bool:
-    """Is our hook in the user's settings or in this folder's? Read only;
+    """Is our hook in one of the settings files Claude Code reads here? Read only;
     an unreadable file counts as not installed."""
-    for path in (user_settings_path(), project_settings_path()):
+    for path in claude_settings_paths():
         try:
             groups = _pretool_list(load_settings(path), create=False) or []
         except SettingsError:
@@ -3990,9 +4019,10 @@ def is_installed() -> bool:
 
 
 def session_entry_installed() -> bool:
-    """Is our SessionStart step (clean_env's part for Bash) in the user's settings or in this
-    folder's? Read only; an unreadable file counts as not having it."""
-    for path in (user_settings_path(), project_settings_path()):
+    """Is our SessionStart step (clean_env's part for Bash) in one of the settings files Claude
+    Code reads here (the same ones `hook status` reads)? Read only; an unreadable file counts as
+    not having it."""
+    for path in claude_settings_paths():
         try:
             groups = _pretool_list(load_settings(path), create=False, event=SESSION_EVENT) or []
         except SettingsError:
@@ -4011,8 +4041,10 @@ def _clean_env_on() -> bool:
 
 
 def _status(args, out, run) -> int:
+    # (the local settings file only when there is one, so the usual answer stays two lines)
     paths = ([args.settings] if getattr(args, "settings", None)
-             else [user_settings_path(), project_settings_path()])
+             else [p for p in claude_settings_paths()
+                   if p != local_settings_path() or os.path.exists(p)])
     expected = hook_handler()
     tested: bool | None = None
     installed = False
@@ -4046,10 +4078,14 @@ def _status(args, out, run) -> int:
         if group.get("matcher") != MATCHER:
             notes.append("OUTDATED: it does not watch every tool this version does "
                          "(MCP tools among them; run `stuntkey hook install` to update it)")
-        if (not list(_our_handlers(_pretool_list(data, create=False, event=SESSION_EVENT) or []))
-                and _clean_env_on()):
+        has_step = bool(list(_our_handlers(_pretool_list(data, create=False, event=SESSION_EVENT) or [])))
+        clean_on = _clean_env_on()
+        if clean_on and not has_step:
             notes.append("clean_env is on, but its session-start step is not here, so Bash commands "
-                         "keep the keys (`stuntkey hook install` adds it; it takes effect at the next session)")
+                         "keep the keys: run `stuntkey fix`, then start a new session")
+        elif has_step and not clean_on:
+            notes.append("it runs a step at every session start that only clean_env needs, and "
+                         "clean_env is off (`stuntkey fix` takes it out)")
         if handler.get("onFailure") != "block":
             notes.append("it fails open: if the hook breaks, calls go through "
                          "(`stuntkey hook install` makes it block)")

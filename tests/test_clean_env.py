@@ -74,8 +74,15 @@ class Base(unittest.TestCase):
             self.assertNotIn(fake, out)                   # names only, never a value
         return json.loads(out)["hookSpecificOutput"] if out else None
 
+    def told(self, said):
+        """(for Claude's context, for the person) in a SessionStart answer."""
+        if not said:
+            return "", ""
+        got = json.loads(said)
+        return got.get("hookSpecificOutput", {}).get("additionalContext", ""), got.get("systemMessage", "")
+
     def session(self, **extra):
-        """(what goes to Claude's context, stderr) for one session start."""
+        """(the hook's answer, stderr) for one session start."""
         payload = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "s1",
                    "cwd": self.work, **extra}
         err = io.StringIO()
@@ -149,9 +156,11 @@ class Session(Base):
         lines = [ln for ln in self.file().split("\n") if ln.startswith("export ")]
         self.assertEqual(lines, [f"export {n}=''" for n in GONE])
         self.assertIn(cleanenv.ENV_HEADER, self.file())
-        self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY empty", said)        # for Claude's context
-        self.assertIn("stuntkey run", said)
-        self.assertNotIn("hookSpecificOutput", said)          # plain text: added to Claude's context
+        context, person = self.told(said)
+        self.assertEqual(json.loads(said)["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY empty", context)        # for Claude's context
+        self.assertIn("stuntkey run", context)
+        self.assertEqual(person, "")                          # nothing went wrong: nothing to show
         last = cleanenv.last_session(self.home)
         self.assertEqual((last["env_file"], last["found"], last["written"], last["problem"]), (True, 3, True, ""))
 
@@ -235,7 +244,9 @@ class Session(Base):
     def test_no_env_file_is_said(self):
         os.environ.pop("CLAUDE_ENV_FILE")
         said, err = self.session()
-        self.assertEqual(said, "")
+        context, person = self.told(said)
+        self.assertEqual(context, "")
+        self.assertIn("gave this session-start step no CLAUDE_ENV_FILE", person)     # shown to the person
         self.assertIn("gave this session-start step no CLAUDE_ENV_FILE", err)
         last = cleanenv.last_session(self.home)
         self.assertEqual((last["env_file"], last["found"], last["written"]), (False, 3, False))
@@ -243,7 +254,9 @@ class Session(Base):
     def test_a_file_that_cannot_be_written_is_said(self):
         os.environ["CLAUDE_ENV_FILE"] = os.path.join(self.home, "session-env")     # a folder
         said, err = self.session()
-        self.assertEqual(said, "")
+        context, person = self.told(said)
+        self.assertEqual(context, "")
+        self.assertIn("could not add to CLAUDE_ENV_FILE", person)
         self.assertIn("could not add to CLAUDE_ENV_FILE", err)
         self.assertTrue(cleanenv.last_session(self.home)["problem"])
 
@@ -266,6 +279,7 @@ class Session(Base):
         self.assertEqual(lines, [f"export {n}=''" for n in GONE])
         for line in self.file().split("\n"):
             self.assertRegex(line, PLAIN)
+        self.assertIn("MY-API-TOKEN", self.told(said)[1])            # shown to the person, names only
         self.assertIn("MY-API-TOKEN", err)                          # named, so the person knows it stays
         self.assertIn("a.b_TOKEN", err)
         self.assertIn("clean_env can remove", err)
@@ -283,6 +297,33 @@ class Session(Base):
         _said, err = self.session()
         self.assertNotIn("\x1b", err)
         self.assertIn("BAD?[2J-NAME_TOKEN", err)
+
+    def bash(self, session_id="s1", command="npm test"):
+        status, out = hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                             "session_id": session_id, "cwd": self.work,
+                                             "tool_input": {"command": command}}))
+        self.assertEqual(status, 0)
+        return out
+
+    def test_a_session_without_the_step_is_told_once(self):
+        with mock.patch.object(hook, "session_entry_installed", return_value=False):
+            first = json.loads(self.bash())
+            self.assertEqual(first, {"systemMessage": cleanenv.MISSING_STEP})     # a message, never a decision
+            self.assertIn("stuntkey fix", first["systemMessage"])
+            self.assertEqual(self.bash(), "")                                    # once per session
+            self.assertEqual(self.bash(command="git status"), "")
+        with mock.patch.object(hook, "session_entry_installed", return_value=True):
+            self.assertEqual(json.loads(self.bash("s2")), {"systemMessage": cleanenv.LATE_STEP})
+        self.session(session_id="s3")
+        self.assertEqual(self.bash("s3"), "")                           # the step ran for that session
+        self.assertEqual(hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                "cwd": self.work, "tool_input": {"command": "ls"}})), (0, ""))
+
+    def test_off_a_bash_call_reads_and_writes_nothing_more(self):
+        self.setting({"clean_env": False})
+        with mock.patch.object(hook, "session_entry_installed", side_effect=AssertionError("read")):
+            self.assertEqual(self.bash(), "")
+        self.assertFalse(os.path.exists(cleanenv.status_path(self.home)))
 
     def test_it_is_quick(self):
         for i in range(300):
@@ -508,20 +549,34 @@ class Install(Base):
 
     def test_added_once_with_no_matcher_and_no_on_failure(self):
         data = {}
-        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "added")
+        self.assertEqual(hook.merge_install(data, hook.hook_handler(), session=True), "added")
         groups = data["hooks"]["SessionStart"]
         self.assertEqual(len(groups), 1)
         self.assertNotIn("matcher", groups[0])                 # every start: new, resumed, cleared, compacted
         self.assertNotIn("onFailure", groups[0]["hooks"][0])
         self.assertEqual(groups[0]["hooks"][0]["statusMessage"], hook.MARKER)
-        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "unchanged")
+        self.assertEqual(hook.merge_install(data, hook.hook_handler(), session=True), "unchanged")
         self.assertEqual(len(data["hooks"]["SessionStart"]), 1)
+
+    def test_only_when_clean_env_is_on(self):
+        data = {}
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "added")      # off: no step
+        self.assertNotIn("SessionStart", data["hooks"])
+        self.setting({"clean_env": True})
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "updated")
+        self.assertEqual(len(self.mine(data, "SessionStart")), 1)
+        theirs = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+        data["hooks"]["SessionStart"].append(theirs)
+        self.setting({"clean_env": False})
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "updated")     # turned off: taken out
+        self.assertEqual(data["hooks"]["SessionStart"], [theirs])                      # theirs stays
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "unchanged")
 
     def test_other_session_hooks_are_left_alone(self):
         theirs = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
         shared = {"hooks": [{"type": "command", "command": "direnv export bash"}, hook.hook_handler()]}
         data = {"hooks": {"SessionStart": [json.loads(json.dumps(theirs)), shared]}}
-        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "added")
+        self.assertEqual(hook.merge_install(data, hook.hook_handler(), session=True), "added")
         groups = data["hooks"]["SessionStart"]
         self.assertEqual(groups[0], theirs)
         self.assertEqual(groups[1], {"hooks": [{"type": "command", "command": "direnv export bash"}]})
@@ -533,12 +588,14 @@ class Install(Base):
     def test_an_old_install_gets_it_on_update(self):
         data = {"hooks": {"PreToolUse": [hook.hook_entry()],
                           "PostToolUse": [hook.post_entry(hook.hook_handler())]}}
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "unchanged")    # off: nothing to add
+        self.setting({"clean_env": True})
         self.assertEqual(hook.merge_install(data, hook.hook_handler()), "updated")
         self.assertEqual(len(self.mine(data, "SessionStart")), 1)
 
     def test_uninstall_takes_it_out(self):
         data = {"theme": "dark"}
-        hook.merge_install(data, hook.hook_handler())
+        hook.merge_install(data, hook.hook_handler(), session=True)
         self.assertEqual(hook.merge_uninstall(data), 3)
         self.assertEqual(data, {"theme": "dark"})
 
@@ -556,6 +613,50 @@ class Install(Base):
         with mock.patch.object(hook, "self_test", lambda handler, run=None: True):   # (no program run here)
             items[0].fixer()
         self.assertEqual([i.level for i in fixcmd._hook_items(path, "user", True)], [fixcmd.GREEN])
+        # turned off again: the step is not needed, and fix takes it out
+        self.setting({"clean_env": False})
+        items = fixcmd._hook_items(path, "user", True)
+        self.assertEqual(items[0].level, fixcmd.YELLOW)
+        self.assertIn("only clean_env needs", items[0].text)
+        with mock.patch.object(hook, "self_test", lambda handler, run=None: True):
+            items[0].fixer()
+        self.assertEqual([i.level for i in fixcmd._hook_items(path, "user", True)], [fixcmd.GREEN])
+
+    def test_hook_status_and_doctor_read_the_local_settings_too(self):
+        old = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, old)
+        local = hook.local_settings_path()
+        os.makedirs(os.path.dirname(local))
+        data = {}
+        hook.merge_install(data, hook.hook_handler(), session=True)
+        with open(local, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.assertIn(local, hook.claude_settings_paths())
+        self.assertTrue(hook.session_entry_installed())
+        self.assertTrue(hook.is_installed())
+        self.setting({"clean_env": True})
+        detail, _fix, _gap = {n: (d, f, g) for n, d, f, g in cleanenv.doctor_rows(
+            self.home, entry=hook.session_entry_installed, windows=False)}["clean_env"]
+        self.assertNotIn("not in Claude Code's settings", detail)
+        out = io.StringIO()
+        with mock.patch.object(hook, "self_test", lambda handler, run=None: True):
+            hook._status(mock.Mock(settings=None), out, None)
+        self.assertIn("settings.local.json: installed", out.getvalue())
+        self.assertNotIn("stuntkey fix", out.getvalue())
+
+    def test_hook_status_tells_to_run_fix(self):
+        self.setting({"clean_env": True})
+        path = hook.user_settings_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = {}
+        hook.merge_install(data, hook.hook_handler(), session=False)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        out = io.StringIO()
+        with mock.patch.object(hook, "self_test", lambda handler, run=None: True):
+            hook._status(mock.Mock(settings=path), out, None)
+        self.assertIn("run `stuntkey fix`, then start a new session", out.getvalue())
 
     def test_a_session_start_payload_was_already_quiet(self):
         # with clean_env off the answer is what it was before 0.9.12: nothing

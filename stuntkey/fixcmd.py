@@ -157,9 +157,13 @@ def _hook_items(path: str, label: str, required: bool) -> list:
         notes.append("if it breaks, Claude's action goes through instead of being stopped")
     if hook.is_legacy(handler):
         notes.append("it is the old oathkey version")
-    if not list(hook._our_handlers(session_groups)) and hook._clean_env_on():
+    has_step = bool(list(hook._our_handlers(session_groups)))
+    clean_on = hook._clean_env_on()
+    if clean_on and not has_step:
         notes.append("clean_env is on, but the step that empties the key variables when a session "
-                     "starts is missing, so Bash commands keep the keys")
+                     "starts is missing, so Bash commands keep the keys (after the fix, start a new session)")
+    elif has_step and not clean_on:
+        notes.append("it runs a step at every session start that only clean_env needs, and clean_env is off")
     if notes:
         out.append(Item(
             f"hook:{label}", YELLOW,

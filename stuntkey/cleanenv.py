@@ -268,15 +268,27 @@ def status_path(home: str | None = None) -> str:
     return os.path.join(home or os.path.expanduser("~"), ".stuntkey", STATUS_FILE)
 
 
-def _record(home, **facts) -> None:
-    """What this session start did, for `stuntkey doctor`: counts and yes/no only. Never raises."""
+SESSIONS_KEPT = 32       # session ids remembered in the status file (each started, or warned once)
+
+
+def _status_data(home: str | None = None) -> dict:
+    try:
+        with open(status_path(home), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_status(home, data: dict) -> None:
+    """Never raises: what is written is for `stuntkey doctor` and for one warning, not for protection."""
     path = status_path(home)
     tmp = None
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".ce-", suffix=".tmp", dir=os.path.dirname(path))
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"v": 1, "when": int(time.time()), **facts}, f)
+            json.dump(data, f)
         os.replace(tmp, path)
         tmp = None
     except Exception:                          # noqa: BLE001  best effort: never in the way
@@ -287,19 +299,71 @@ def _record(home, **facts) -> None:
                 os.unlink(tmp)
 
 
+def _recent(values, new: str) -> list:
+    out = [v for v in values if isinstance(v, str) and v != new] + [new]
+    return out[-SESSIONS_KEPT:]
+
+
+def _record(home, session_id: str = "", **facts) -> None:
+    """What this session start did, for `stuntkey doctor`: counts and yes/no only, and the session's
+    id (Claude Code's, not a secret), so a Bash call can tell whether its session had this step."""
+    old = _status_data(home)
+    started = old.get("started") if isinstance(old.get("started"), list) else []
+    warned = old.get("warned") if isinstance(old.get("warned"), list) else []
+    if isinstance(session_id, str) and session_id:
+        started = _recent(started, session_id[:200])
+    _write_status(home, {"v": 1, "when": int(time.time()), **facts, "started": started, "warned": warned})
+
+
 def last_session(home: str | None = None) -> dict | None:
     """What the last session start recorded, or None."""
-    try:
-        with open(status_path(home), encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) and isinstance(data.get("when"), int) else None
+    data = _status_data(home)
+    return data if isinstance(data.get("when"), int) else None
+
+
+MISSING_STEP = ("stuntkey: clean_env is on, but its step that runs when a session starts is not set up, so "
+                "the Bash commands in this session still get your keys. Run `stuntkey fix`, then start a "
+                "new session.")
+LATE_STEP = ("stuntkey: clean_env is on, but it did not run when this session started (it was turned on "
+             "later, or an older session was resumed), so the Bash commands in this session still get "
+             "your keys. Start a new session.")
+
+
+def bash_notice(payload, home: str | None = None, entry=None) -> str:
+    """For a Bash call while clean_env is on: once per session, the words that tell the person that
+    this session's Bash commands still get the keys, because the session step did not run for it;
+    else "". Off, or no session id: "" without reading more than hook.json. `entry()`: is the
+    session step in Claude Code's settings (the hook knows; passed in, as for doctor_rows)."""
+    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
+        return ""
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not sid or setting(home) is None:
+        return ""
+    sid = sid[:200]
+    data = _status_data(home)
+    started = data.get("started") if isinstance(data.get("started"), list) else []
+    warned = data.get("warned") if isinstance(data.get("warned"), list) else []
+    if sid in started or sid in warned:
+        return ""
+    _write_status(home, {**data, "warned": _recent(warned, sid)})
+    return MISSING_STEP if entry is not None and not entry() else LATE_STEP
+
+
+def _session_answer(context: str = "", tell=()) -> str:
+    """A SessionStart answer: `context` for Claude, `tell` (lines) shown to the person."""
+    out: dict = {}
+    if tell:
+        out["systemMessage"] = " ".join(tell)
+    if context:
+        out["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": context}
+    return json.dumps(out) + "\n" if out else ""
 
 
 def session_start(payload, environ=None, home: str | None = None, value_test=None, err=None) -> str:
-    """SessionStart: the text for Claude's context, or "". When clean_env is on, the names of
-    the key variables go into the file Claude Code gives in CLAUDE_ENV_FILE (append_env_file).
+    """SessionStart: the hook's answer (JSON), or "". When clean_env is on, the names of the key
+    variables go into the file Claude Code gives in CLAUDE_ENV_FILE (append_env_file); Claude is
+    told which (additionalContext), and the person is told what went wrong, if anything
+    (systemMessage: stderr of a hook that exits 0 is only in the debug log).
     Off: back at once, nothing read past hook.json, nothing written, nothing said.
     `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
@@ -311,27 +375,32 @@ def session_start(payload, environ=None, home: str | None = None, value_test=Non
     err = sys.stderr if err is None else err
     found = plan(_environ(environ), value_test(SESSION_SECONDS) if value_test else None, keep)
     _say(err, found)
+    tell = notes(found)
+    sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
     target = env.get("CLAUDE_ENV_FILE") or ""
     facts = {"env_file": bool(target), "found": len(found.names), "written": False, "problem": ""}
     if not target:
-        _record(home, **facts)
+        _record(home, sid, **facts)
         if found.names:
-            err.write("stuntkey: clean_env is on, but Claude Code gave this session-start step no "
-                      "CLAUDE_ENV_FILE, so this session's Bash commands start with the key variables. "
-                      "`stuntkey doctor` says more.\n")
-        return ""
+            line = ("stuntkey: clean_env is on, but Claude Code gave this session-start step no "
+                    "CLAUDE_ENV_FILE, so this session's Bash commands start with the key variables. "
+                    "`stuntkey doctor` says more.")
+            err.write(line + "\n")
+            tell.append(line)
+        return _session_answer(tell=tell)
     if not found.names:
-        _record(home, **facts)
-        return ""
+        _record(home, sid, **facts)
+        return _session_answer(tell=tell)
     try:
         append_env_file(target, found.names)
     except OSError as exc:
-        _record(home, **{**facts, "problem": type(exc).__name__})
-        err.write(f"stuntkey: could not add to CLAUDE_ENV_FILE ({type(exc).__name__}), so this session's "
-                  "Bash commands start with the key variables.\n")
-        return ""
-    _record(home, **{**facts, "written": True})
-    return _note(SESSION_NOTE, found.names) + "\n"
+        _record(home, sid, **{**facts, "problem": type(exc).__name__})
+        line = (f"stuntkey: could not add to CLAUDE_ENV_FILE ({type(exc).__name__}), so this session's "
+                "Bash commands start with the key variables.")
+        err.write(line + "\n")
+        return _session_answer(tell=tell + [line])
+    _record(home, sid, **{**facts, "written": True})
+    return _session_answer(_note(SESSION_NOTE, found.names), tell)
 
 
 # ---- PowerShell: the call is changed, because PowerShell never runs CLAUDE_ENV_FILE -----------

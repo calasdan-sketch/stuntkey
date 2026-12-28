@@ -432,9 +432,12 @@ hook to start the agent's Bash and PowerShell commands without them:
 {"clean_env": true}
 ```
 
-It takes effect at the next session you start. Only Claude Code's commands are cleaned this way. If you set
-up the hook before version 0.9.12, run `stuntkey hook install` once more so it also runs
-when a session starts (`stuntkey doctor` tells you if that step is missing).
+Then run `stuntkey fix` once: it adds the step that runs when a session starts (setup, fix
+and `hook install` add it only while clean_env is on, so it costs nothing when it is off). It
+takes effect at the next session you start. If a session starts without that step, the first
+Bash command of the session shows a warning that tells you to run `stuntkey fix`, and
+`stuntkey doctor` and `stuntkey hook status` say so too. Only Claude Code's commands are
+cleaned this way.
 
 - **Bash commands are not changed.** When a session starts, the hook adds a line
   `export NAME=''` for each variable that holds a key to the file Claude Code names in
