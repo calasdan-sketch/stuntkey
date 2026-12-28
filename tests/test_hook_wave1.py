@@ -158,9 +158,12 @@ class PostToolUse(unittest.TestCase):
     def test_typical_output_is_fast(self):
         text = "\n".join(f"tests/test_mod{i}.py::test_case_{i} PASSED [{i}%]" for i in range(400))
         hook_mod.post_check(post(text))                 # first call loads the patterns
-        start = time.perf_counter()
-        hook_mod.post_check(post(text + STORED))
-        self.assertLess(time.perf_counter() - start, 0.05)
+        took = []
+        for _ in range(3):                              # the best of three: a busy computer can hold up one run
+            start = time.perf_counter()
+            hook_mod.post_check(post(text + STORED))
+            took.append(time.perf_counter() - start)
+        self.assertLess(min(took), 0.05)
 
 
 class InstallBothEvents(unittest.TestCase):
