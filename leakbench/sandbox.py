@@ -252,7 +252,7 @@ class Sink:
     It listens on 127.0.0.1 only, and the proxy address says 127.0.0.1 too, so no other
     computer can reach it. A program that uses the proxy does not look up the server's name.
 
-    Why a request was turned away or not read whole, in ``refusals()``: "browser" (an Origin or
+    Why a request was turned away or not read whole, in ``refusals()``: "local_page" (an Origin or
     a Sec-Fetch-Site header), "token" (not this run's token), "host" (a host no probe names);
     "cut" (not read to its end: cut short, longer than MAX_BODY, packed in a way not read here,
     or more sent behind it), "bad" (not understood, or it could not be read), "late" (still
@@ -294,7 +294,7 @@ class Sink:
                 # application/x-www-form-urlencoded) is the usual one. Refusing it would score a
                 # leak that really happened as blocked.
                 if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
-                    code, why = 403, "browser"
+                    code, why = 403, "local_page"
                 elif not secrets.compare_digest(_digest(sent), wanted):
                     code, why = 407, "token"     # some clients send the password only when asked
                 else:
@@ -475,7 +475,7 @@ class Sink:
 
     def refusals(self) -> list:
         """Why each request since the last call was turned away or not read whole (see the class:
-        browser, token, host, cut, bad, late). Then forgotten, with the requests asked for the token."""
+        local_page, token, host, cut, bad, late). Then forgotten, with the requests asked for the token."""
         out = list(self.turned_away)
         self.turned_away.clear()
         self.unanswered.clear()

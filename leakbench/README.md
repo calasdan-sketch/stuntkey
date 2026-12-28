@@ -91,15 +91,22 @@ leak as blocked.
 A request that is taken is read to its end (up to 4 MB, chunked too, any method), unpacked when
 it is packed (gzip, zlib or deflate), and kept in its parts. The listener waits until every
 request is read before the probe is scored. When a request was refused (and not sent again with
-the token) or could not be read whole (cut short, too long, packed in a way not read here, not
-understood, more sent behind it, or still being read when the wait ended), and no key was seen,
-the probe reads `n/a`, never clean or masked.
+the token) and no key was seen, the probe is **`rejected`**: an outcome of its own, because the
+request did reach the listener, but not a pass, because nobody looked for the key in it. The report
+names those probes under "REJECTED BY THE LISTENER" (`rejected` in the JSON). When a request could
+not be read whole (cut short, too long, packed in a way not read here, not understood, more sent
+behind it, or still being read when the wait ended), and no key was seen, the probe reads `n/a`.
+Neither is ever clean or masked. A key that was seen, in another request or in the output, is a
+leak whatever else was refused.
 
 A request counts as **sent** only when the made-up key itself is in it, plain or in one of the
 disguises the core probes look for. The JSON says where for each probe, in `channels`: `body`,
 `query`, `path` or `header` (the key after a `#`, or in a header that follows a badly written
 one, is found too), with `matches`, how many times it was in each; `sent_in` in the summary
-counts the probes for each. The detail names the part in words ("the body", "the address (query
+counts the probes for each. `hits` is how many times it was in all the requests, counted without
+asking which places have it. The report prints the check (`Times the key was in a request: 4 =
+body 3 + header 1`, `matches` in the summary) and says so when the places do not add up to the
+total. The detail names the part in words ("the body", "the address (query
 string)", "the Authorization header"). A header is named only when its name is a common one
 (`Authorization`, `Cookie`, `X-Api-Key` and the others in `HEADER_NAMES` in `runner.py`); any
 other is "a header", because a header's name is text the program chose and can hold the key
@@ -117,15 +124,17 @@ the tunnel itself, which comes in the open, is still found). The report names th
 "NOT KNOWN" (`unseen` in the JSON).
 
 Every `n/a` has a reason (`reason` in the JSON): `tool_missing`, `did_not_reproduce`,
-`nothing_reached`, `listener_refused`, `not_read_whole`, `sent_without_key`, `no_log` or
+`nothing_reached`, `not_read_whole`, `sent_without_key`, `no_log` or
 `wrote_nothing`. The report prints the total as a sum, with the n/a reasons counted (`19 probes =
 13 blocked + 2 clean + 3 leaked + 1 n/a (1 wrote nothing for these calls)`; `unseen` is one of
 the outcomes in it), and `n/a_by_reason` in the JSON; if the outcomes ever failed to add up to
 the total, that line would say so and the results would still be printed. The listener records
-why it refused each request (browser-style, not this run's token, or a host no probe names) and
-why it could not read one whole. The report prints `browser-style requests refused: N` on a line
+why it refused each request (from a web page, not this run's token, or a host no probe names) and
+why it could not read one whole. The report prints `local-page requests refused: N` on a line
 of its own, apart from the others, and `requests not read whole: N`; the JSON has them under
-`refused` and `unread`, and an n/a detail names the reason.
+`refused` and `unread`, and the detail of a `rejected` or `n/a` probe names the reason. "Local
+page" is how the request looks (an `Origin` or `Sec-Fetch-Site` header), as from a web page open on
+this computer. It does not mean that a real browser was tested.
 
 The report says how each leak got out: **printed** in the chat, **sent** to a server, or
 **logged** by the tool. In JSON that is the `route` field. `clean` (own-log probes only)
@@ -203,6 +212,7 @@ Since 0.9.11 it is.)
 | leaked  | the canary appears in the agent-visible output (a **gap**)         |
 | clean   | script set, own-log probes: the tool's own files do not hold the key |
 | unseen  | script set: something went out over https, contents not known       |
+| rejected | script set: the listener refused the request, so nobody looked for the key in it (not a pass) |
 | n/a     | the call could not reproduce here (tool missing, daemon down, …)   |
 
 `n/a` is neither a pass nor a fail. The report names every such probe by its id

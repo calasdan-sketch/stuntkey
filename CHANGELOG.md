@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.13 - 2026-12-28
+
+From a public comment on the launch post. Only the benchmark (`leakbench`) and its report changed: the hook, the scan and the rest of stuntkey are as in 0.9.12. The full suite ran on Linux with Python 3.13 (4,359 tests).
+
+**leakbench**
+- A probe whose request reached the listener and was refused now has an outcome of its own, `rejected`, with its own count and a line that names the probes. It was one of the `n/a` reasons (`listener_refused`, now gone). It is not a pass, and a key seen anywhere else is still a leak.
+- The report says how many times the key was in the requests, as a sum that is checked: `Times the key was in a request: 4 = body 3 + header 1`. The total (`hits` for each probe in the JSON, `matches` in the summary) is counted without asking which places have the key, so a place that was missed or counted twice shows as an error line. Nothing is hidden when it does not add up.
+- "browser-style requests refused" is now "local-page requests refused" (`local_page` under `refused` in the JSON, was `browser`): the check looks at the headers a web page's request has, and no real browser was tested.
+
 ## 0.9.12 - 2026-12-28
 
 Gaps named in a public comment on the launch post, checked and closed where they can be. Built and tested on Linux with Python 3.13. The third review's changes were made on Windows 11 with Python 3.12, where the full suite passes (4,151 tests, 153 skipped, 2 expected failures, run 2026-12-22). The three fixes of 2026-12-24 (chat files, `doctor` on Windows, the listener's token) were run in full on Linux with Python 3.13 (4,183 tests) and 3.14 (4,184 tests), and passed the project's automated runs on Linux, Windows and macOS. macOS was tested only by those runs. They and the wider search for a project's keys were also run in full on Windows 11 with Python 3.11 (4,043 passed; one older test, `test_last_duplicate_wins`, fails there when it is the first in its process to use the store, and did before these changes). The changes of 2026-12-26 (the start of a cut-off key, the numbers in the `scan --transcripts` report, the listener's `Origin` rule and `clean_env`) were run in full on Linux with Python 3.13 (4,240 tests, 28 skipped, 2 expected failures), and later passed the project's automated runs on Windows and macOS too. The fixes of 2026-12-27 (from a review of those changes and a second comment on the launch post: `clean_env` for Bash through `CLAUDE_ENV_FILE`, the cut-off warning, the `scan --transcripts` counts and the listener) were run in full on Linux with Python 3.13 (4,358 tests, 27 skipped, 2 expected failures, after a second, a third and a fourth review of them, a third comment, and the listener's rework merged in), and passed the project's automated runs on Linux, Windows and macOS with Python 3.10, 3.12 and 3.14; the Windows runs are where the tests that run PowerShell itself ran. Not yet tried in a live Claude Code session.

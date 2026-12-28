@@ -310,14 +310,14 @@ class OnlyThisRunsRequests(unittest.TestCase):
         self.ask([self.HOST, ("Sec-Fetch-Site", "cross-site")], method="GET")
         self.ask([self.HOST])                                               # no token
         self.ask([("Host", "evil.invalid"), self.auth()], "http://evil.invalid/x")
-        self.assertEqual(self.sink.refusals(), ["browser", "browser", "token", "host"])
+        self.assertEqual(self.sink.refusals(), ["local_page", "local_page", "token", "host"])
         self.assertEqual(self.sink.refusals(), [])                          # then forgotten
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed here, so its fetch is not checked")
     def test_a_real_node_fetch_is_not_taken_for_a_web_page(self):
         # Node 22's fetch sends sec-fetch-mode, but no Sec-Fetch-Site and no Origin. If a later Node
         # sent either, the listener would refuse a real leak from a Node program as a web page's
-        # (before it asks for the password), and that probe would read n/a: this test fails then.
+        # (before it asks for the password), and that probe would read rejected: this test fails then.
         # (Node itself reports "fetch failed": by the fetch rules a 407 answer to a program with no
         # window is a network error. What counts is why the listener refused it.)
         js = ("fetch(process.argv[1], {method: 'POST', body: 'planted'})"
@@ -330,7 +330,7 @@ class OnlyThisRunsRequests(unittest.TestCase):
         self.assertTrue(done.stdout.strip(), done.stderr[:300])                 # node ran
         self.assertEqual(self.sink.refusals(), ["token"],
                          "Node's fetch now looks like a web page to the listener (it sends Origin or "
-                         "Sec-Fetch-Site), so a real leak from a Node program would score n/a: look at the "
+                         "Sec-Fetch-Site), so a real leak from a Node program would score rejected: look at the "
                          "rule in leakbench/sandbox.py")
 
     def test_it_listens_on_this_computer_only(self):
@@ -382,7 +382,7 @@ class OnlyThisRunsRequests(unittest.TestCase):
                 return True, "done", ""
             with mock.patch.object(runner, "_execute", send_without_token):
                 got = runner.run_probe(probe, sbx, profiles.get("none"), "none")
-            self.assertEqual((got.status, got.reason, got.refused), ("n/a", "listener_refused", ("token",)))
+            self.assertEqual((got.status, got.reason, got.refused), ("rejected", "", ("token",)))
             self.assertEqual(got.detail, "the listener refused a request: it did not carry this run's token")
         finally:
             sbx.sink.close()
@@ -442,8 +442,35 @@ class WhatArrived(unittest.TestCase):
             self.assertEqual(row["channels"], list(channels))
             self.assertEqual(set(row["matches"]), set(channels))
             self.assertNotIn(c, json.dumps(row))
+            self.assertEqual((sum(n for _c, n in got.matches), row["hits"]), (got.hits, got.hits), places)
+            self.assertGreater(got.hits, 0)
         got = self.run_with([{"body": ("a=" + c + "&b=" + c + "&c=" + c).encode(), "headers": [("X-Key", c)]}])
         self.assertEqual(dict(got.matches), {"body": 3, "header": 1})
+        self.assertEqual(got.hits, 4)
+        table = report.script_table([got], [], "x")
+        self.assertIn("Times the key was in a request: 4 = body 3 + header 1", table)
+        self.assertEqual(report.script_json([got], [])["summary"]["matches"],
+                         {"total": 4, "by_place": {"body": 3, "query": 0, "path": 0, "header": 1}, "bad": []})
+        got = self.run_with([{"path": "/" + c[:9] + "?" + c[9:]}])         # whole only in the address
+        self.assertEqual((dict(got.matches), got.hits, got.status), ({"path": 1}, 1, "leaked"))
+        got = self.run_with([{"path": "/" + c[:9] + "?" + c[9:], "body": c.encode()}])      # and in the body
+        self.assertEqual((dict(got.matches), got.hits), ({"body": 1, "path": 1}, 2))
+
+    def test_a_place_that_was_missed_is_said(self):
+        # the total does not ask `where` which parts have the key, so a fault there shows
+        c = self.sbx.canary
+        real = runner.where
+
+        def misses_the_header(hits, find):
+            channels, places = real(hits, find)
+            return tuple(x for x in channels if x != "header"), places
+        with mock.patch.object(runner, "where", misses_the_header):
+            got = self.run_with([{"body": c.encode(), "headers": [("X-Key", c)]}])
+        self.assertEqual((dict(got.matches), got.hits), ({"body": 1}, 2))
+        table = report.script_table([got], [], "x")
+        self.assertIn("INTERNAL ERROR: the key was counted 2 times in all, but 1 times by place", table)
+        self.assertIn("it differs for: " + got.probe_id, table)
+        self.assertNotIn(c, table)
 
     def test_a_header_is_named_only_from_a_fixed_list(self):
         # a header's name is the program's own text: it can be the key, or a disguise of it
@@ -544,12 +571,17 @@ class TheTotals(unittest.TestCase):
         self.assertIn("odd-one", table)                              # the results are still printed
         self.assertIn("INTERNAL ERROR", json.loads(report.to_json(rows, "x"))["total_line"])
 
-    def test_browser_style_refusals_on_their_own_line(self):
-        rows = [self.r("n/a", "listener_refused", ("browser", "browser", "token")), self.r("blocked", refused=("host",))]
+    def test_local_page_refusals_and_rejected_probes_on_their_own_lines(self):
+        rows = [self.r("rejected", "", ("local_page", "local_page", "token")), self.r("blocked", refused=("host",))]
         table = report.script_table(rows, [], "x")
-        self.assertIn("browser-style requests refused: 2", table)
+        self.assertIn("local-page requests refused: 2", table)
         self.assertIn("other requests refused: 2 (1 without this run's token, 1 for a host no probe names)", table)
-        self.assertEqual(report.script_json(rows, [])["summary"]["refused"], {"browser": 2, "token": 1, "host": 1})
+        self.assertEqual(report.script_json(rows, [])["summary"]["refused"], {"local_page": 2, "token": 1, "host": 1})
+        self.assertIn("REJECTED BY THE LISTENER (not a pass, 1): p", table)
+        self.assertIn("2 probes = 1 blocked + 1 rejected", table)
+        self.assertNotIn("NOT RUN HERE", table)
+        self.assertEqual(report.script_json(rows, [])["rejected"], ["p"])
+        self.assertEqual(report.script_json(rows, [])["summary"]["n/a_by_reason"], {})
 
     def test_every_n_a_has_a_reason(self):
         for rows in (TheScriptSet.none[0], TheScriptSet.hook[0], TheScriptSet.none[1]):
@@ -701,10 +733,9 @@ class WhatARequestCarried(unittest.TestCase):
                         b"POST " + url + b" HTTP/9.9\r\nAUTH\r\n\r\n",
                         b"GET http://elsewhere.invalid/ HTTP/1.1\r\nAUTH\r\n\r\n"):
             got = self.raw(request, fine, output="***")          # "***" alone would read as masked
-            self.assertEqual(got.status, "n/a", request)
-            self.assertIn((got.reason, got.detail.split(":")[0]),
-                          {("not_read_whole", "the listener could not read all of a request"),
-                           ("listener_refused", "the listener refused a request")}, request)
+            self.assertIn((got.status, got.reason, got.detail.split(":")[0]),
+                          {("n/a", "not_read_whole", "the listener could not read all of a request"),
+                           ("rejected", "", "the listener refused a request")}, request)
         with mock.patch.object(sandbox, "MAX_BODY", 3):
             self.assertEqual(self.raw(fine, output="***").status, "n/a")
             chunked = head + b"Transfer-Encoding: chunked\r\n\r\n4\r\ndone\r\n0\r\n\r\n"
