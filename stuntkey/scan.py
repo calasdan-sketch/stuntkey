@@ -1207,7 +1207,9 @@ class ScanResult:
     # the start of a stored key whose end was cut off: a warning, not a finding (scrub.KeyStarts).
     # [{"file", "line", "kinds", "note"}]; looked for only when `stuntkey scan` itself runs
     cut_short: list = dataclasses.field(default_factory=list)
-    cut_short_keys: dict | None = None      # {"looked_for", "not_in_keychain"} when it was looked for
+    # {"looked_for", "not_in_keychain", "not_checked", "not_finished"} when `stuntkey scan` ran it
+    cut_short_keys: dict | None = None
+    cut_short_unfinished: list = dataclasses.field(default_factory=list)   # files where it ran out of time
 
     @property
     def incomplete(self) -> bool:
@@ -1310,28 +1312,30 @@ def scan_path(target: str, catalog: dict, everything: bool = False, starts=None)
 CUT_SHORT_PER_FILE = 50            # lines listed for one file
 
 
-def cut_short_in(text: str, rel: str, starts, findings: list, budget: Budget) -> list:
-    """The warnings for one file's text: a line where a stored key starts but its end was cut
-    off. A line that already has a key finding is left to that finding. Never the characters."""
+def cut_short_in(text: str, rel: str, starts, findings: list, budget: Budget) -> tuple[list, bool]:
+    """(the warnings for one file's text, was it looked through to the end): a line where a
+    stored key starts but its end was cut off. A line that already has a key finding is left to
+    that finding. Never the characters. Out of time it is a warning not given, not a file left
+    unread: the scan of the file for keys is done by then, so the scan stays complete."""
     from . import scrub
     taken = {f.line for f in findings if f.file == rel}
     out = []
     try:
         hits = starts.lines(text, deadline=budget.deadline)
     except scrub.CheckTimeout:
-        budget.hit = True
-        return out
+        return out, False
     for number in sorted(hits):
         if number not in taken and len(out) < CUT_SHORT_PER_FILE:
             out.append({"file": rel, "line": number, "kinds": scrub.cut_labels(hits[number]),
                         "note": scrub.CUT_PLAIN_ONLY})
-    return out
+    return out, True
 
 
 def _scan_files(files, reader, root, root_real, rules, words, catalog, everything,
                 skipped, not_considered, total, source_budget, folders, done, starts=None):
     findings: list[Finding] = []
     cut_short: list = []
+    unfinished: list = []
     scanned = 0
     for index, path in enumerate(files):
         if (not everything and source_budget.expired()
@@ -1361,14 +1365,17 @@ def _scan_files(files, reader, root, root_real, rules, words, catalog, everythin
         found = scan_text(text, rel, rules, catalog, words, budget)
         findings.extend(found)
         if starts and not budget.hit:
-            cut_short.extend(cut_short_in(text, rel, starts, found, budget))
+            got, finished = cut_short_in(text, rel, starts, found, Budget(FILE_SECONDS))   # a time of its own
+            cut_short.extend(got)
+            if not finished:
+                unfinished.append(rel)
         if budget.hit:
             skipped.append(Skipped(rel, f"scanning stopped after {FILE_SECONDS:g} "
                                         f"seconds; the rest of this file was not looked at", True))
         for note in dict.fromkeys(budget.notes):
             skipped.append(Skipped(rel, note, True))
     return ScanResult(root, scanned, findings, skipped,
-                      not_considered=not_considered, cut_short=cut_short)
+                      not_considered=not_considered, cut_short=cut_short, cut_short_unfinished=unfinished)
 
 
 # ------------------------------------------------- many targets, stdin, a diff
@@ -1547,17 +1554,20 @@ def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
                 sk.path = _shown(os.path.join(r.root, sk.path), cwd)
             for w in r.cut_short:
                 w["file"] = _shown(os.path.join(r.root, w["file"]), cwd)
+            r.cut_short_unfinished = [_shown(os.path.join(r.root, f), cwd) for f in r.cut_short_unfinished]
             roots.append(r.root)
         results.append(r)
     findings: list[Finding] = []
     seen: set[tuple] = set()
     skipped: list[Skipped] = []
     cut_short: list = []
+    unfinished: list = []
     scanned = not_considered = 0
     for r in results:
         scanned += r.files_scanned
         not_considered += r.not_considered
         skipped.extend(r.skipped)
+        unfinished += [f for f in r.cut_short_unfinished if f not in unfinished]
         for f in r.findings:
             k = (f.file, f.line, f.column, f.rule, f.redacted)
             if k not in seen:
@@ -1572,7 +1582,7 @@ def scan_targets(targets: list[str], catalog: dict, everything: bool = False,
     except ValueError:
         root = cwd
     return ScanResult(root, scanned, findings, skipped, not_considered=not_considered,
-                      cut_short=cut_short)
+                      cut_short=cut_short, cut_short_unfinished=unfinished)
 
 
 # ----------------------------------------------------------------- validation
@@ -1839,6 +1849,14 @@ def render_text(result: ScanResult) -> str:
         out.append(f"    {CUT_PLAIN_ONLY}")
         out.append("    next: if more of a key is there than a short hint, replace that key at the "
                    "service that issued it.")
+    keys = result.cut_short_keys or {}
+    if keys.get("not_checked"):
+        out.append(f"\n  The start of a stored key whose end was cut off was not looked for: {keys['not_checked']}.")
+    if result.cut_short_unfinished:
+        late = result.cut_short_unfinished
+        out.append(f"\n  The start of a stored key whose end was cut off was not looked for all through "
+                   f"{len(late)} file{'s' if len(late) != 1 else ''} (it ran out of time there): "
+                   + ", ".join(printable(f) for f in late[:5]) + (" ..." if len(late) > 5 else "") + ".")
     quiet = [s for s in result.skipped if not s.incomplete]
     if quiet:
         counts = collections.Counter(s.reason for s in quiet)
@@ -1958,15 +1976,15 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
         err.write("note: the key formats in your own recipes were not used: this "
                   "system cannot time-limit them, and a bad pattern could hang the scan.\n")
     # the start of a stored key whose end was cut off is compared with the keys in the
-    # keychain while this runs (scrub.KeyStarts); a keychain that does not answer is said,
-    # and the scan is then not complete (as for a file that could not be read)
-    starts, locked = None, ""
+    # keychain while this runs (scrub.KeyStarts). A keychain that does not answer leaves out
+    # that warning only, and is said in one line: the scan for keys is still complete.
+    starts = None
     if not bundle and any(t != "-" for t in targets):
         from . import scrub
         try:
             starts = scrub.KeyStarts.from_keychain()
-        except scrub.FingerprintLocked as e:
-            locked = str(e)
+        except scrub.FingerprintLocked:
+            starts = scrub.KeyStarts.unread("the keychain did not answer")
     # the host list and the questions go to stderr: stdout is the report
     # (and is pure JSON or SARIF when asked for)
     try:
@@ -1980,9 +1998,9 @@ def cmd_scan(args, catalog: dict, out=None, err=None, **hooks) -> int:
                 result = scan_targets(targets, catalog, everything=args.all,
                                       diff=None, starts=starts)
             if starts is not None:
-                result.cut_short_keys = {"looked_for": starts.keys, "not_in_keychain": starts.missing}
-            if locked:
-                result.skipped.append(Skipped(".", locked, True))
+                result.cut_short_keys = {"looked_for": starts.keys, "not_in_keychain": starts.missing,
+                                         "not_checked": starts.not_checked,
+                                         "not_finished": len(result.cut_short_unfinished)}
             if not getattr(args, "no_mcp", False) and target != "-":
                 from . import mcpwrap
                 mcpwrap.add_to_scan(result, catalog, root=target)

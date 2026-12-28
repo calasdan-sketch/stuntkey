@@ -259,7 +259,8 @@ class ProjectScan(Home):
              "note": scrub.CUT_PLAIN_ONLY},
             {"file": "app.py", "line": 4, "kinds": ["the first 16 of the 36 characters of your stored solo key"],
              "note": scrub.CUT_PLAIN_ONLY}])
-        self.assertEqual(got["cut_short_keys"], {"looked_for": 3, "not_in_keychain": 0})
+        self.assertEqual(got["cut_short_keys"], {"looked_for": 3, "not_in_keychain": 0, "not_checked": "",
+                                                 "not_finished": 0})
         self.assertEqual(code, 0)                         # a warning, not a key found
         code, out, _err = self.run_cli("scan", self.proj)
         self.assertEqual(code, 0)
@@ -280,15 +281,36 @@ class ProjectScan(Home):
         self.assertEqual(len(got["findings"]), 1)
         self.assertEqual(got["cut_short"], [])
 
-    def test_a_keychain_that_does_not_answer_is_not_a_clean_scan(self):
+    def test_a_keychain_that_does_not_answer_leaves_out_the_warning_only(self):
         self.write("app.py", "# fine\n")
-        locked = scrub.FingerprintLocked("the keychain did not answer, so the start of a stored key "
-                                         "could not be looked for")
-        with mock.patch.object(scrub.KeyStarts, "from_keychain", side_effect=locked):
-            code, out, err = self.run_cli("scan", self.proj)
-        self.assertEqual(code, 2)
-        self.assertIn("INCOMPLETE", out)
-        self.assertIn("the start of a stored key could not be looked for", out)
+        with mock.patch.object(keychain, "read", side_effect=keychain.KeychainUnavailable("timed out")):
+            code, out, _err = self.run_cli("scan", self.proj)
+            self.assertEqual(code, 0)                     # still a clean, complete scan
+            self.assertNotIn("INCOMPLETE", out)
+            self.assertEqual(out.count("was not looked for: the keychain did not answer"), 1)
+            code, out, _err = self.run_cli("scan", self.proj, "--json")
+        got = json.loads(out)
+        self.assertEqual((code, got["incomplete"]), (0, False))
+        self.assertEqual(got["cut_short_keys"]["not_checked"], "the keychain did not answer")
+        # and a key that is there is still found, with the exit code it always had
+        found = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"          # fake, a known format
+        self.write("app.py", f'TOKEN = "{found}"\n')
+        with mock.patch.object(keychain, "read", side_effect=keychain.KeychainUnavailable("timed out")):
+            code, out, _err = self.run_cli("scan", self.proj)
+        self.assertEqual(code, 1)
+
+    def test_a_slow_check_leaves_the_file_scanned(self):
+        self.write("app.py", "# the log said " + K1[:24] + " and stopped\n")
+        with mock.patch.object(scrub.KeyStarts, "lines", side_effect=scrub.CheckTimeout()):
+            code, out, _err = self.run_cli("scan", self.proj)
+            self.assertEqual(code, 0)
+            self.assertNotIn("scanning stopped", out)
+            self.assertNotIn("INCOMPLETE", out)
+            self.assertIn("not looked for all through 1 file (it ran out of time there): app.py.", out)
+            code, out, _err = self.run_cli("scan", self.proj, "--json")
+        got = json.loads(out)
+        self.assertEqual((code, got["incomplete"], got["skipped"]), (0, False, []))
+        self.assertEqual(got["cut_short_keys"]["not_finished"], 1)
 
     def test_start_and_setup_do_not_read_the_keychain(self):
         self.write("app.py", "# " + K1[:24] + "\n")
@@ -334,12 +356,22 @@ class Transcripts(Home):
         got = json.loads(out)["transcripts"]
         self.assertEqual((code, len(got["findings"]), got["cut_short"]), (1, 1, []))
 
-    def test_a_keychain_that_does_not_answer(self):
-        self.chat("fine")
+    def test_a_keychain_that_does_not_answer_leaves_out_the_warning_only(self):
+        self.chat("fine", "key: " + K1[:30] + "...")
         with mock.patch.object(keychain, "read", side_effect=keychain.KeychainUnavailable("timed out")):
-            code, _out, err = self.run_cli("scan", "--transcripts")
-        self.assertEqual(code, 2)
-        self.assertIn("error: the keychain did not answer", err)
+            code, out, err = self.run_cli("scan", "--transcripts")
+            self.assertEqual((code, err), (0, ""))                  # the report, and the exit code it had
+            self.assertIn("No key found in them.", out)
+            self.assertNotIn("PARTIAL", out)
+            self.assertEqual(out.count("was not looked for: the keychain did not answer."), 1)
+            code, out, _err = self.run_cli("scan", "--transcripts", "--json")
+        got = json.loads(out)["transcripts"]
+        self.assertEqual((code, got["partial"], got["cut_short"]), (0, False, []))
+        self.assertEqual(got["cut_short_keys"]["not_checked"], "the keychain did not answer")
+        self.chat("whole " + K1)
+        with mock.patch.object(keychain, "read", side_effect=keychain.KeychainUnavailable("timed out")):
+            code, _out, _err = self.run_cli("scan", "--transcripts")
+        self.assertEqual(code, 1)                                   # a key found is still a key found
 
     def test_a_listed_key_that_is_not_in_the_keychain_is_said(self):
         scrub.remember_key("gone/GONE_API_KEY", H1)

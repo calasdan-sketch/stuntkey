@@ -52,6 +52,7 @@ KINDS = ("a key stuntkey stores", "text in a known key format",
 # what happened to each file found: every file is in exactly one of these, so they add up to "found"
 OUTCOMES = ("read_in_full", "size_cap", "time_limit", "kind_not_read", "could_not_be_opened")
 CUT_LINES_SHOWN = 20     # line numbers given for one file's cut-off keys (--json has the count of all)
+CUT_NOT_CHECKED = "the keychain did not answer"
 
 
 def roots(home: str | None = None, environ=None) -> list:
@@ -217,11 +218,18 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
     and the days of the oldest and newest of them; "partial": not everything was read (exit 2
     when nothing was found); "cut_short": [{file, lines, line_numbers, kinds, note}], the start
     of a stored key with its end cut off (a warning, not a finding); "cut_short_keys":
-    {"looked_for", "not_in_keychain"}. `starts`: a scrub.KeyStarts, else it is read from the
-    keychain."""
+    {"looked_for", "not_in_keychain", "not_checked"} ("not_checked": why the start of a key was not
+    looked for at all, such as a keychain that did not answer; the scan is still complete).
+    `starts`: a scrub.KeyStarts, else it is read from the keychain."""
     from . import hook, projectmask, scrub
     prints = scrub.load_fingerprints()
-    starts = scrub.KeyStarts.from_keychain() if starts is None else starts
+    if starts is None:
+        try:
+            starts = scrub.KeyStarts.from_keychain()
+        except scrub.FingerprintLocked:
+            # only the warning about a cut-off key needs the keys themselves: the scan goes on
+            # without it and says so, and it is still complete (the exit code does not change)
+            starts = scrub.KeyStarts.unread(CUT_NOT_CHECKED)
     values = projectmask.env_values(environ) + projectmask.values(project or os.getcwd(), hook.TEMPLATE_SUFFIXES)
     forms = {f.decode("utf-8", "replace") for v in values for f in scrub.forms(v)}
     forms |= {json.dumps(f)[1:-1] for f in forms}            # as a JSON record spells it
@@ -260,7 +268,8 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
                 "read": {"files": len(read_times), "from": _day(min(dated)) if dated else None,
                          "to": _day(max(dated)) if dated else None},
                 "partial": partial, "cut_short": cut_short,
-                "cut_short_keys": {"looked_for": starts.keys, "not_in_keychain": starts.missing}}
+                "cut_short_keys": {"looked_for": starts.keys, "not_in_keychain": starts.missing,
+                                   "not_checked": starts.not_checked}}
 
     for n, (mtime, path) in enumerate(todo):
         if time.perf_counter() >= until:
@@ -380,7 +389,10 @@ def render(result: dict, home: str | None = None) -> str:
             out.append(f"    ... and {len(cut_short) - 40} more (--json lists them all)")
         out += ["    " + cut_short[0]["note"],
                 "    If more of a key is there than a short hint, replace that key at the service that issued it."]
-    missing = (result.get("cut_short_keys") or {}).get("not_in_keychain", 0)
+    keys = result.get("cut_short_keys") or {}
+    if keys.get("not_checked"):
+        out.append(f"  The start of a stored key whose end was cut off was not looked for: {keys['not_checked']}.")
+    missing = keys.get("not_in_keychain", 0)
     if missing:
         out.append(f"  The start of {missing} stored key{_s(missing)} was not looked for: "
                    f"{'it is' if missing == 1 else 'they are'} not in the keychain.")
