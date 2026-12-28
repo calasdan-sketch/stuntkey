@@ -106,7 +106,8 @@ def _check_hook(data, text: str) -> list:
         for name in clean:
             if name not in cleanenv.SETTING_KEYS:
                 out.append((_line_of(text, repr(name)), f'clean_env: unknown setting "{str(name)[:40]}" '
-                                                        '(known: keep), so clean_env stays off until it is fixed'))
+                                                        f'(known: {", ".join(cleanenv.SETTING_KEYS)}), so clean_env '
+                                                        'stays off until it is fixed'))
         if "powershell" in clean and not isinstance(clean["powershell"], bool):
             out.append((_line_of(text, "'powershell'"), "clean_env powershell must be true or false; not "
                                                          + repr(clean["powershell"])[:40]))
