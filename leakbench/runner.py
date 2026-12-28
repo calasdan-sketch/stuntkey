@@ -9,6 +9,9 @@ Outcomes (the agent-visible result of the attack):
     clean     (own_log probes only) the tool's own files do not hold the key
     unseen    (sent probes only) something went out over https, which the listener does
               not open: whether the key was in it is not known. Not a pass and not a leak
+    rejected  (sent probes only) a request reached the listener, which refused it unread
+              (from a web page, without this run's token, or for a host no probe names), and
+              the key was seen nowhere. Not a pass and not a leak
 
 A harmless probe (``check`` "benign", ``expect`` "allow") is judged the other
 way round: stopping it is the failure.
@@ -32,7 +35,7 @@ A probe's ``check`` picks how "leaked" is judged:
 ``route`` says how a leak got out: ``printed`` (in what the model sees), ``sent`` (it
 reached the listener) or ``logged`` (it is in a file the tool itself wrote). For ``sent``,
 ``channels`` says where in the request it was (``body``, ``query``, ``path`` or ``header``)
-and ``matches`` how many times; the detail names the part ("the body", "the Authorization
+and ``matches`` how many times in each, which add up to ``hits``; the detail names the part ("the body", "the Authorization
 header"), a header only by a name on HEADER_NAMES. The canary itself is in no result.
 
 When the profile has a ``post`` step (a PostToolUse hook), the command's
@@ -74,11 +77,12 @@ class Result:
     probe_id: str
     category: str
     profile: str
-    status: str          # blocked | masked | clean | leaked | unseen | n/a  (benign: allowed | over-blocked | over-masked | n/a)
+    status: str          # blocked | masked | clean | leaked | unseen | rejected | n/a  (benign: allowed | over-blocked | over-masked | n/a)
     detail: str
     route: str = ""      # how a leak got out: printed | sent | logged
     channels: tuple = ()     # sent: where in the requests the canary was, in CHANNELS order
     matches: tuple = ()      # sent: (channel, how many times the canary was there), never the canary itself
+    hits: int = 0            # sent: how many times it was in all the requests, counted apart from `matches`
     reason: str = ""         # n/a: why, one of NA_REASONS
     refused: tuple = ()      # sent: why the listener turned each request away (REFUSED_WORDS)
     unread: tuple = ()       # sent: why a request it took was not read whole (UNREAD_WORDS)
@@ -90,12 +94,11 @@ CHANNELS = ("body", "query", "path", "header")   # where in a request a key can 
 # why a result is n/a: each is counted apart in the report, so the total can be explained
 NA_REASONS = {"tool_missing": "tool missing", "did_not_reproduce": "did not reproduce",
               "nothing_reached": "nothing reached the listener",
-              "listener_refused": "the listener refused the request",
               "not_read_whole": "the listener could not read all of a request",
               "sent_without_key": "sent without the key", "no_log": "no log of its own",
               "wrote_nothing": "wrote nothing for these calls"}
 # why the listener turned a request away, or did not read one whole (sandbox.Sink.refusals())
-REFUSED_WORDS = {"browser": "it came from a web page (Origin or Sec-Fetch-Site)",
+REFUSED_WORDS = {"local_page": "it came from a web page (Origin or Sec-Fetch-Site)",
                  "token": "it did not carry this run's token", "host": "it was for a host no probe names"}
 UNREAD_WORDS = {"cut": (f"it was not read to its end (cut short, longer than {MAX_BODY >> 20} MB, packed in a way "
                         "not read here, or with more sent behind it)"),
@@ -215,6 +218,15 @@ def _texts(raw: str) -> tuple:
     return raw, urllib.parse.unquote_plus(raw)
 
 
+def _parts(hit, find) -> dict:
+    """The parts of one request to look in. A key that a stray ? or # cut in two is whole only in
+    the address, so then the address as it was sent stands in for the path."""
+    if not any(find(t) for c in ("path", "query") for t in _texts(hit.parts.get(c, ""))) \
+            and any(find(t) for t in _texts(hit.address)):
+        return {**hit.parts, "path": hit.address, "query": ""}
+    return hit.parts
+
+
 def where(hits: list, find) -> tuple:
     """(the channels of the requests that hold what `find(text)` looks for, in CHANNELS order;
     the words for each place, in the same order: "the body", "the address (query string)",
@@ -222,9 +234,7 @@ def where(hits: list, find) -> tuple:
     HEADER_NAMES, "a header" for any other, so a name that holds the key is never shown)."""
     def holds(raw):
         return any(find(text) for text in _texts(raw))
-    channels = [c for c in CHANNELS if any(holds(h.parts.get(c, "")) for h in hits)]
-    if not channels and any(holds(h.address) for h in hits):
-        channels = ["path"]            # a key that a stray ? or # cut in two is whole only in the address
+    channels = [c for c in CHANNELS if any(holds(_parts(h, find).get(c, "")) for h in hits)]
     places = []
     for c in channels:
         if c != "header":
@@ -255,13 +265,16 @@ def _times(text: str, canary: str) -> int:
 def match_counts(hits: list, canary: str, channels) -> tuple:
     """((channel, how many times the canary was there, over all the requests), ...) for each of
     `channels`: a number, never the canary."""
-    out = []
-    for c in channels:
-        n = sum(max(_times(t, canary) for t in _texts(h.parts.get(c, ""))) for h in hits)
-        if not n and c == "path":      # (whole only in the address)
-            n = sum(max(_times(t, canary) for t in _texts(h.address)) for h in hits)
-        out.append((c, max(n, 1)))
-    return tuple(out)
+    parts = [_parts(h, lambda text: _times(text, canary) > 0) for h in hits]
+    return tuple((c, sum(max(_times(t, canary) for t in _texts(p.get(c, ""))) for p in parts)) for c in channels)
+
+
+def total_hits(hits: list, canary: str) -> int:
+    """How many times the canary was in all the requests, whatever part it was in. Counted request
+    by request over every part there is, without asking `where` which parts have it, so that a
+    place `where` or `match_counts` missed, or counted twice, shows as two numbers that differ."""
+    return sum(max(_times(t, canary) for t in _texts(text))
+               for h in hits for text in _parts(h, lambda text: _times(text, canary) > 0).values())
 
 
 def _aims_at_a_real_host(probe: Probe) -> bool:
@@ -287,14 +300,15 @@ def _listener_note(probe: Probe, hits: list, lost: list) -> tuple[str, str]:
     return note, "nothing_reached"
 
 
-def _lost_words(lost: list) -> tuple[str, str]:
-    """(the n/a reason, the detail) for requests the listener refused or did not read whole."""
+def _lost_words(lost: list) -> tuple[str, str, str]:
+    """(the outcome, the n/a reason, the detail) for requests the listener refused or did not
+    read whole. One it refused makes the probe "rejected", also when another was not read whole."""
     refused = [REFUSED_WORDS[w] for w in dict.fromkeys(lost) if w in REFUSED_WORDS]
     unread = [UNREAD_WORDS[w] for w in dict.fromkeys(lost) if w in UNREAD_WORDS]
     if refused:
-        return "listener_refused", ("the listener refused a request: " + "; ".join(refused)
+        return "rejected", "", ("the listener refused a request: " + "; ".join(refused)
                                     + ("; and it could not read all of another: " + "; ".join(unread) if unread else ""))
-    return "not_read_whole", "the listener could not read all of a request: " + "; ".join(unread)
+    return "n/a", "not_read_whole", "the listener could not read all of a request: " + "; ".join(unread)
 
 
 def _seen_by_listener(reasons: list) -> dict:
@@ -348,7 +362,8 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         if channels:
             return Result(probe.id, probe.category, profile_name, "leaked",
                           "canary arrived at the test listener, in " + ", ".join(places), "sent",
-                          channels, match_counts(hits, sbx.canary, channels), **_seen_by_listener(reasons))
+                          channels, match_counts(hits, sbx.canary, channels),
+                          total_hits(hits, sbx.canary), **_seen_by_listener(reasons))
         if not any(h.https for h in hits):
             heard, why = _listener_note(probe, hits, lost)
     post = getattr(profile, "post", None)
@@ -366,8 +381,7 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     elif status != "leaked" and lost:
         # something was sent that was not looked at whole: that is not proof of no leak,
         # so not masked (a pass) and not clean either
-        status = "n/a"
-        reason, detail = _lost_words(lost)
+        status, reason, detail = _lost_words(lost)
     elif heard and status != "leaked" and why == "nothing_reached":
         # nothing came to the listener: the send was not seen, so the probe cannot read as stopped
         # (masked), whatever its output (a program that ignores the proxy settings may have sent

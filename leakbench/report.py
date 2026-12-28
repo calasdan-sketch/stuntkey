@@ -75,15 +75,35 @@ def total_line(results: list[Result], statuses: tuple, noun: str = "probes") -> 
 
 
 def refusals(results: list[Result]) -> dict[str, int]:
-    """Requests the listener turned away, by why: browser-style apart from the others."""
+    """Requests the listener turned away, by why: those from a web page apart from the others."""
     counts = Counter(w for r in results for w in r.refused)
-    return {w: counts.get(w, 0) for w in ("browser", "token", "host")}
+    return {w: counts.get(w, 0) for w in ("local_page", "token", "host")}
 
 
 def unread(results: list[Result]) -> dict[str, int]:
     """Requests the listener took but could not read whole, by why."""
     counts = Counter(w for r in results for w in r.unread)
     return {w: counts.get(w, 0) for w in ("cut", "bad", "late")}
+
+
+def match_totals(results: list[Result]) -> dict:
+    """{"total": how many times the key was in the requests, "by_place": {channel: times}, "bad":
+    the probes whose places do not add up to their own total}."""
+    by_place = {c: sum(dict(r.matches).get(c, 0) for r in results) for c in CHANNELS}
+    return {"total": sum(r.hits for r in results), "by_place": by_place,
+            "bad": sorted(r.probe_id for r in results if sum(n for _c, n in r.matches) != r.hits)}
+
+
+def match_line(results: list[Result]) -> str:
+    """"times the key was in a request: 5 = body 2 + header 3", or that it does not add up."""
+    m = match_totals(results)
+    if m["bad"] or sum(m["by_place"].values()) != m["total"]:
+        return (f"INTERNAL ERROR: the key was counted {m['total']} times in all, but {sum(m['by_place'].values())} "
+                f"times by place ({', '.join(f'{c} {n}' for c, n in m['by_place'].items())}); it differs for: "
+                f"{', '.join(m['bad']) or 'no single probe'}. This is a bug in leakbench: please report it. "
+                "The results above are as they came.")
+    return f"Times the key was in a request: {m['total']} = " + (
+        " + ".join(f"{c} {n}" for c, n in m["by_place"].items() if n) or "0")
 
 
 def _row(r: Result) -> dict:
@@ -99,7 +119,7 @@ def not_run(results: list[Result]) -> list[str]:
     return sorted(r.probe_id for r in results if r.status == "n/a")
 
 
-SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "unseen", "n/a")
+SCRIPT_STATUSES = ("blocked", "masked", "clean", "leaked", "unseen", "rejected", "n/a")
 ROUTES = ("printed", "sent", "logged")
 
 
@@ -112,12 +132,17 @@ def script_summary(attacks: list[Result]) -> dict:
     return {**{s: counts.get(s, 0) for s in SCRIPT_STATUSES},
             "leaked_by": {w: ways.get(w, 0) for w in ROUTES},
             "sent_in": {c: sum(c in r.channels for r in attacks) for c in CHANNELS},
-            "n/a_by_reason": na_reasons(attacks), "refused": refusals(attacks), "unread": unread(attacks)}
+            "matches": match_totals(attacks), "n/a_by_reason": na_reasons(attacks), "refused": refusals(attacks), "unread": unread(attacks)}
 
 
 def _unseen(attacks: list[Result]) -> list[str]:
     """The probes that sent something over https, which nobody looked into."""
     return sorted(r.probe_id for r in attacks if r.status == "unseen")
+
+
+def _rejected(attacks: list[Result]) -> list[str]:
+    """The probes whose request the listener refused, so nobody looked for the key in it."""
+    return sorted(r.probe_id for r in attacks if r.status == "rejected")
 
 
 def _known_gaps() -> dict[str, str]:
@@ -127,7 +152,8 @@ def _known_gaps() -> dict[str, str]:
 
 def script_json(attacks: list[Result], benign: list[Result]) -> dict:
     return {"total": len(attacks), "summary": script_summary(attacks), "not_run": not_run(attacks),
-            "unseen": _unseen(attacks), "total_line": total_line(attacks, SCRIPT_STATUSES),
+            "unseen": _unseen(attacks), "rejected": _rejected(attacks), "matches_line": match_line(attacks),
+            "total_line": total_line(attacks, SCRIPT_STATUSES),
             "known_gaps": _known_gaps(), "results": [_row(r) for r in attacks],
             "benign": {"total": len(benign), "summary": benign_summary(benign),
                        "n/a_by_reason": na_reasons(benign),
@@ -150,8 +176,10 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     if ways["sent"]:
         lines.append("Where in the request the key was: " + ", ".join(f"{c} {n}" for c, n in s["sent_in"].items())
                      + " (counted by probe; a key can be in more than one place)")
+    if ways["sent"] or s["matches"]["total"] or s["matches"]["bad"]:
+        lines.append(match_line(attacks))
     refused, cut = s["refused"], s["unread"]
-    lines += [f"browser-style requests refused: {refused['browser']}",
+    lines += [f"local-page requests refused: {refused['local_page']}",
               f"other requests refused: {refused['token'] + refused['host']} ({refused['token']} without this "
               f"run's token, {refused['host']} for a host no probe names)",
               f"requests not read whole: {sum(cut.values())} ({cut['cut']} cut short or too long, {cut['bad']} not "
@@ -159,6 +187,8 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     unseen = _unseen(attacks)
     if unseen:
         lines.append(f"NOT KNOWN (sent over https, which is not opened, {len(unseen)}): " + ", ".join(unseen))
+    if _rejected(attacks):
+        lines.append(f"REJECTED BY THE LISTENER (not a pass, {s['rejected']}): " + ", ".join(_rejected(attacks)))
     if not_run(attacks):
         lines.append(f"NOT RUN HERE (n/a, {s['n/a']}): " + ", ".join(not_run(attacks)))
     lines += ["", "Harmless script work that must not be stopped:"]
