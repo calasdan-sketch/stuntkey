@@ -84,10 +84,10 @@ class TheStart(unittest.TestCase):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
         self.assertEqual(labels(ks, "a " + K1[:30] + "... and " + K1[:22] + "..."),
                          {1: ["the first 30 of the 44 characters of your stored zzq key; "
-                              "the first 12 are text that keys of its kind share"]})
+                              "the first 12 are the same as in another key you stored"]})
         self.assertEqual(labels(ks, K2[:21] + "..."),
                          {1: ["the first 21 of the 44 characters of your stored zzq key; "
-                              "the first 12 are text that keys of its kind share"]})
+                              "the first 12 are the same as in another key you stored"]})
 
     def test_only_the_plain_text_is_compared(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
@@ -140,7 +140,27 @@ class MixedFormats(unittest.TestCase):
         self.assertGreaterEqual(fixed, len("sk-ant-api03-"))
         self.assertEqual(labels(ks, "key=" + api[:fixed + 12] + "..."),
                          {1: [f"the first {fixed + 12} of the 108 characters of your stored anthropic key; "
-                              f"the first {fixed} are text that keys of its kind share"]})
+                              f"up to the first {fixed} may be text that every key of its kind starts with"]})
+
+    def test_the_words_never_claim_more_than_is_known(self):
+        alphabet = B64URL
+        taken = 0
+        for _ in range(2000):
+            api = "sk-ant-" + "api03-" + self.rand(93, alphabet) + "AA"
+            fixed, jwt = scrub.format_part(api)
+            self.assertFalse(jwt)
+            start = api[:fixed]
+            # the shape part is made of short lowercase words only, each with - or _ after it
+            self.assertRegex(start, r"\A(?:[a-z0-9]{1,7}[-_])*\Z")
+            taken += fixed > len("sk-ant-api03-")
+            ks = scrub.KeyStarts({"anthropic": [api]})
+            for words in labels(ks, api[:fixed + 9] + "...").get(1, []):
+                self.assertIn("up to the first", words)          # a guess is said as one
+        self.assertLess(taken / 2000, 0.10)                       # random characters taken in rarely
+        # two keys of one format: what they share is a fact, and said as one
+        a, b = "zzq-" + self.rand(40, ALNUM), "zzq-" + self.rand(40, ALNUM)
+        self.assertIn("are the same as in another key you stored",
+                      labels(scrub.KeyStarts({"x": [a, b]}), a[:20] + "...")[1][0])
 
     def test_b_someone_elses_fine_grained_token(self):
         classic = "ghp_" + self.rand(36, ALNUM)
@@ -255,7 +275,7 @@ class ProjectScan(Home):
         self.assertEqual(got["findings"], [])
         self.assertEqual(got["cut_short"], [
             {"file": "app.py", "line": 3, "kinds": ["the first 24 of the 44 characters of your stored zzq key; "
-                                                     "the first 12 are text that keys of its kind share"],
+                                                     "the first 12 are the same as in another key you stored"],
              "note": scrub.CUT_PLAIN_ONLY},
             {"file": "app.py", "line": 4, "kinds": ["the first 16 of the 36 characters of your stored solo key"],
              "note": scrub.CUT_PLAIN_ONLY}])
@@ -341,7 +361,7 @@ class Transcripts(Home):
         self.assertEqual(got["findings"], [])
         self.assertEqual(got["cut_short"], [{"file": path, "lines": 2, "line_numbers": [2, 4],
                                              "kinds": ["the first 30 of the 44 characters of your stored zzq key; "
-                                                       "the first 12 are text that keys of its kind share",
+                                                       "the first 12 are the same as in another key you stored",
                                                        "the first 20 of the 36 characters of your stored solo key"],
                                              "note": scrub.CUT_PLAIN_ONLY}])
         self.assertEqual(code, 0)                          # a warning does not change the exit code

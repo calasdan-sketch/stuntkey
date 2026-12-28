@@ -738,8 +738,11 @@ def stored_secrets(path: str | None = None, limit: int = 64) -> list[str]:
 #   * the start the key shares with any OTHER stored key, of any service (two formats of one
 #     service, an API key and an admin key, share little; the same format in two services
 #     shares its whole start);
-#   * by the key's own shape: up to the last - or _ in its first CUT_FORMAT_SPAN characters
-#     (`sk-ant-api03-`, `github_pat_`, `sk_live_`), and for a JWT (three parts with dots, the
+#   * by the key's own shape: the opening run of short lowercase words, each followed by - or _,
+#     within its first CUT_FORMAT_SPAN characters (`sk-ant-api03-`, `github_pat_`, `sk_live_`).
+#     It stops at the first word longer than CUT_FORMAT_WORD or with a capital in it, which is
+#     where the random part of a key usually starts; a short random piece can still pass for a
+#     word, so the warning says "up to" for this part. And for a JWT (three parts with dots, the
 #     first starting with `eyJ`) up to the second dot: anyone can read its header and claims,
 #     only the signature is secret.
 # CUT_MORE = 8 characters must follow that part. 8 characters of the random part of a key are
@@ -756,7 +759,9 @@ def stored_secrets(path: str | None = None, limit: int = 64) -> list[str]:
 # more key characters. So a whole key of someone else's, of the same format, is not reported.
 CUT_MORE = 8
 CUT_LEAST = 16
-CUT_FORMAT_SPAN = 24     # a - or _ in a key's first 24 characters ends text such keys share
+CUT_FORMAT_SPAN = 24     # the format words of a key's start are looked for in its first 24 characters
+CUT_FORMAT_WORD = 7      # the longest word taken as format text: sk, ant, api03, admin01, svcacct ...
+_FORMAT_WORD_RE = re.compile(r"[a-z0-9]{1,%d}[-_]" % CUT_FORMAT_WORD)
 _CUT_ANCHOR = 8          # a place is looked at only where the key's first 8 characters are
 _JWS_RE = re.compile(r"\AeyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
 _CUT_BASE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -766,28 +771,33 @@ CUT_PLAIN_ONLY = ("Looked for as plain text only: a base64 or URL-encoded copy o
 
 
 def format_part(key: str) -> tuple[int, bool]:
-    """(how many of the key's first characters are not secret by its shape alone, is it a JWT)."""
+    """(how many of the key's first characters may be format text by its shape alone, is it a
+    JWT). Not a fact for a key that is not a JWT: a short random piece can look like a word."""
     if _JWS_RE.match(key):
         return key.rindex(".") + 1, True
-    head = key[:CUT_FORMAT_SPAN]
-    return max(head.rfind("-"), head.rfind("_")) + 1, False
+    end = 0
+    while True:
+        m = _FORMAT_WORD_RE.match(key, end)
+        if not m or m.end() > CUT_FORMAT_SPAN:
+            return end, False
+        end = m.end()
 
 
-def cut_label(service: str, seen: int, total: int, fixed: int, jwt: bool = False) -> str:
-    """What one warning says: how many characters of which stored key were seen. Never one of them."""
-    if jwt:
-        part = f"; the first {fixed} are its header and claims, which anyone can read"
-    elif fixed:
-        part = f"; the first {fixed} are text that keys of its kind share"
-    else:
-        part = ""
+def cut_label(service: str, seen: int, total: int, fixed: int, kind: str = "") -> str:
+    """What one warning says: how many characters of which stored key were seen, and what is known
+    about its start (kind: "jwt", "shared" with another stored key, or "shape": only a guess, so
+    "up to"). Never a character of the key, and never more than is known."""
+    part = {"jwt": f"; the first {fixed} are its header and claims, which anyone can read",
+            "shared": f"; the first {fixed} are the same as in another key you stored",
+            "shape": f"; up to the first {fixed} may be text that every key of its kind starts with",
+            }.get(kind if fixed else "", "")
     return f"the first {seen} of the {total} characters of your stored {service} key{part}"
 
 
 def cut_labels(hits: dict) -> list:
-    """{(service, total, fixed, jwt): characters seen} -> the labels, the most seen first."""
-    return [cut_label(svc, seen, total, fixed, jwt)
-            for (svc, total, fixed, jwt), seen in sorted(hits.items(), key=lambda kv: (-kv[1], kv[0]))]
+    """{(service, total, fixed, kind): characters seen} -> the labels, the most seen first."""
+    return [cut_label(svc, seen, total, fixed, kind)
+            for (svc, total, fixed, kind), seen in sorted(hits.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def stored_by_service(path: str | None = None, limit: int = 64) -> tuple[dict, int]:
@@ -847,11 +857,14 @@ class KeyStarts:
                           for other in distinct[max(n - 1, 0):n] + distinct[n + 1:n + 2]] or [0])
             shape, jwt = format_part(key)
             fixed = max(shared, shape)
+            # what the warning may say of that part: a fact (a JWT's readable parts, or what
+            # another stored key has too), or only "up to" (the shape)
+            kind = "jwt" if jwt and shape >= shared else "shared" if shared >= shape else "shape"
             need = max(fixed + CUT_MORE, CUT_LEAST)
             if need < len(key):                # a key this short can only be there whole
                 chars = _CUT_BASE_CHARS | (set(key) & set(_CUT_MAYBE_CHARS))
                 self._at.setdefault(key[:_CUT_ANCHOR], []).append(
-                    (key, key[:need], frozenset(chars), (owner[key], len(key), fixed, jwt)))
+                    (key, key[:need], frozenset(chars), (owner[key], len(key), fixed, kind)))
 
     @classmethod
     def from_keychain(cls, path: str | None = None) -> "KeyStarts":
@@ -866,7 +879,7 @@ class KeyStarts:
         return bool(self._at)
 
     def find(self, text: str, deadline: float | None = None):
-        """(offset, (service, length, shared part, jwt), characters seen) for each place in
+        """(offset, (service, length, shared part, what is known of it), characters seen) for each place in
         `text` that holds the start of a stored key, as plain text, cut where the key's
         characters stop, without the whole key there (a whole key is a key finding, not this)."""
         for anchor, entries in self._at.items():
@@ -884,7 +897,7 @@ class KeyStarts:
                 i = text.find(anchor, i + 1)
 
     def lines(self, text: str, first: int = 1, deadline: float | None = None) -> dict:
-        """{line number: {(service, length, shared part, jwt): the most characters seen}};
+        """{line number: {(service, length, shared part, what is known of it): the most characters seen}};
         `first` is the number of the text's first line. cut_labels() says them in words."""
         out: dict[int, dict] = {}
         line, done = first, 0
