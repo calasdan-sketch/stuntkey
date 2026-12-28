@@ -1098,18 +1098,23 @@ class Doctor(Base):
         env.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "s1"})
         return env
 
-    def doctor_in_powershell(self, copy=True):
-        new = self.answer("PowerShell", "stuntkey doctor")["updatedInput"]["command"]
-        return self.rows(windows=True, entry=lambda: True, read_saved=lambda: [],
-                         environ=self.powershell_env(new, copy))["clean_env"]
+    def doctor_in_powershell(self, copy=True, command="stuntkey doctor", seen=None):
+        """doctor's row when Claude runs `command` with its PowerShell tool in session s1. `seen`:
+        the session's line the command sets itself, as a fake would."""
+        got = self.call("PowerShell", command, session_id="s1").get("hookSpecificOutput")
+        env = self.powershell_env(got["updatedInput"]["command"], copy)
+        if seen:
+            env[cleanenv.SEEN_ENV] = seen
+        return self.rows(windows=True, entry=lambda: True, read_saved=lambda: [], environ=env)["clean_env"]
 
     def test_in_powershell_the_change_can_go_only_when_the_sessions_file_reached_it(self):
         self.setting({"clean_env": True})
         self.session()                                     # s1: its step emptied 3 variables
         detail, fix, gap = self.doctor_in_powershell(copy=True)
         self.assertIn("got this session's CLAUDE_ENV_FILE, with the 3 variables the session step emptied", detail)
-        self.assertIn("only adds approval prompts", detail)
-        self.assertTrue(fix.startswith('{"clean_env": {"powershell": false}} turns that change off.'), fix)
+        self.assertIn("may only add approval prompts", detail)
+        self.assertTrue(fix.startswith("This is a hint, not proof"), fix)
+        self.assertIn('{"clean_env": {"powershell": false}} turns that change off.', fix)
         self.assertIn("keeps the keys in any session whose CLAUDE_ENV_FILE does not reach it", fix)
         self.assertFalse(gap)
         detail, fix, gap = self.doctor_in_powershell(copy=False)      # an older Claude Code, or a line not plain
@@ -1145,6 +1150,68 @@ class Doctor(Base):
         detail, fix, _gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
         self.assertIn("no record that the session step emptied", detail)
         self.assertNotIn("powershell", fix)
+
+    def doctor_once(self, command):
+        return self.rows(windows=True, entry=lambda: True, read_saved=lambda: [],
+                         environ=self.powershell_env(command))["clean_env"]
+
+    def test_the_hint_needs_a_fresh_ticket_from_the_hook(self):
+        self.setting({"clean_env": True})
+        self.session()
+        ticket = cleanenv._session_path(self.home, "s1", "doctor")
+
+        def changed():
+            return self.call("PowerShell", "stuntkey doctor", session_id="s1")["hookSpecificOutput"][
+                "updatedInput"]["command"]
+        command = changed()
+        self.assertTrue(command.startswith(cleanenv.prefix(GONE) + "$env:STUNTKEY_DOCTOR_TICKET = '"), command)
+        self.assertTrue(command.endswith("'; stuntkey doctor"), command)
+        _detail, fix, _gap = self.doctor_once(command)
+        self.assertIn("This is a hint", fix)                             # exactly `stuntkey doctor`: a ticket
+        self.assertFalse(os.path.exists(ticket))                         # used up
+        detail, fix, _gap = self.doctor_once(command)                    # the same command again
+        self.assertIn("was not one the hook saw as exactly `stuntkey doctor`", detail)
+        self.assertNotIn("powershell", fix)
+        command = changed()
+        with open(ticket, encoding="utf-8") as f:
+            data = json.load(f)
+        data["when"] -= cleanenv.TICKET_SECONDS + 1
+        with open(ticket, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.assertNotIn("powershell", self.doctor_once(command)[1])     # too old
+        changed()                                                       # a fresh one, another number
+        self.assertNotIn("powershell", self.doctor_once(command)[1])     # not this command's number
+        self.assertFalse(os.path.exists(ticket))
+        for other in ("stuntkey doctor --json", "stuntkey  doctor", "Stuntkey doctor", "stuntkey doctor; ls",
+                      "stuntkey\ndoctor", "$env:STUNTKEY_ENV_FILE_SEEN = $env:CLAUDE_CODE_SESSION_ID; stuntkey doctor",
+                      "$env:STUNTKEY_DOCTOR_TICKET = 'x'; stuntkey doctor"):
+            got = self.call("PowerShell", other, session_id="s1")["hookSpecificOutput"]["updatedInput"]["command"]
+            self.assertFalse(os.path.exists(ticket), other)              # any other text: no ticket
+            self.assertEqual(got.count("STUNTKEY_DOCTOR_TICKET"), other.count("STUNTKEY_DOCTOR_TICKET"), other)
+        self.assertEqual(self.answer("PowerShell", "stuntkey doctor")["updatedInput"]["command"],
+                         cleanenv.prefix(GONE) + "stuntkey doctor")    # no session id: no ticket either
+        self.assertFalse(os.path.exists(ticket))
+
+    def test_a_powershell_command_that_sets_the_line_itself_brings_no_hint(self):
+        # the fake from PowerShell: the file did not reach the command, which sets the session's line
+        self.setting({"clean_env": True})
+        self.session()
+        detail, fix, _gap = self.doctor_in_powershell(
+            copy=False, seen="s1", command="$env:STUNTKEY_ENV_FILE_SEEN = $env:CLAUDE_CODE_SESSION_ID; stuntkey doctor")
+        self.assertIn("was not one the hook saw as exactly `stuntkey doctor`", detail)
+        self.assertNotIn("powershell", fix)
+
+    def test_the_mark_set_by_hand_in_bash_with_the_variables_unset_brings_no_hint(self):
+        # the fake from Bash: `unset OPENAI_API_KEY ...; STUNTKEY_SHELL=powershell stuntkey doctor`
+        self.setting({"clean_env": True})
+        self.session()
+        env = {k: v for k, v in os.environ.items() if k not in GONE}
+        env.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "s1", cleanenv.SEEN_ENV: "s1",
+                    cleanenv.SHELL_ENV: "powershell"})
+        detail, fix, gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+        self.assertIn("was not one the hook saw as exactly `stuntkey doctor`", detail)
+        self.assertNotIn("powershell", fix)
+        self.assertFalse(gap)
 
     def test_the_mark_set_by_hand_in_bash_brings_no_advice(self):
         self.setting({"clean_env": True})

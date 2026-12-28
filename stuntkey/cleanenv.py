@@ -36,11 +36,14 @@ How. FROM-DOCS (https://code.claude.com/docs/en/hooks and /env-vars, read 2026-1
   every part of a compound command must be allowed, so a changed PowerShell command may ask
   for approval. doctor, run with the PowerShell tool, tells from STUNTKEY_SHELL which tool ran
   it and from STUNTKEY_ENV_FILE_SEEN whether this session's file reached it (all or none: the
-  empty values too); only then, and only when the session step emptied variables in that file,
-  does it say the change can be turned off ("powershell": false). With it off,
-  powershell_notice() tells the person once per session when the session step did not write its
-  lines for that session; what the hook cannot see (another hook's line that is not a plain
-  assignment, an older Claude Code, a sandboxed command) it cannot tell.
+  empty values too). Only then, only when the session step emptied variables in that file, and
+  only when the hook saw that very call as exactly `stuntkey doctor` (a ticket with a random
+  number that only that changed command is given, used up by doctor, and that holds long enough
+  for the person to approve the command), does it hint that the change can be turned off
+  ("powershell": false): a hint, not proof. With it off, powershell_notice() tells the person
+  once per session when the session step did not write its lines for that session; what the
+  hook cannot see (another hook's line that is not a plain assignment, an older Claude Code, a
+  sandboxed command) it cannot tell.
 No permission decision goes with either: an "allow" here would skip your own rules.
 
 What goes: a variable whose NAME is a key's (the hook's rule for the environment, projectmask:
@@ -67,9 +70,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -125,6 +130,9 @@ PS_OPEN_KEEPING_STATUS = "$global:STUNTKEY_OK = $null; & {\n"
 PS_CLOSE = "\n}"
 PS_CLOSE_KEEPING_STATUS = ("\n$global:STUNTKEY_OK = $?\n}; if ($global:STUNTKEY_OK -eq $false) "
                            "{ Write-Error 'stuntkey: the last command failed' -ErrorAction SilentlyContinue }")
+DOCTOR_COMMAND = "stuntkey doctor"   # the one command that gets a ticket (see _issue_ticket)
+TICKET_ENV = "STUNTKEY_DOCTOR_TICKET"     # set in that command only: the ticket's own number
+TICKET_SECONDS = 600     # how long a ticket holds: the changed command may wait for the person's approval
 NOTE = ("stuntkey started this command without {names} from your environment ({what}). If the "
         "command needed one, ask the person to run it with `stuntkey run <service> -- <command>`.")
 SESSION_NOTE = ("stuntkey: the Bash commands in this session start with {names} empty ({what}). If a "
@@ -140,7 +148,7 @@ SESSION_DAYS = 7         # a session is forgotten this long after it started or 
 SWEEP_EVERY = 3600       # seconds between two sweeps of the files of forgotten sessions
 SWEEP_MAX = 5000         # files looked at in one sweep
 # the only names the sweep may take away: those this module makes (see _session_path)
-_OUR_FILE = re.compile(r"\A[0-9a-f]{32}\.(?:start|bash|powershell|psusing|psmodule)\Z")
+_OUR_FILE = re.compile(r"\A[0-9a-f]{32}\.(?:start|bash|powershell|doctor|psusing|psmodule)\Z")
 SEEN_ENV = "STUNTKEY_ENV_FILE_SEEN"        # its line in CLAUDE_ENV_FILE holds the session's id
 SHELL_ENV = "STUNTKEY_SHELL"               # the change to a PowerShell command sets it: see prefix()
 SHELL_MARK = f"$env:{SHELL_ENV} = 'powershell'; "
@@ -516,6 +524,31 @@ def _first_time(home, session_id: str, kind: str) -> bool:
     return True
 
 
+def _issue_ticket(home, session_id: str) -> str:
+    """When a PowerShell call is exactly `stuntkey doctor` (and the change to it is made): a
+    ticket for this session, with a random number that only that changed command is given (in
+    STUNTKEY_DOCTOR_TICKET), holding TICKET_SECONDS. doctor gives its hint about the change only
+    with it, so a command that sets STUNTKEY_SHELL or the session's line itself, in Bash or in
+    PowerShell, gets none. A hint, not proof: a program that can read or write ~/.stuntkey can
+    get round it. Returns the number."""
+    number = secrets.token_hex(16)
+    _write_json(_session_path(home, session_id, "doctor"), {"v": 1, "when": time.time(), "number": number})
+    return number
+
+
+def _take_ticket(home, session_id: str, number: str) -> bool:
+    """Is there a ticket for this session with this number, younger than TICKET_SECONDS? Used up
+    either way."""
+    path = _session_path(home, session_id, "doctor")
+    data = _read_json(path)
+    with contextlib.suppress(OSError):
+        os.unlink(path)                            # (a link is taken away, never followed)
+    when, kept = data.get("when"), data.get("number")
+    return (isinstance(when, (int, float)) and not isinstance(when, bool)
+            and 0 <= time.time() - when <= TICKET_SECONDS and isinstance(kept, str) and bool(kept)
+            and isinstance(number, str) and hmac.compare_digest(kept.encode(), number.encode()))
+
+
 MISSING_STEP = ("stuntkey: clean_env is on, but its step that runs when a session starts is not set up, so "
                 "the Bash commands in this session still get your keys. Run `stuntkey fix`, then start a "
                 "new session.")
@@ -867,6 +900,8 @@ def powershell_answer(payload, environ=None, home: str | None = None, value_test
     words = PS_TOLD.get(told, "") if told and (not sid or _first_time(home, sid, told)) else ""
     if new is None:
         return None, words
+    if sid and body.strip(" \t\r\n") == DOCTOR_COMMAND and new == head + body:
+        new = head + f"$env:{TICKET_ENV} = '{_issue_ticket(home, sid)}'; " + body
     return ({"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + new},
              "additionalContext": _note(NOTE, found.names)}, words)
 
@@ -923,7 +958,8 @@ def _when(stamp: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
 
 
-OPT_OUT = ('{"clean_env": {"powershell": false}} turns that change off. Then a PowerShell command keeps the '
+OPT_OUT = ('This is a hint, not proof: what doctor sees is what the command it runs in was given. '
+           '{"clean_env": {"powershell": false}} turns that change off. Then a PowerShell command keeps the '
            "keys in any session whose CLAUDE_ENV_FILE does not reach it (a hook that writes a line that is not a "
            "plain assignment, an older Claude Code, a sandboxed command), and you are told only about a session "
            "that did not get the session step. Run this check again after you add a hook or change Claude Code.")
@@ -935,14 +971,16 @@ def _count(value) -> int:
 
 def _powershell_check(env, environ, home, keep) -> tuple:
     """For doctor in a command the PowerShell change ran in front of (STUNTKEY_SHELL): (what it
-    saw, a fix or "", a gap). The change may be turned off only when this command got this
-    session's CLAUDE_ENV_FILE (its STUNTKEY_ENV_FILE_SEEN holds this session's id, and the file's
-    variables come all or none) and the session step emptied variables in that file. Never from
-    "no key variable set" alone: the change itself takes them away. A command that has the empty
-    variables as a Bash command of the session has them (the change would have taken them away)
-    is not taken for a PowerShell command, so setting STUNTKEY_SHELL in Bash does not bring the
-    advice."""
+    saw, a fix or "", a gap). The hint that the change may be turned off comes only when the hook
+    saw this very command as exactly `stuntkey doctor` (a ticket for this session with a number
+    that only that command was given, used up here, at most TICKET_SECONDS old), this command
+    got this session's CLAUDE_ENV_FILE (its STUNTKEY_ENV_FILE_SEEN
+    holds this session's id, and the file's variables come all or none), and the session step
+    emptied variables in that file. Never from "no key variable set" alone: the change itself
+    takes them away. A command that has the empty variables as a Bash command of the session has
+    them (the change would have taken them away) is not taken for a PowerShell command either."""
     sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+    ticket = _take_ticket(home, sid, env.get(TICKET_ENV) or "") if sid else False
     facts = session_facts(home, sid) if sid else None
     names = facts.get("names") if facts else None
     emptied = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
@@ -968,9 +1006,13 @@ def _powershell_check(env, environ, home, keep) -> tuple:
         return ("this PowerShell command got this session's CLAUDE_ENV_FILE, but there is no record that the "
                 "session step emptied a variable in it, so the change to each PowerShell command is still "
                 "needed"), "", False
+    if not ticket:
+        return (f"this command was not one the hook saw as exactly `{DOCTOR_COMMAND}` in the last "
+                f"{TICKET_SECONDS // 60} minutes, so doctor gives no hint about the change to PowerShell commands: "
+                f"ask Claude to run exactly `{DOCTOR_COMMAND}` with its PowerShell tool"), "", False
     return (f"this PowerShell command got this session's CLAUDE_ENV_FILE, with the {n} variable"
-            f"{'' if n == 1 else 's'} the session step emptied in it: PowerShell commands here get the empty "
-            "values, so the change to each PowerShell command only adds approval prompts"), OPT_OUT, False
+            f"{'' if n == 1 else 's'} the session step emptied in it: PowerShell commands here seem to get the "
+            "empty values, so the change to each PowerShell command may only add approval prompts"), OPT_OUT, False
 
 
 def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool | None = None,
@@ -986,8 +1028,8 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
         parts, fixes, gap, new_session = [], [], False, False
         parts.append("on: when a session starts, the hook empties the variables that hold keys for "
                      "that session's Bash commands, and it changes each PowerShell command to remove "
-                     "them first (such a command may ask for approval; run `stuntkey doctor` with "
-                     "Claude's PowerShell tool to see whether that is still needed)")
+                     "them first (such a command may ask for approval; ask Claude to run exactly "
+                     "`stuntkey doctor` with its PowerShell tool for a hint whether that is still needed)")
         if entry is not None and not entry():
             gap = True
             parts.append("but its session-start step is not in Claude Code's settings, so Bash commands "
