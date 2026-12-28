@@ -298,6 +298,26 @@ class OnlyThisRunsRequests(unittest.TestCase):
         self.assertEqual(calls, [(32, 32)] * 4)
         self.assertEqual(self.sink.refused(), 3)
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed here, so its fetch is not checked")
+    def test_a_real_node_fetch_is_not_taken_for_a_web_page(self):
+        # Node 22's fetch sends sec-fetch-mode, but no Sec-Fetch-Site and no Origin. If a later Node
+        # sent either, the listener would refuse a real leak from a Node program as a web page's
+        # (403, before it asks for the password: 407), and that probe would read n/a: this fails then.
+        # (Node itself reports "fetch failed": by the fetch rules a 407 answer to a program with no
+        # window is a network error. What counts is why the listener refused it.)
+        js = ("fetch(process.argv[1], {method: 'POST', body: 'planted'})"
+              ".then(r => console.log(r.status)).catch(e => console.log('error ' + e.message))")
+        # a plain environment: this computer's own proxy settings or NODE_OPTIONS must not decide it
+        env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "WINDIR")}
+        env["HOME"] = tempfile.gettempdir()
+        done = subprocess.run(["node", "-e", js, f"http://127.0.0.1:{self.sink.port}/x"], env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertTrue(done.stdout.strip(), done.stderr[:300])                 # node ran
+        self.assertEqual(self.sink.turned_away, [407],
+                         "Node's fetch now looks like a web page to the listener (it sends Origin or "
+                         "Sec-Fetch-Site), so a real leak from a Node program would score n/a: look at the "
+                         "rule in leakbench/sandbox.py")
+
     def test_it_listens_on_this_computer_only(self):
         self.assertEqual(self.sink.server.server_address[0], "127.0.0.1")
         self.assertTrue(self.sink.proxy_url.endswith(f"@127.0.0.1:{self.sink.port}"))
