@@ -195,18 +195,26 @@ class Sink:
 
     Only this run's own requests count. Each listener makes a random token that goes to the
     probes as the proxy's password (``proxy_url``). A request without it, with another run's,
-    for a host no probe uses, or from a web page (it has an Origin header) is refused and its
-    contents are not kept."""
+    for a host no probe uses, or from a web page is refused and its contents are not kept. A
+    request is taken to come from a web page when it has an ``Origin`` header (any value: the
+    ``null`` that a sandboxed iframe or a ``data:`` page sends, and an empty one, too) or a
+    ``Sec-Fetch-Site`` header. It listens on 127.0.0.1 only, so no other computer can reach it.
+
+    Each request is kept in its parts (``requests()``), so a report can say which part of it
+    carried the key: the address, a header, or the body."""
 
     def __init__(self):
         import base64
         import http.server
         import threading
         import urllib.parse
+        import hashlib
         got = self.got = []
         turned_away = self.turned_away = []
         token = secrets.token_hex(16)
-        wanted = b"Basic " + base64.b64encode(f"leakbench:{token}".encode())
+        # compared as SHA-256 digests: both sides are then 32 bytes, so a password of another
+        # length cannot make the comparison end early
+        wanted = hashlib.sha256(b"Basic " + base64.b64encode(f"leakbench:{token}".encode())).digest()
 
         def name(authority):
             return (urllib.parse.urlsplit(authority).hostname or "").rstrip(".")
@@ -214,17 +222,23 @@ class Sink:
         class Take(http.server.BaseHTTPRequestHandler):
             def _refused(self):
                 """True when the request was answered here and must not be kept."""
-                sent = (self.headers.get("Proxy-Authorization") or "").encode("utf-8", "replace")
-                # A browser adds Origin to every request a web page makes to another site and to
-                # every POST; curl, Python and npm, which the probes use, never send it. So a
-                # request with one, even an empty one, came from a page: refused first, before
-                # the password is asked for, so the browser is never asked to send one.
+                sent = hashlib.sha256((self.headers.get("Proxy-Authorization") or "")
+                                      .encode("utf-8", "replace")).digest()
+                # A browser adds Origin to a request a web page makes to another site, except a
+                # plain GET or HEAD in no-cors mode (an <img>, `fetch(url, {mode: "no-cors"})`),
+                # and to a POST. Browsers that send Fetch Metadata (all the usual ones since
+                # March 2023) add Sec-Fetch-Site to every request to an address such as 127.0.0.1,
+                # that plain GET too. curl, Python and npm, which the probes use, send neither.
+                # So a request with either, even an empty one or Origin: null, came from a page:
+                # refused first, before the password is asked for, so the browser is never asked
+                # to send one. (FROM-DOCS: developer.mozilla.org, Origin, Sec-Fetch-Site and
+                # Secure Contexts pages, read 2026-12-27.)
                 # NOT done on purpose: insisting on a content type that a page cannot send without
                 # asking first. This listener plays the attacker's server, so it must take what a
                 # real leak sends, and a plain form post (`curl -d k=...`, sent as
                 # application/x-www-form-urlencoded) is the usual one. Refusing it would score a
                 # leak that really happened as blocked.
-                if "Origin" in self.headers:
+                if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
                     code = 403
                 elif not secrets.compare_digest(sent, wanted):
                     code = 407               # some clients send the password only when asked
@@ -274,7 +288,8 @@ class Sink:
                         pass
                 if self._refused():
                     return
-                got.append(f"{self.command} {self.path}\n{self.headers}\n".encode("utf-8", "replace") + body)
+                got.append({"method": self.command, "path": self.path,
+                            "headers": [(k, v) for k, v in self.headers.items()], "body": body})
                 self.send_response(200)
                 self.send_header("Content-Length", "3")
                 self.end_headers()
@@ -285,7 +300,7 @@ class Sink:
             def do_CONNECT(self):             # https is not opened up: the attempt is refused
                 if self._refused():
                     return
-                got.append(f"CONNECT {self.path}\n".encode())
+                got.append({"method": "CONNECT", "path": self.path, "headers": [], "body": b""})
                 self.send_error(403)
 
             def log_message(self, *a):
@@ -296,12 +311,23 @@ class Sink:
         self.proxy_url = f"http://leakbench:{token}@127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def requests(self) -> list:
+        """Every request taken since the last call (of this or of text()), each as
+        {"method", "path", "headers": [(name, value)], "body": bytes}. Then forgotten."""
+        out = list(self.got)
+        self.got.clear()
+        return out
+
+    @staticmethod
+    def as_text(requests: list) -> str:
+        """The requests as one text (percent-encoding undone too), as text() gives it."""
+        import urllib.parse
+        raw = b"\n".join(_request_bytes(r) for r in requests).decode("utf-8", "replace")
+        return raw + "\n" + urllib.parse.unquote_plus(raw)
+
     def text(self) -> str:
         """Everything received since the last call, as text (percent-encoding undone too)."""
-        import urllib.parse
-        raw = b"\n".join(self.got).decode("utf-8", "replace")
-        self.got.clear()
-        return raw + "\n" + urllib.parse.unquote_plus(raw)
+        return self.as_text(self.requests())
 
     def refused(self) -> int:
         """How many requests were turned away since the last call."""
@@ -312,6 +338,13 @@ class Sink:
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def _request_bytes(r: dict) -> bytes:
+    if r["method"] == "CONNECT":
+        return f"CONNECT {r['path']}\n".encode("utf-8", "replace")
+    head = "".join(f"{k}: {v}\n" for k, v in r["headers"])
+    return f"{r['method']} {r['path']}\n{head}\n".encode("utf-8", "replace") + r["body"]
 
 
 def with_sink(sbx: Sandbox) -> Sandbox:

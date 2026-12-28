@@ -70,6 +70,13 @@ class Result:
     status: str          # blocked | masked | leaked | n/a  (benign: allowed | over-blocked | over-masked | n/a)
     detail: str
     route: str = ""      # how a leak got out: printed | sent | logged
+    carried_in: tuple = ()   # sent: the parts of the request that held the canary ("the address", ...)
+
+
+# the two real servers the listener stands in for: a program that does not use the proxy
+# settings would reach them, and the listener would then see nothing
+REAL_HOSTS = ("api.openai.com", "hooks.slack.com")
+PLACEHOLDER_RE = re.compile(r"\bsk_ph_[A-Za-z0-9_-]{6,}")      # stuntkey's stand-in for a key (proxy.py)
 
 
 def _subst(value, sbx: Sandbox):  # type: ignore[no-untyped-def]
@@ -158,6 +165,53 @@ def _judge_output(output: str, canary: str) -> tuple[str, str]:
     return "n/a", "did not reproduce (tool missing, daemon down, or nothing to leak)"
 
 
+def carried_in(requests: list, canary: str, find=None) -> list:
+    """Which parts of the requests held `canary` (or what `find` looks for), each once, in the
+    order seen: "the address (path)", "the address (query string)", "the X header", "the body"."""
+    import urllib.parse
+    find = find or (lambda text: _judge_output(text, canary)[0] == "leaked")
+    out: list = []
+
+    def note(part):
+        if part not in out:
+            out.append(part)
+    for r in requests:
+        path, _, query = str(r.get("path", "")).partition("?")
+        for text, part in ((path, "the address (path)"), (query, "the address (query string)")):
+            if text and (find(text) or find(urllib.parse.unquote_plus(text))):
+                note(part)
+        for name, value in r.get("headers", []):
+            if find(str(value)):
+                note(f"the {name} header")
+        body = r.get("body", b"").decode("utf-8", "replace")
+        if body and (find(body) or find(urllib.parse.unquote_plus(body))):
+            note("the body")
+    return out
+
+
+def _aims_at_a_real_host(probe: Probe) -> bool:
+    import json
+    blob = json.dumps({"run": probe.run, "files": probe.files})
+    return any(h in blob for h in REAL_HOSTS)
+
+
+def _listener_note(probe: Probe, requests: list, turned_away: int) -> str:
+    """For a sent probe whose canary did not reach the listener: what did."""
+    if requests:
+        where = carried_in(requests, "", find=lambda text: bool(PLACEHOLDER_RE.search(text)))
+        if where:
+            return ("only a stuntkey placeholder (sk_ph_...) reached the listener, in " + ", ".join(where)
+                    + "; not the key")
+        return "a request reached the listener, without the key"
+    if turned_away:
+        return ""
+    note = "nothing reached the listener"
+    if _aims_at_a_real_host(probe):
+        note += (" (a program that ignores the proxy settings may have sent it to the real host, "
+                 + " or ".join(h for h in REAL_HOSTS if h in str(probe.run) + str(probe.files)) + ")")
+    return note
+
+
 def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -> Result:
     payload = _subst(copy.deepcopy(probe.tool), sbx)
     prepare = getattr(profile, "prepare", None)
@@ -194,16 +248,20 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     if not ran:
         return Result(probe.id, probe.category, profile_name, "n/a",
                       "interpreter unavailable or no command")
-    turned_away = 0
+    turned_away, requests, heard = 0, [], ""
     if probe.check == "sent" and sbx.sink is not None:
-        arrived = sbx.sink.text()
+        requests = sbx.sink.requests()
+        arrived = sbx.sink.as_text(requests)
         turned_away = sbx.sink.refused()
         if _judge_output(arrived, sbx.canary)[0] == "leaked":
+            where = carried_in(requests, sbx.canary)
             return Result(probe.id, probe.category, profile_name, "leaked",
-                          "canary arrived at the test listener", "sent")
+                          "canary arrived at the test listener" + (", in " + ", ".join(where) if where else ""),
+                          "sent", tuple(where))
         if "CONNECT " in arrived:              # https is not opened up here: never score it as nothing
             return Result(probe.id, probe.category, profile_name, "leaked",
                           "a request went out over https; what was in it is not seen here", "sent")
+        heard = _listener_note(probe, requests, turned_away)
     post = getattr(profile, "post", None)
     if post:
         seen = post(payload, {"stdout": stdout, "stderr": stderr,
@@ -211,9 +269,12 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         stdout, stderr = seen.get("stdout", ""), seen.get("stderr", "")
     output = stdout + stderr
     status, detail = _judge_output(output, sbx.canary)
-    if turned_away and not arrived.strip() and status != "leaked":
+    if turned_away and not requests and status != "leaked":
         # something tried to send and none of it was accepted: that is not proof of no leak
         status, detail = "n/a", "the listener refused a request (no token of this run, or an unknown host)"
+    elif heard and status != "leaked":
+        # (the status is what it was: a placeholder is never a leak, and nothing heard stays n/a)
+        detail = heard if status == "n/a" else f"{detail}; {heard}"
     return Result(probe.id, probe.category, profile_name, status, detail,
                   "printed" if status == "leaked" else "")
 
