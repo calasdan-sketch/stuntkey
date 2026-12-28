@@ -408,6 +408,77 @@ class Session(Base):
         for sid in ("new", "newer"):
             self.assertTrue(os.path.exists(cleanenv._session_path(self.home, sid, "start")), sid)
 
+    def old_files(self, folder):
+        """A file of a forgotten session, named as stuntkey names them, and one of somebody else's."""
+        ours = os.path.join(folder, "0" * 32 + ".start")
+        theirs = os.path.join(folder, "notes.txt")
+        for path in (ours, theirs):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.utime(path, (time.time() - 30 * 86400,) * 2)
+        return ours, theirs
+
+    def test_the_sweep_takes_only_its_own_names(self):
+        folder = cleanenv._sessions_dir(self.home)
+        os.makedirs(folder)
+        ours, theirs = self.old_files(folder)
+        cleanenv._sweep(self.home, time.time())
+        self.assertFalse(os.path.exists(ours))
+        self.assertTrue(os.path.exists(theirs))                         # not a name stuntkey makes
+
+    def test_the_sweep_never_follows_a_linked_folder(self):
+        elsewhere = os.path.join(self.home, "elsewhere")
+        os.makedirs(elsewhere)
+        ours, theirs = self.old_files(elsewhere)
+        os.makedirs(os.path.join(self.home, ".stuntkey"), exist_ok=True)
+        try:
+            os.symlink(elsewhere, cleanenv._sessions_dir(self.home), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("links cannot be made here")
+        cleanenv._sweep(self.home, time.time())
+        self.session(session_id="through-the-link")                     # a session start sweeps too
+        self.assertTrue(os.path.exists(ours) and os.path.exists(theirs))
+
+    @unittest.skipUnless(os.name == "nt", "a junction is made on Windows only")
+    def test_the_sweep_never_follows_a_junction(self):
+        import _winapi                                                  # (no admin rights needed)
+        elsewhere = os.path.join(self.home, "elsewhere")
+        os.makedirs(elsewhere)
+        ours, theirs = self.old_files(elsewhere)
+        os.makedirs(os.path.join(self.home, ".stuntkey"), exist_ok=True)
+        _winapi.CreateJunction(elsewhere, cleanenv._sessions_dir(self.home))
+        cleanenv._sweep(self.home, time.time())
+        self.session(session_id="through-the-junction")
+        self.assertTrue(os.path.exists(ours) and os.path.exists(theirs))
+
+    def test_a_reparse_point_is_never_swept(self):
+        # what a junction looks like to lstat() on Windows, on any system
+        folder = cleanenv._sessions_dir(self.home)
+        os.makedirs(folder)
+        ours, _theirs = self.old_files(folder)
+        real = os.lstat(folder)
+        junction = mock.Mock(st_mode=real.st_mode, st_file_attributes=0x400, st_mtime=real.st_mtime)
+        with mock.patch.object(cleanenv.os, "lstat", lambda p, *a, **k: junction if p == folder else real):
+            cleanenv._sweep(self.home, time.time())
+        self.assertTrue(os.path.exists(ours))
+
+    def test_a_linked_mark_is_never_written_through(self):
+        folder = cleanenv._sessions_dir(self.home)
+        os.makedirs(folder)
+        victim = os.path.join(self.home, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("keep me")
+        os.utime(victim, (time.time() - 7200,) * 2)                     # (a mark old enough for a sweep)
+        ours, _theirs = self.old_files(folder)
+        try:
+            os.symlink(victim, os.path.join(folder, ".swept"))
+        except (OSError, NotImplementedError):
+            self.skipTest("links cannot be made here")
+        cleanenv._sweep(self.home, time.time())
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep me")
+        self.assertTrue(os.path.exists(ours))                           # and no sweep then
+
     def test_told_once_even_when_two_calls_come_at_once(self):
         # the mark that says so is made with O_EXCL: the second call finds it there
         self.assertTrue(cleanenv._first_time(self.home, "s9", "bash"))

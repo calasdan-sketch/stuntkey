@@ -117,6 +117,8 @@ SESSIONS_DIR = "clean_env_sessions"        # in ~/.stuntkey: a small file for ea
 SESSION_DAYS = 7         # a session is forgotten this long after it started or was resumed
 SWEEP_EVERY = 3600       # seconds between two sweeps of the files of forgotten sessions
 SWEEP_MAX = 5000         # files looked at in one sweep
+# the only names the sweep may take away: those this module makes (see _session_path)
+_OUR_FILE = re.compile(r"\A[0-9a-f]{32}\.(?:start|bash|powershell)\Z")
 SEEN_ENV = "STUNTKEY_ENV_FILE_SEEN"        # its line in CLAUDE_ENV_FILE holds the session's id
 SHELL_ENV = "STUNTKEY_SHELL"               # the change to a PowerShell command sets it: see prefix()
 SHELL_MARK = f"$env:{SHELL_ENV} = 'powershell'; "
@@ -363,32 +365,88 @@ def _write_json(path: str, data: dict) -> None:
                 os.unlink(tmp)
 
 
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+# can a folder be read, and a name in it taken away, through a handle that never follows a link?
+_BY_HANDLE = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+              and os.unlink in os.supports_dir_fd and os.scandir in os.supports_fd)
+
+
+def _plain(st, kind: str) -> bool:
+    """Is this lstat() a real folder (kind "dir") or a regular file ("file"): not a link, and on
+    Windows not a junction or any other reparse point?"""
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
+        return False
+    return stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+
+
 def _sweep(home, now: float) -> None:
     """Takes away the files of sessions forgotten (older than SESSION_DAYS), at most once in
     SWEEP_EVERY and SWEEP_MAX files at a time, so the folder stays small however many sessions
-    start. Never raises."""
+    start. Only names this module makes (_OUR_FILE), only regular files, and only in the folder
+    itself: when the folder is a link or (on Windows) a junction, or its .swept mark is not a
+    regular file, nothing is swept and nothing is followed. Never raises."""
     folder = _sessions_dir(home)
-    stamp = os.path.join(folder, ".swept")
     try:
-        if now - os.stat(stamp).st_mtime < SWEEP_EVERY:
+        if not _plain(os.lstat(folder), "dir"):
             return
-    except FileNotFoundError:
-        pass
+        try:
+            mark = os.lstat(os.path.join(folder, ".swept"))
+        except FileNotFoundError:
+            mark = None
+        if mark is not None and (not _plain(mark, "file") or now - mark.st_mtime < SWEEP_EVERY):
+            return
+        (_sweep_by_handle if _BY_HANDLE else _sweep_by_path)(folder, now)
     except OSError:
-        return
+        pass
+
+
+def _old(st, now: float) -> bool:
+    return _plain(st, "file") and now - st.st_mtime > SESSION_DAYS * 86400
+
+
+def _sweep_by_handle(folder: str, now: float) -> None:
+    """(Linux, macOS) Through a handle on the folder opened with O_NOFOLLOW, each name taken away
+    relative to it: a link put in its place meanwhile is never followed."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with open(stamp, "w", encoding="utf-8"):
-            pass
-        with os.scandir(folder) as found:
+        if not _plain(os.fstat(fd), "dir"):
+            return
+        with contextlib.suppress(FileNotFoundError):        # the mark first, made anew (never followed)
+            os.unlink(".swept", dir_fd=fd)
+        os.close(os.open(".swept", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd))
+        with os.scandir(fd) as found:
             for i, entry in enumerate(found):
                 if i >= SWEEP_MAX:
                     break
-                with contextlib.suppress(OSError):     # (one that went away meanwhile: the next)
-                    if (not entry.name.startswith(".") and entry.is_file(follow_symlinks=False)
-                            and now - entry.stat(follow_symlinks=False).st_mtime > SESSION_DAYS * 86400):
-                        os.unlink(entry.path)
-    except OSError:
-        pass
+                if _OUR_FILE.match(entry.name):
+                    with contextlib.suppress(OSError):     # (one that went away meanwhile: the next)
+                        if _old(entry.stat(follow_symlinks=False), now):
+                            os.unlink(entry.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _sweep_by_path(folder: str, now: float) -> None:
+    """(Windows) By path, the folder looked at again before each name is taken away: it must still
+    be the same folder, and still no junction."""
+    before = os.lstat(folder)
+    mark = os.path.join(folder, ".swept")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(mark)                                     # (a link is taken away, never followed)
+    os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    with os.scandir(folder) as found:
+        for i, entry in enumerate(found):
+            if i >= SWEEP_MAX:
+                break
+            if not _OUR_FILE.match(entry.name):
+                continue
+            with contextlib.suppress(OSError):
+                if not _old(entry.stat(follow_symlinks=False), now):
+                    continue
+                again = os.lstat(folder)
+                if not _plain(again, "dir") or (again.st_ino, again.st_dev) != (before.st_ino, before.st_dev):
+                    return
+                os.unlink(entry.path)
 
 
 def _record(home, session_id: str = "", **facts) -> None:
