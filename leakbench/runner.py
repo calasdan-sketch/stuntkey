@@ -368,8 +368,15 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         # so not masked (a pass) and not clean either
         status = "n/a"
         reason, detail = _lost_words(lost)
+    elif heard and status != "leaked" and why == "nothing_reached":
+        # nothing came to the listener: the send was not seen, so the probe cannot read as stopped
+        # (masked), whatever its output (a program that ignores the proxy settings may have sent
+        # the key elsewhere, a probe aimed at a real host to that host)
+        detail = heard + ("" if status == "n/a" else "; the key in the output was masked")
+        status, reason = "n/a", "nothing_reached"
     elif heard and status != "leaked":
-        # (the status is what it was: a placeholder is never a leak, and nothing heard stays n/a)
+        # (the status is what it was: a placeholder is never a leak, and a request that came
+        # without the key is no leak either)
         detail = heard if status == "n/a" else f"{detail}; {heard}"
         reason = why if status == "n/a" else ""
     return Result(probe.id, probe.category, profile_name, status, detail,

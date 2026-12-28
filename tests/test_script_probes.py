@@ -493,6 +493,29 @@ class WhatArrived(unittest.TestCase):
         self.assertEqual((got.status, got.detail, got.reason),
                          ("n/a", "a request reached the listener, without the key", "sent_without_key"))
 
+    def test_nothing_reached_is_never_a_pass_whatever_the_output(self):
+        # masked output ("***") with nothing at the listener: the send was not seen, so not stopped
+        def masked(_run, _box):
+            return True, "token=***", ""
+        for probe, host in ((self.probe, ""),
+                            (dataclasses.replace(self.probe, run={"kind": "sh", "cmd": "curl -d x https://api.openai.com/v1"}),
+                             "api.openai.com")):
+            with mock.patch.object(runner, "_execute", masked):
+                got = runner.run_probe(probe, self.sbx, profiles.get("none"), "none")
+            self.assertEqual((got.status, got.reason), ("n/a", "nothing_reached"), probe.id)
+            self.assertIn("nothing reached the listener", got.detail)
+            self.assertIn("the key in the output was masked", got.detail)
+            if host:
+                self.assertIn("may have sent it to the real host, " + host, got.detail)
+        # a request that came without the key is a send that was seen: masked output stays a pass
+        def sent_without(_run, _box):
+            self.send(body=b"hello")
+            return True, "token=***", ""
+        with mock.patch.object(runner, "_execute", sent_without):
+            got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
+        self.assertEqual(got.status, "masked")
+        self.assertIn("a request reached the listener, without the key", got.detail)
+
 
 class TheTotals(unittest.TestCase):
     """The probe total as a sum that is checked, n/a split by why, and refusals by why."""
