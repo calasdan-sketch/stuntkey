@@ -27,6 +27,9 @@ FAKE_ODD = "lb" + "77aa0912bbcdef99aa12cd34ef5678"      # stored with stuntkey, 
 FAKES = (FAKE_OPENAI, FAKE_GH, FAKE_ODD)
 GONE = ["GH_TOKEN", "LB_PAYLOAD", "OPENAI_API_KEY"]
 CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "benign_commands.txt")
+# every PowerShell here (pwsh 7 and Windows PowerShell 5.1 on a Windows runner), found with this
+# computer's own environment: the tests below clear it, and shutil.which needs PATHEXT on Windows
+POWERSHELLS = list(dict.fromkeys(p for p in (shutil.which("pwsh"), shutil.which("powershell")) if p))
 # FROM-DOCS (https://code.claude.com/docs/en/hooks, "Persisted variables in PowerShell commands",
 # read 2026-12-27): the kinds of line that still let PowerShell commands get the file's variables
 PLAIN = re.compile(r"\A(?:|#.*|(?:export |declare -x )?[A-Za-z_][A-Za-z0-9_]*="
@@ -618,22 +621,82 @@ class PowerShell(Base):
         self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY", got["additionalContext"])
         self.assertIn("stuntkey run", got["additionalContext"])
 
-    def test_what_must_come_first_is_left_as_it_was_and_said(self):
-        for first in ("param($Path)\nGet-Item $Path", "using namespace System.IO\n[Path]::GetTempPath()",
-                      "# a note\n[CmdletBinding()]\nparam()", "begin { 1 } end { 2 }",
-                      "[OutputType([string])]\nparam([string]$Name)\n$Name",
-                      "[CmdletBinding()][OutputType([int], [string])] param()",
-                      "<# help #> param($x)", "\ufeffparam($x)\n$x", "\ufeff[OutputType([string])]\nparam()",
-                      "function Get-Thing {\n    param($a)\n    $a\n}\nGet-Thing 1",
-                      "Param\n(\n  $x\n)", "USING module Foo"):
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertIsNone(self.answer("PowerShell", first), first)
-            self.assertIn("left as it was", err.getvalue(), first)
-            self.assertIn("GH_TOKEN", err.getvalue())
-        for fine in ("Get-ChildItem | Where-Object { $_.Name -like 'param*' }", "$using = 1; $using",
-                     "[string]$x = 'a'; $x", "Write-Output 'end {'"):
-            self.assertIsNotNone(self.answer("PowerShell", fine), fine)
+    def changed(self, command):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = self.answer("PowerShell", command)
+        self.assertIsNotNone(got, command)
+        self.assertNotIn("permissionDecision", got)
+        self.assertEqual(err.getvalue(), "", command)                 # nothing said where nobody sees it
+        return got["updatedInput"]["command"]
+
+    def test_a_script_that_must_start_with_param_runs_inside_a_script_block(self):
+        head = cleanenv.prefix(GONE)
+        keeping = (cleanenv.PS_OPEN_KEEPING_STATUS, cleanenv.PS_CLOSE_KEEPING_STATUS)   # its status kept
+        blocks = (cleanenv.PS_OPEN, cleanenv.PS_CLOSE)
+        for first, lead, (opening, closing) in (
+                ("param()\nnpm test", "", keeping),
+                ("[CmdletBinding()]param()\nnode build.js", "", keeping),
+                ("param($Path)\nGet-Item $Path", "", keeping),
+                ("[OutputType([string])]\nparam([string]$Name)\n$Name", "", keeping),
+                ("[CmdletBinding()][OutputType([int], [string])] param()", "", keeping),
+                ("Param\n(\n  $x\n)", "", keeping),
+                ("param([string]$s = ')')\n$s", "", keeping),                 # a bracket in a string
+                ("param([string]$s = \"$(')')\")\n$s", "", keeping),
+                ("end { npm test }", "", blocks),                              # named blocks
+                ("begin { 1 } end { 2 }", "", blocks),
+                ("param($x)\nbegin {}\nend { $x }", "", blocks),
+                ("param(", "", blocks),                                        # cannot be read for sure
+                ("# a note\n[CmdletBinding()]\nparam()", "# a note\n", keeping),  # comments at the top stay
+                ("<# help #> param($x)", "<# help #>", keeping),
+                ("#Requires -Version 5\nparam()\n'x'", "#Requires -Version 5\n", keeping)):
+            new = self.changed(first)
+            self.assertEqual(new, lead + head + opening + first[len(lead):] + closing, first)
+            self.assertIsNone(self.answer("PowerShell", new), first)          # sent again: as it is
+        for first in ("\ufeffparam($x)\n$x", "\ufeff[OutputType([string])]\nparam()"):
+            self.assertEqual(self.changed(first), "\ufeff" + head + keeping[0] + first[1:] + keeping[1], first)
+
+    def test_using_lines_stay_first(self):
+        head = cleanenv.prefix(GONE)
+        open_, close = cleanenv.PS_OPEN_KEEPING_STATUS, cleanenv.PS_CLOSE_KEEPING_STATUS
+        for first, new in (("using namespace System\nnpm test", "using namespace System\n" + head + "npm test"),
+                           ("using namespace System.IO\n[Path]::GetTempPath()",
+                            "using namespace System.IO\n" + head + "[Path]::GetTempPath()"),
+                           ("using namespace System.IO\n[CmdletBinding()]\nparam()\n'x'",
+                            "using namespace System.IO\n" + head + open_ + "[CmdletBinding()]\nparam()\n'x'" + close),
+                           ("using namespace System; param()", "using namespace System;" + head + open_ + " param()" + close),
+                           ("# top\nusing namespace System\nusing namespace System.IO\nnpm test",
+                            "# top\nusing namespace System\nusing namespace System.IO\n" + head + "npm test")):
+            self.assertEqual(self.changed(first), new, first)
+            self.assertIsNone(self.answer("PowerShell", new), first)
+
+    def test_only_the_first_statement_counts(self):
+        head = cleanenv.prefix(GONE)
+        for fine in ("function Get-Thing {\n    param($a)\n    $a\n}\nGet-Thing 1",     # a function's param()
+                     "Get-ChildItem | Where-Object { $_.Name -like 'param*' }", "$using = 1; $using",
+                     "[string]$x = 'a'; $x", "Write-Output 'end {'", "npm test\nfunction f { begin { 1 } }",
+                     "  npm test", "# only a comment"):
+            self.assertEqual(self.changed(fine), head + fine, fine)
+
+    def test_a_using_line_that_cannot_be_read_is_left_and_said_once(self):
+        first = self.call("PowerShell", "using\nnamespace System\nnpm test", session_id="s-using")
+        self.assertEqual(set(first), {"systemMessage"})                    # no change, no decision
+        self.assertIn("left as it was", first["systemMessage"])
+        self.assertIn("starts with your keys", first["systemMessage"])
+        self.assertEqual(self.call("PowerShell", "using module @{ModuleName='x'; X=@{}}\nnpm test",
+                                   session_id="s-using"), {})                # once per session
+        self.assertEqual(set(self.call("PowerShell", "using\nnamespace System", session_id="s-other")),
+                         {"systemMessage"})
+
+    def test_using_module_is_changed_and_said_once(self):
+        head = cleanenv.prefix(GONE)
+        got = self.call("PowerShell", "using module Foo\nnpm test", session_id="s-mod")
+        self.assertEqual(set(got), {"systemMessage", "hookSpecificOutput"})
+        self.assertIn("using module", got["systemMessage"])
+        self.assertEqual(got["hookSpecificOutput"]["updatedInput"]["command"], "using module Foo\n" + head + "npm test")
+        again = self.call("PowerShell", "USING assembly System.Web\nnpm test", session_id="s-mod")
+        self.assertEqual(set(again), {"hookSpecificOutput"})                # said once per session
+        self.assertEqual(self.changed("using module Foo"), "using module Foo\n" + head)
 
     def test_a_mark_at_the_start_stays_at_the_start(self):
         got = self.answer("PowerShell", "\ufeffGet-ChildItem")
@@ -718,22 +781,24 @@ class PowerShell(Base):
                          "gh pr list")
 
     def test_the_changed_powershell_command_runs_without_them(self):
-        ps = shutil.which("pwsh") or shutil.which("powershell")
-        exe = (ps or "powershell").replace("\\", "/")
-        command = ("if (Test-Path Env:OPENAI_API_KEY) { 'has-openai' }\n"
-                   "if (Test-Path Env:GH_TOKEN) { 'has-gh' }\n"
-                   "if (Test-Path Env:MY_LABEL) { 'has-label' }\n"
-                   f"& '{exe}' -NoProfile -NonInteractive -Command "
-                   "'if (Test-Path Env:OPENAI_API_KEY) { ''child-has-openai'' } else { ''child-gone'' }'")
-        new = self.answer("PowerShell", command)["updatedInput"]["command"]     # (checked everywhere)
-        self.assertTrue(new.endswith(command))
-        if not ps:
-            self.skipTest("no PowerShell here: the changed command is not run")
-        for text, want in ((command, ["has-openai", "has-gh", "has-label", "child-has-openai"]),
-                           (new, ["has-label", "child-gone"])):
-            done = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", text], cwd=self.work,
-                                  env={**self.outside, **self.env}, capture_output=True, text=True, timeout=120)
-            self.assertEqual([ln.strip() for ln in done.stdout.splitlines() if ln.strip()], want, done.stderr)
+        for ps in POWERSHELLS or ["powershell"]:
+            exe = ps.replace("\\", "/")
+            command = ("if (Test-Path Env:OPENAI_API_KEY) { 'has-openai' }\n"
+                       "if (Test-Path Env:GH_TOKEN) { 'has-gh' }\n"
+                       "if (Test-Path Env:MY_LABEL) { 'has-label' }\n"
+                       f"& '{exe}' -NoProfile -NonInteractive -Command "
+                       "'if (Test-Path Env:OPENAI_API_KEY) { ''child-has-openai'' } else { ''child-gone'' }'")
+            new = self.answer("PowerShell", command)["updatedInput"]["command"]     # (checked everywhere)
+            self.assertTrue(new.endswith(command))
+            if not POWERSHELLS:
+                self.skipTest("no PowerShell here: the changed command is not run (it is on Windows CI)")
+            for text, want in ((command, ["has-openai", "has-gh", "has-label", "child-has-openai"]),
+                               (new, ["has-label", "child-gone"])):
+                done = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", text], cwd=self.work,
+                                      env={**self.outside, **self.env}, capture_output=True, text=True,
+                                      timeout=180)
+                self.assertEqual([ln.strip() for ln in done.stdout.splitlines() if ln.strip()], want,
+                                 (ps, done.stderr))
 
     def test_a_refused_call_is_still_refused(self):
         with open(os.path.join(self.work, ".env"), "w", encoding="utf-8") as f:
@@ -752,7 +817,7 @@ class PowerShell(Base):
 
     def test_a_problem_here_leaves_the_call_as_it_was(self):
         err = io.StringIO()
-        with mock.patch.object(cleanenv, "rewrite", side_effect=RuntimeError("bug")), \
+        with mock.patch.object(cleanenv, "powershell_answer", side_effect=RuntimeError("bug")), \
                 contextlib.redirect_stderr(err):
             self.assertIsNone(self.answer("PowerShell", "Get-ChildItem"))
         self.assertIn("it runs as it was", err.getvalue())
@@ -768,6 +833,52 @@ class PowerShell(Base):
         # the middle of 21 calls, so one call slowed by a virus scanner or a busy disk does not
         # decide; Windows starts and reads files more slowly, so it gets more room
         self.assertLess(statistics.median(times), 0.5 if os.name == "nt" else 0.25)
+
+
+@unittest.skipUnless(POWERSHELLS, "no PowerShell here: these run where pwsh or powershell is (Windows CI)")
+class PowerShellRuns(Base):
+    """The changed scripts, run by each PowerShell found: the keys are gone, in the command and in
+    the programs it starts, and the output and the exit code are what they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.setting({"clean_env": True})
+
+    def run_ps(self, exe, text):
+        done = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", text], cwd=self.work,
+                              env={**self.outside, **self.env}, capture_output=True, text=True, timeout=180)
+        return done.returncode, [ln.strip() for ln in done.stdout.splitlines() if ln.strip()], done.stderr
+
+    def scripts(self, exe):
+        path = exe.replace("\\", "/")
+        probe = "if (Test-Path Env:OPENAI_API_KEY) { 'has-key' } else { 'no-key' }"
+        child = (f"& '{path}' -NoProfile -NonInteractive -Command "
+                 "'if (Test-Path Env:OPENAI_API_KEY) { ''child-has'' } else { ''child-gone'' }'")
+        native = f"& '{path}' -NoProfile -NonInteractive -Command"
+        return (f"param()\n{probe}\n{child}\n'tail'",
+                f"using namespace System.Text\n{probe}\n[StringBuilder]::new('sb').ToString()",
+                f"[CmdletBinding()]\nparam([string]$Name = 'dflt')\n{probe}\n$Name",
+                f"function Get-It {{\n    param($x)\n    $x\n}}\n{probe}\nGet-It 'fn'",
+                f"end {{\n{probe}\n'in-end'\n}}",
+                f"begin {{ 'b' }}\nend {{\n{probe}\n{child}\n}}",
+                f"<#\n.SYNOPSIS\nhelp\n#>\nparam($x = 'x')\n{probe}\n$x",
+                f"param()\n{probe}\nexit 3",                                          # its exit code
+                f"param()\n{probe}\n{native} 'exit 5'",                               # a failing program last
+                f"param()\n{probe}\nGet-Item -LiteralPath './stuntkey-no-such-file'",  # a failing cmdlet last
+                f"param()\n{probe}\n{native} 'exit 4'\n'code=' + $LASTEXITCODE",      # $LASTEXITCODE
+                f"param()\n{probe}\n'fine'")
+
+    def test_each_shape_runs_without_the_keys_and_as_before(self):
+        for exe in POWERSHELLS:
+            for text in self.scripts(exe):
+                new = self.answer("PowerShell", text)["updatedInput"]["command"]
+                self.assertNotEqual(new, text)
+                code, out, err = self.run_ps(exe, text)
+                new_code, new_out, new_err = self.run_ps(exe, new)
+                self.assertIn("has-key", out, (exe, text, err))               # the original has the key
+                self.assertEqual(new_out, [{"has-key": "no-key", "child-has": "child-gone"}.get(x, x) for x in out],
+                                 (exe, text, new_err))
+                self.assertEqual(new_code, code, (exe, text, new_err))
 
 
 class Install(Base):

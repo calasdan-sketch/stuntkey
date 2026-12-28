@@ -23,19 +23,24 @@ How. FROM-DOCS (https://code.claude.com/docs/en/hooks and /env-vars, read 2026-1
   then all of them, or else none: one `unset` line would take every other hook's variables away
   from them. The file is written when a session starts, so turning clean_env on takes effect at
   the next session.
-  PowerShell never runs that file, so a PowerShell call is changed instead (rewrite()): a
-  PreToolUse hook may answer with `updatedInput`, which replaces the whole input, so the call
+  PowerShell never runs that file, so a PowerShell call is changed instead (powershell_answer()):
+  a PreToolUse hook may answer with `updatedInput`, which replaces the whole input, so the call
   comes back with `$env:NAME = $null; ` for each key variable and `$env:STUNTKEY_SHELL =
-  'powershell'; ` in front. Every PowerShell command is changed alike, `stuntkey doctor` too:
-  no command keeps the keys because of what it says. Claude Code checks permission rules
-  against the changed call and every part of a compound command must be allowed, so a changed
-  PowerShell command may ask for approval. doctor, run with the PowerShell tool, tells from
-  STUNTKEY_SHELL which tool ran it and from STUNTKEY_ENV_FILE_SEEN whether this session's file
-  reached it (all or none: the empty values too); only then, and only when the session step
-  emptied variables in that file, does it say the change can be turned off ("powershell": false).
-  With it off, powershell_notice() tells the person once per session when the session step did
-  not write its lines for that session; what the hook cannot see (another hook's line that is
-  not a plain assignment, an older Claude Code, a sandboxed command) it cannot tell.
+  'powershell'; ` in front. Every PowerShell command is changed, `stuntkey doctor` too: no
+  command keeps the keys because of what it says. The comments and `using` statements at the
+  top of a script stay first; a script that must start with `param(...)` or named blocks runs
+  inside a script block, `& { ... }`, which may start with them, with the status of its last
+  command kept (changed_command()). Only a `using` line that cannot be read is left as it was,
+  and `using module` loads its module before the prefix runs; the person is told either once a
+  session (a systemMessage). Claude Code checks permission rules against the changed call and
+  every part of a compound command must be allowed, so a changed PowerShell command may ask
+  for approval. doctor, run with the PowerShell tool, tells from STUNTKEY_SHELL which tool ran
+  it and from STUNTKEY_ENV_FILE_SEEN whether this session's file reached it (all or none: the
+  empty values too); only then, and only when the session step emptied variables in that file,
+  does it say the change can be turned off ("powershell": false). With it off,
+  powershell_notice() tells the person once per session when the session step did not write its
+  lines for that session; what the hook cannot see (another hook's line that is not a plain
+  assignment, an older Claude Code, a sandboxed command) it cannot tell.
 No permission decision goes with either: an "allow" here would skip your own rules.
 
 What goes: a variable whose NAME is a key's (the hook's rule for the environment, projectmask:
@@ -99,10 +104,27 @@ KEEP = KEEP | CLAUDE_PLUMBING
 KEEP_STARTS = ("LC_", "STUNTKEY_")                  # locale settings, and stuntkey's own
 NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")       # a name either shell can remove; others stay
 _NOT_A_NAME_CHAR = re.compile(r"[^A-Za-z0-9_]")          # MY-API-TOKEN is read as MY_API_TOKEN, to say so
-# what PowerShell allows nothing in front of: `param(...)` (and the [attributes] before it), `using`,
-# and the named blocks of a script (`begin {`, `process {` ...)
-_PS_FIRST_WORD = re.compile(r"(?:param\s*(?:\(|\Z)|using\s|(?:begin|process|end|clean|dynamicparam)\s*(?:\{|\Z))",
-                            re.I)
+# PowerShell allows nothing in front of a script's `param(...)` (and the [attributes] before it) or
+# its named blocks (`begin {`, `process {` ...), but a script block may start with them; `using`
+# statements must come before everything, comments aside (learn.microsoft.com, about_Using, read
+# 2026-12-28), so they, and the comments at the top (#Requires, help), stay where they are.
+_PS_USING = re.compile(r"using[ \t]+(namespace|module|assembly)[ \t]+(?:@\{[^{}]*\}|(?!@\{)[^\r\n;]*)[ \t]*"
+                       r"(?:;|\r?\n|\Z)", re.I)
+_PS_USING_WORD = re.compile(r"using(?:\s|\Z)", re.I)
+_PS_PARAM = re.compile(r"param\s*\(", re.I)
+_PS_PARAM_AT_END = re.compile(r"param\s*\Z", re.I)
+_PS_BLOCK = re.compile(r"(?:begin|process|end|clean|dynamicparam)\s*\{", re.I)
+_PS_SQ, _PS_DQ = "'\u2018\u2019\u201a\u201b", '"\u201c\u201d\u201e'     # PowerShell's quote marks
+_PS_HERE_END = {q: re.compile("\n[" + re.escape(q) + "]@") for q in (_PS_SQ, _PS_DQ)}   # a here-string ends
+_PS_CLOSER = {"(": ")", "[": "]", "{": "}"}
+# a command that must start with param(...) or named blocks runs inside a script block, with the
+# prefix in front of it; with param(...) and statements, the status of its last command ($?) is
+# kept, so a failing command still ends as a failure (pwsh -Command exits 1 when the last $? is false)
+PS_OPEN = "& {\n"
+PS_OPEN_KEEPING_STATUS = "$global:STUNTKEY_OK = $null; & {\n"
+PS_CLOSE = "\n}"
+PS_CLOSE_KEEPING_STATUS = ("\n$global:STUNTKEY_OK = $?\n}; if ($global:STUNTKEY_OK -eq $false) "
+                           "{ Write-Error 'stuntkey: the last command failed' -ErrorAction SilentlyContinue }")
 NOTE = ("stuntkey started this command without {names} from your environment ({what}). If the "
         "command needed one, ask the person to run it with `stuntkey run <service> -- <command>`.")
 SESSION_NOTE = ("stuntkey: the Bash commands in this session start with {names} empty ({what}). If a "
@@ -118,7 +140,7 @@ SESSION_DAYS = 7         # a session is forgotten this long after it started or 
 SWEEP_EVERY = 3600       # seconds between two sweeps of the files of forgotten sessions
 SWEEP_MAX = 5000         # files looked at in one sweep
 # the only names the sweep may take away: those this module makes (see _session_path)
-_OUR_FILE = re.compile(r"\A[0-9a-f]{32}\.(?:start|bash|powershell)\Z")
+_OUR_FILE = re.compile(r"\A[0-9a-f]{32}\.(?:start|bash|powershell|psusing|psmodule)\Z")
 SEEN_ENV = "STUNTKEY_ENV_FILE_SEEN"        # its line in CLAUDE_ENV_FILE holds the session's id
 SHELL_ENV = "STUNTKEY_SHELL"               # the change to a PowerShell command sets it: see prefix()
 SHELL_MARK = f"$env:{SHELL_ENV} = 'powershell'; "
@@ -624,79 +646,234 @@ def prefix(names) -> str:
     return "".join(f"$env:{n} = $null; " for n in names) + SHELL_MARK
 
 
-def _first_word(line: str) -> bool:
-    """Does this line begin, after spaces and [attributes] (brackets inside them too, as in
-    [OutputType([string])]) and a <# comment #>, with what PowerShell allows nothing before?"""
-    i, n = 0, len(line)
-    while True:
-        while i < n and line[i] in " \t\r\ufeff":
+def _skip_string(text: str, i: int) -> int:
+    """text[i] opens a PowerShell string: the index after it, or -1 when it is not closed. A
+    quote doubled is one quote; in a double-quoted string a backtick escapes the next character,
+    and $( ... ) is code, read as such."""
+    quotes = _PS_SQ if text[i] in _PS_SQ else _PS_DQ
+    double = quotes is _PS_DQ
+    i, n = i + 1, len(text)
+    while i < n:
+        c = text[i]
+        if double and c == "`":
+            i += 2
+        elif double and text.startswith("$(", i):
+            i = _skip_balanced(text, i + 1)
+            if i < 0:
+                return -1
+        elif c in quotes:
+            if i + 1 < n and text[i + 1] in quotes:
+                i += 2
+            else:
+                return i + 1
+        else:
             i += 1
-        if line.startswith("<#", i):
-            end = line.find("#>", i + 2)
+    return -1
+
+
+def _skip_here_string(text: str, i: int) -> int:
+    """text[i:i+2] is @' or @" : the index after the here-string it opens, -1 when it is not
+    closed, or i + 1 when it is not one (the opening must end its line)."""
+    quotes = _PS_SQ if text[i + 1] in _PS_SQ else _PS_DQ
+    j = i + 2
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j < len(text) and text[j] not in "\r\n":
+        return i + 1
+    m = _PS_HERE_END[quotes].search(text, j)
+    return m.end() if m else -1
+
+
+def _skip_balanced(text: str, i: int) -> int:
+    """text[i] is (, [ or {: the index after the bracket that closes it, past strings, here-strings,
+    comments and escapes; -1 when it is not closed, or the brackets do not match."""
+    want, i, n = [_PS_CLOSER[text[i]]], i + 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == "`":
+            i += 2
+        elif c in _PS_SQ or c in _PS_DQ:
+            i = _skip_string(text, i)
+        elif c == "@" and i + 1 < n and (text[i + 1] in _PS_SQ or text[i + 1] in _PS_DQ):
+            i = _skip_here_string(text, i)
+        elif text.startswith("<#", i):
+            end = text.find("#>", i + 2)
+            i = end + 2 if end >= 0 else -1
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\r\n;(){}[],|"):
+            end = text.find("\n", i)
+            i = end + 1 if end >= 0 else -1
+        elif c in _PS_CLOSER:
+            want.append(_PS_CLOSER[c])
+            i += 1
+        elif c in ")]}":
+            if c != want.pop():
+                return -1
+            i += 1
+            if not want:
+                return i
+        else:
+            i += 1
+        if i < 0:
+            return -1
+    return -1
+
+
+def _skip_space(text: str, i: int) -> int:
+    """Past spaces, line ends and comments; -1 inside a comment that is not closed."""
+    n = len(text)
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text.startswith("<#", i):
+            end = text.find("#>", i + 2)
             if end < 0:
-                return False
+                return -1
             i = end + 2
+        elif text[i] == "#":
+            end = text.find("\n", i)
+            if end < 0:
+                return n
+            i = end + 1
+        else:
+            break
+    return i
+
+
+def split_lead(text: str) -> tuple:
+    """(what must stay at the top of a PowerShell script, the rest, whether the top loads code):
+    the comments and blank lines at the very start (#Requires, help) and the `using` statements,
+    which must come before every other statement. `using module` and `using assembly` load what
+    they name when the script starts, before any statement of it runs. Spaces before the first
+    statement stay with the rest; a comment with no line end after it is not taken."""
+    i = end = 0
+    loads = False
+    n = len(text)
+    while True:
+        j = i
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+        if text.startswith("<#", j):
+            k = text.find("#>", j + 2)
+            if k < 0:
+                break
+            i = end = k + 2
             continue
-        if i < n and line[i] == "[":
-            depth = 0
-            while i < n:
-                if line[i] == "[":
-                    depth += 1
-                elif line[i] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                i += 1
-            if i >= n:
-                return False
-            i += 1
+        if j < n and text[j] == "#":
+            k = text.find("\n", j)
+            if k < 0:
+                break
+            i = end = k + 1
             continue
-        return bool(_PS_FIRST_WORD.match(line, i))
+        m = _PS_USING.match(text, j)
+        if not m:
+            break
+        loads = loads or m.group(1).lower() in ("module", "assembly")
+        i = end = m.end()
+    return text[:end], text[end:], loads
 
 
-def must_stay_first(command: str) -> bool:
-    """True when a line of this PowerShell command starts with `param(`, `using` or a named block
-    (`begin {` ...): nothing may come before those, so the command is left as it is. Any line,
-    not only the first statement: a command is never broken by a prefix in the wrong place."""
-    return any(_first_word(line) for line in command.split("\n"))
+def first_statement(text: str) -> str:
+    """What a PowerShell script starts with, to know how to put the prefix in front of it:
+    "plain" (anything else: the prefix goes right in front); "param" (`param(...)`, with
+    [attributes] before it, then statements: run inside a script block, its status kept);
+    "blocks" (named blocks, alone or after param(...), or a start that cannot be read for sure:
+    run inside a script block); "using" (a `using` statement split_lead() could not read: nothing
+    may come before it)."""
+    i = _skip_space(text, 0)
+    if i < 0:
+        return "plain"                         # all of it in a comment that is never closed
+    if _PS_USING_WORD.match(text, i):
+        return "using"
+    attributes = False
+    while i < len(text) and text[i] == "[":
+        j = _skip_balanced(text, i)
+        if j < 0:
+            return "blocks"
+        attributes = True
+        i = _skip_space(text, j)
+        if i < 0:
+            return "blocks"
+    if _PS_BLOCK.match(text, i):
+        return "blocks"
+    if not _PS_PARAM.match(text, i):
+        if attributes and _PS_PARAM_AT_END.match(text, i):
+            return "blocks"
+        return "plain"
+    j = _skip_balanced(text, text.index("(", i))
+    if j < 0:
+        return "blocks"
+    k = _skip_space(text, j)
+    return "blocks" if k < 0 or _PS_BLOCK.match(text, k) else "param"
 
 
-def rewrite(payload, environ=None, home: str | None = None, value_test=None, err=None) -> dict | None:
-    """The hookSpecificOutput that starts this PowerShell call without the key variables, or
-    None: off, the change turned off ("powershell": false; powershell_notice() says when that
-    leaves the keys), not such a call, nothing to remove, the changed call sent again, or a
-    command that must start with `param` or `using` (said on stderr). Every command alike: none
-    is let through with its variables because of what it says. Never a permission decision. Bash
-    is not changed: its key variables are emptied when the session starts (session_start).
+def changed_command(body: str, head: str) -> tuple:
+    """(the command with `head` in front of what it runs, or None when it cannot be; what to tell
+    the person once, or ""). The top of the script (split_lead) stays where it is; a script that
+    starts with param(...) or named blocks runs inside a script block, `& { ... }`, which may."""
+    lead, rest, loads = split_lead(body)
+    if rest.startswith(head):
+        return body, ""                        # (the changed call, sent again: the caller leaves it)
+    kind = first_statement(rest)
+    if kind == "using":
+        return None, "psusing"
+    sep = "\n" if lead and not lead.endswith(("\n", ";", "#>")) else ""
+    if kind == "param":
+        new = lead + sep + head + PS_OPEN_KEEPING_STATUS + rest + PS_CLOSE_KEEPING_STATUS
+    elif kind == "blocks":
+        new = lead + sep + head + PS_OPEN + rest + PS_CLOSE
+    else:
+        new = lead + sep + head + rest
+    return new, "psmodule" if loads else ""
+
+
+PS_TOLD = {"psusing": ("stuntkey: a PowerShell command in this session starts with a `using` statement that "
+                       "stuntkey could not read to its end, and nothing may come before one, so it was left as "
+                       "it was: it starts with your keys. Write the `using` line on a line of its own."),
+           "psmodule": ("stuntkey: a PowerShell command in this session starts with `using module` or `using "
+                        "assembly`, which PowerShell loads before anything else in the command runs, so what it "
+                        "loads starts with your keys; the rest of the command starts without them.")}
+
+
+def powershell_answer(payload, environ=None, home: str | None = None, value_test=None, err=None) -> tuple:
+    """(the hookSpecificOutput that starts this PowerShell call without the key variables, or None;
+    the words to show the person, or ""). None: off, the change turned off ("powershell": false;
+    powershell_notice() says when that leaves the keys), not such a call, nothing to remove, the
+    changed call sent again, or a `using` statement that cannot be read (said once per session).
+    Every command alike: none keeps its variables because of what it says. Never a permission
+    decision. Bash is not changed: its key variables are emptied when the session starts.
     `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
-        return None
+        return None, ""
     args = payload.get("tool_input")
     if (payload.get("tool_name") != "PowerShell" or not isinstance(args, dict)
             or not isinstance(args.get("command"), str)):
-        return None
+        return None, ""
     keep = setting(home)
     if keep is None or not powershell_change(home):
-        return None
+        return None, ""
     command = args["command"]
     bom = "\ufeff" if command.startswith("\ufeff") else ""
     body = command[len(bom):]
     found = plan(_environ(environ), value_test(CHECK_SECONDS) if value_test else None, keep)
     if not found.names:
         _say(err, found)
-        return None
+        return None, ""
     head = prefix(found.names)
-    if body.startswith(head):           # the changed call, sent again: it takes them away itself
-        return None
+    new, told = changed_command(body, head)
+    if new == body:
+        return None, ""                       # the changed call, sent again: it takes them away itself
     _say(err, found)
-    if must_stay_first(body):
-        (sys.stderr if err is None else err).write(
-            f"stuntkey: this PowerShell command was left as it was, so it still starts with "
-            f"{_listed(found.names)}: it has a line that begins with `param(`, `using` or a named "
-            "block, and PowerShell allows nothing before those.\n")
-        return None
-    return {"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + head + body},
-            "additionalContext": _note(NOTE, found.names)}
+    sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+    words = PS_TOLD.get(told, "") if told and (not sid or _first_time(home, sid, told)) else ""
+    if new is None:
+        return None, words
+    return ({"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + new},
+             "additionalContext": _note(NOTE, found.names)}, words)
+
+
+def rewrite(payload, environ=None, home: str | None = None, value_test=None, err=None) -> dict | None:
+    """powershell_answer() without the words for the person."""
+    return powershell_answer(payload, environ, home, value_test, err)[0]
 
 
 # ---- stuntkey doctor ------------------------------------------------------------------------
