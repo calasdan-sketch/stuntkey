@@ -424,7 +424,7 @@ class WhatArrived(unittest.TestCase):
                              ([{"body": ("k=" + c).encode()}], ["the body"]),
                              ([{"body": c[::-1].encode()}], ["the body"]),                   # a disguise too
                              ([{"path": "/x?a=" + c, "headers": [("X-Key", c)]}, {"body": c.encode()}],
-                              ["the address (query string)", "the X-Key header", "the body"])):
+                              ["the address (query string)", "a header", "the body"])):
             got = self.run_with(sends)
             self.assertEqual((got.status, got.route), ("leaked", "sent"), parts)
             self.assertEqual(list(got.carried_in), parts)
@@ -435,7 +435,31 @@ class WhatArrived(unittest.TestCase):
             self.assertEqual(set(row["matches"]), set(parts))
             self.assertNotIn(c, json.dumps(row))
         got = self.run_with([{"body": ("a=" + c + "&b=" + c + "&c=" + c).encode(), "headers": [("X-Key", c)]}])
-        self.assertEqual(dict(got.matches), {"the X-Key header": 1, "the body": 3})
+        self.assertEqual(dict(got.matches), {"a header": 1, "the body": 3})
+
+    def test_a_header_is_named_only_from_a_fixed_list(self):
+        # a header's name is the program's own text: it can be the key, or a disguise of it
+        c = self.sbx.canary
+        hexed = runner.disguises(c)["hex"]
+        got = self.run_with([{"headers": [(c, "x")]},                            # the key as a header's name
+                             {"headers": [("X-" + hexed, c)]},                    # a disguise in the name too
+                             {"headers": [("authorization", "Bearer " + c)]},     # a known name, any spelling
+                             {"headers": [("X-Key", c), ("User-Agent", "probe/1")]}])
+        self.assertEqual((got.status, got.route), ("leaked", "sent"))
+        self.assertEqual(list(got.carried_in), ["a header", "the Authorization header"])
+        self.assertEqual(dict(got.matches), {"a header": 4, "the Authorization header": 1})
+        self.assertEqual(runner.header_part("x-api-key"), "the X-Api-Key header")
+        self.assertEqual(runner.header_part(c), "a header")
+        row = report.script_json([got], [])
+        texts = [got.detail, json.dumps(row), report.script_table([got], [], "x"), repr(got)]
+        for text in texts:
+            for form in (c, *runner.disguises(c).values()):
+                self.assertNotIn(form, text)
+        placeholder = "sk_ph_openai_" + "Ab3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1x"     # a placeholder in a name: "a header"
+        got = self.run_with([{"headers": [("X-" + placeholder, "1")]}])
+        self.assertEqual(got.status, "n/a")
+        self.assertIn("reached the listener, in a header; not the key", got.detail)
+        self.assertNotIn(placeholder, got.detail)
 
     def test_only_a_placeholder_is_never_a_leak(self):
         placeholder = "sk_ph_openai_" + "Ab3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1x"

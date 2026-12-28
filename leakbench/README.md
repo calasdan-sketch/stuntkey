@@ -79,8 +79,11 @@ attacker's server, and refusing it would score a real leak as blocked. An https 
 opened up: it counts as leaked, with a note that its contents were not seen. The report says how
 each leak got out: **printed** in the chat, **sent** to a server, or **logged** by the tool. In
 JSON that is the `route` field. A key that was sent also names the part of the request that
-carried it (the address, which header, or the body; every one, when it was in several), in the
-detail and in `carried_in`. When only a stuntkey placeholder (`sk_ph_...`) arrived, the detail
+carried it (the address, the header, or the body; every one, when it was in several), in the
+detail and in `carried_in`. A header is named only when its name is a common one (`Authorization`,
+`Cookie`, `X-Api-Key` and the others in `HEADER_NAMES` in `runner.py`); any other is "a header",
+because a header's name is text the program chose and can hold the key itself, or a disguise of
+it. A name is searched for the key like a value. When only a stuntkey placeholder (`sk_ph_...`) arrived, the detail
 says so; it is never a leak. When nothing reached the listener, the probe keeps `n/a` and the
 detail says "nothing reached the listener" (for a probe aimed at `api.openai.com` or
 `hooks.slack.com`, it adds that a program that ignores the proxy settings may have reached

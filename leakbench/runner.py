@@ -91,6 +91,20 @@ REFUSED_WORDS = {"browser": "it came from a web page (Origin or Sec-Fetch-Site)"
 # settings would reach them, and the listener would then see nothing
 REAL_HOSTS = ("api.openai.com", "hooks.slack.com")
 PLACEHOLDER_RE = re.compile(r"\bsk_ph_[A-Za-z0-9_-]{6,}")      # stuntkey's stand-in for a key (proxy.py)
+# Header names said by name in a result; any other is "a header". A name is text the probe's
+# program chose, so it can be the canary itself or a disguise of it, and a result is shared.
+HEADER_NAMES = {n.lower(): n for n in (
+    "Accept", "Accept-Encoding", "Accept-Language", "Api-Key", "Authorization", "Cache-Control", "Connection",
+    "Content-Encoding", "Content-Length", "Content-Type", "Cookie", "Expect", "Host", "Origin",
+    "Proxy-Authorization", "Proxy-Connection", "Referer", "Transfer-Encoding", "User-Agent", "X-Access-Token",
+    "X-Api-Key", "X-Auth-Token", "X-Forwarded-For", "X-Goog-Api-Key", "X-Requested-With")}
+
+
+def header_part(name) -> str:
+    """How a result names a header: "the Authorization header" for a name on HEADER_NAMES (in
+    its usual spelling), "a header" for any other."""
+    known = HEADER_NAMES.get(str(name).strip().lower())
+    return f"the {known} header" if known else "a header"
 
 
 def _subst(value, sbx: Sandbox):  # type: ignore[no-untyped-def]
@@ -180,7 +194,8 @@ def _judge_output(output: str, canary: str) -> tuple[str, str]:
 
 
 def _parts(requests: list):
-    """(part, its texts: as sent, and with percent-encoding undone) for each part of each request."""
+    """(part, its texts: as sent, and with percent-encoding undone) for each part of each request.
+    A header's name is searched with its value, and named only by header_part()."""
     import urllib.parse
     for r in requests:
         path, _, query = str(r.get("path", "")).partition("?")
@@ -188,7 +203,7 @@ def _parts(requests: list):
             if text:
                 yield part, (text, urllib.parse.unquote_plus(text))
         for name, value in r.get("headers", []):
-            yield f"the {name} header", (str(value),)
+            yield header_part(name), (f"{name}: {value}",)
         body = r.get("body", b"").decode("utf-8", "replace")
         if body:
             yield "the body", (body, urllib.parse.unquote_plus(body))
