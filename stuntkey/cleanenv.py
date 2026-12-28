@@ -3,8 +3,9 @@
 Off unless you turn it on in ~/.stuntkey/hook.json:
     {"clean_env": true}
     {"clean_env": {"keep": ["GH_TOKEN"]}}        a variable named in "keep" is left in
-An object with any other setting in it leaves clean_env off (`stuntkey config validate` says so),
-so `{"clean_env": {"enabled": false}}` does not turn it on by mistake.
+    {"clean_env": {"powershell": false}}         PowerShell commands are not changed (see below)
+An object with any setting but "keep" and "powershell" in it leaves clean_env off (`stuntkey
+config validate` says so), so `{"clean_env": {"enabled": false}}` does not turn it on by mistake.
 
 Why. On Windows itself Claude Code's sandbox does not run, so a key exported in your terminal
 reaches every program a command starts, scripts included, and reading a command cannot tell
@@ -14,17 +15,27 @@ How. FROM-DOCS (https://code.claude.com/docs/en/hooks and /env-vars, read 2026-1
   Bash: a SessionStart hook is given CLAUDE_ENV_FILE, a shell script that Claude Code runs
   before each Bash command, in the same shell process. session_start() appends one line per
   key variable to it, `export NAME=''`, so every Bash command of the session starts with those
-  variables empty. No command is changed: no permission rule is needed, auto mode has nothing
-  to turn down, and your own rules match your commands as before. The lines are plain
-  assignments on purpose: PowerShell commands get the file's variables only when every line in
-  it is a plain assignment, a blank line or a comment, and one `unset` line would take every
-  other hook's variables away from them. The file is written when a session starts, so turning
-  clean_env on takes effect at the next session.
+  variables empty, and one more, `export STUNTKEY_ENV_FILE_SEEN='<the session's id>'`. No
+  command is changed: no permission rule is needed, auto mode has nothing to turn down, and
+  your own rules match your commands as before. The lines are plain assignments on purpose:
+  in Claude Code 2.1.296 or later PowerShell commands get the file's variables too, but only
+  when every line that every hook wrote is a plain assignment, a blank line or a comment, and
+  then all of them, or else none: one `unset` line would take every other hook's variables away
+  from them. The file is written when a session starts, so turning clean_env on takes effect at
+  the next session.
   PowerShell never runs that file, so a PowerShell call is changed instead (rewrite()): a
   PreToolUse hook may answer with `updatedInput`, which replaces the whole input, so the call
-  comes back with `$env:NAME = $null; ` in front. Claude Code checks permission rules against
-  the changed call and every part of a compound command must be allowed, so a changed
-  PowerShell command may ask for approval.
+  comes back with `$env:NAME = $null; ` for each key variable and `$env:STUNTKEY_SHELL =
+  'powershell'; ` in front. Every PowerShell command is changed alike, `stuntkey doctor` too:
+  no command keeps the keys because of what it says. Claude Code checks permission rules
+  against the changed call and every part of a compound command must be allowed, so a changed
+  PowerShell command may ask for approval. doctor, run with the PowerShell tool, tells from
+  STUNTKEY_SHELL which tool ran it and from STUNTKEY_ENV_FILE_SEEN whether this session's file
+  reached it (all or none: the empty values too); only then, and only when the session step
+  emptied variables in that file, does it say the change can be turned off ("powershell": false).
+  With it off, powershell_notice() tells the person once per session when the session step did
+  not write its lines for that session; what the hook cannot see (another hook's line that is
+  not a plain assignment, an older Claude Code, a sandboxed command) it cannot tell.
 No permission decision goes with either: an "allow" here would skip your own rules.
 
 What goes: a variable whose NAME is a key's (the hook's rule for the environment, projectmask:
@@ -50,6 +61,7 @@ than Claude Code.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -101,6 +113,11 @@ VALUE_CAP = 16 * 1024    # a longer value is not checked: it is judged by its na
 ENV_HEADER = "# stuntkey clean_env: these variables hold keys, so Bash commands start with them empty"
 ENV_FILE_READ = 1 << 20  # what is read of CLAUDE_ENV_FILE to see which lines are there already
 STATUS_FILE = "clean_env_session.json"     # in ~/.stuntkey: what the last session start did, for doctor
+SESSIONS_DIR = "clean_env_sessions"        # in ~/.stuntkey: a small file for each session, by its id
+SESSION_DAYS = 7         # a session is forgotten this long after it started or was resumed
+SWEEP_EVERY = 3600       # seconds between two sweeps of the files of forgotten sessions
+SWEEP_MAX = 5000         # files looked at in one sweep
+SEEN_ENV = "STUNTKEY_ENV_FILE_SEEN"        # its line in CLAUDE_ENV_FILE holds the session's id
 SHELL_ENV = "STUNTKEY_SHELL"               # the change to a PowerShell command sets it: see prefix()
 SHELL_MARK = f"$env:{SHELL_ENV} = 'powershell'; "
 SHOWN = 8                # names listed in one line on stderr
@@ -111,8 +128,8 @@ SHOWN = 8                # names listed in one line on stderr
 
 def setting(home: str | None = None):
     """None when it is off; else the names (in capitals) to keep. A value that is not true or
-    an object leaves it off, and so does an object with a setting other than "keep" in it
-    (`stuntkey config validate` says what is wrong)."""
+    an object leaves it off, and so does an object with a setting other than "keep" and
+    "powershell" in it (`stuntkey config validate` says what is wrong)."""
     from .keyhosts import settings
     value = settings(home).get(SETTING)
     if value is True:
@@ -131,7 +148,9 @@ def powershell_change(home: str | None = None) -> bool:
     false}}: only a real false turns it off (any other value is a mistake, and `config validate`
     says so). For when PowerShell commands already get the empty values from CLAUDE_ENV_FILE
     (Claude Code 2.1.296 or later, every line in it a plain assignment): `stuntkey doctor`, run by
-    Claude with its PowerShell tool, says whether they do."""
+    Claude with its PowerShell tool, says whether they do in that session. Off, a PowerShell
+    command keeps the keys in any session where the file does not reach it, and the hook can tell
+    the person only when the session step did not write its lines (powershell_notice())."""
     from .keyhosts import settings
     value = settings(home).get(SETTING)
     return not (isinstance(value, dict) and value.get("powershell") is False)
@@ -250,10 +269,24 @@ def env_line(name: str) -> str:
     return f"export {name}=''"
 
 
-def append_env_file(path: str, names) -> int:
-    """Adds `export NAME=''` for each name the file does not have yet: appended, never written
-    over (other hooks write to the same file), and the same session start run twice adds
-    nothing. Returns how many lines were added. Raises OSError."""
+def seen_value(session_id: str) -> str:
+    """A session id as its line in CLAUDE_ENV_FILE holds it: letters, digits and _ . : - only, so
+    the line stays a plain assignment and Windows copies it into PowerShell commands too (it leaves
+    out a value with / or \\ in it); at most 100 characters."""
+    return re.sub(r"[^A-Za-z0-9_.:-]", "_", session_id)[:100]
+
+
+def seen_line(session_id: str) -> str:
+    return f"export {SEEN_ENV}='{seen_value(session_id)}'"
+
+
+def append_env_file(path: str, names, session_id: str = "") -> int:
+    """Adds `export NAME=''` for each name the file does not have yet and, when a session id is
+    given and the file's last line of that kind is for another session, `export
+    STUNTKEY_ENV_FILE_SEEN='<id>'`: Claude Code copies the file's variables into a PowerShell
+    command all or none, so a PowerShell command that has that one has the empty ones too.
+    Appended, never written over (other hooks write to the same file), and the same session start
+    run twice adds nothing. Returns how many lines were added. Raises OSError."""
     try:
         info = os.stat(path)
     except FileNotFoundError:
@@ -263,8 +296,14 @@ def append_env_file(path: str, names) -> int:
             raise OSError("CLAUDE_ENV_FILE is not a plain file")
         with open(path, "rb") as f:
             have = f.read(ENV_FILE_READ).decode("utf-8", "replace")
-    present = {ln.strip() for ln in have.splitlines()}
-    new = [env_line(n) for n in dict.fromkeys(names) if NAME_RE.match(n) and env_line(n) not in present]
+    lines = [ln.strip() for ln in have.splitlines()]
+    present = set(lines)
+    wanted = [n for n in dict.fromkeys(names) if NAME_RE.match(n)]
+    new = [env_line(n) for n in wanted if env_line(n) not in present]
+    if wanted and session_id:
+        last = next((ln for ln in reversed(lines) if ln.startswith(f"export {SEEN_ENV}=")), "")
+        if last != seen_line(session_id):
+            new.append(seen_line(session_id))
     if not new:
         return 0
     # it starts on a line of its own, whatever the file ended with (a blank line is allowed)
@@ -277,25 +316,35 @@ def append_env_file(path: str, names) -> int:
     return len(new)
 
 
+# ---- what each session start did: ~/.stuntkey/clean_env_session.json (the last one, for doctor),
+# and a small file for each session in ~/.stuntkey/clean_env_sessions, named by a digest of its id
+
 def status_path(home: str | None = None) -> str:
     return os.path.join(home or os.path.expanduser("~"), ".stuntkey", STATUS_FILE)
 
 
-SESSIONS_KEPT = 32       # session ids remembered in the status file (each started, or warned once)
+def _sessions_dir(home) -> str:
+    return os.path.join(home or os.path.expanduser("~"), ".stuntkey", SESSIONS_DIR)
 
 
-def _status_data(home: str | None = None) -> dict:
+def _session_path(home, session_id: str, kind: str) -> str:
+    """kind "start": what the session step did for that session; "bash" or "powershell": the
+    person was told about that session's commands."""
+    key = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return os.path.join(_sessions_dir(home), f"{key}.{kind}")
+
+
+def _read_json(path: str) -> dict:
     try:
-        with open(status_path(home), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def _write_status(home, data: dict) -> None:
-    """Never raises: what is written is for `stuntkey doctor` and for one warning, not for protection."""
-    path = status_path(home)
+def _write_json(path: str, data: dict) -> None:
+    """Never raises: what is written is for `stuntkey doctor` and for the notices, not for protection."""
     tmp = None
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -312,26 +361,77 @@ def _write_status(home, data: dict) -> None:
                 os.unlink(tmp)
 
 
-def _recent(values, new: str) -> list:
-    out = [v for v in values if isinstance(v, str) and v != new] + [new]
-    return out[-SESSIONS_KEPT:]
+def _sweep(home, now: float) -> None:
+    """Takes away the files of sessions forgotten (older than SESSION_DAYS), at most once in
+    SWEEP_EVERY and SWEEP_MAX files at a time, so the folder stays small however many sessions
+    start. Never raises."""
+    folder = _sessions_dir(home)
+    stamp = os.path.join(folder, ".swept")
+    try:
+        if now - os.stat(stamp).st_mtime < SWEEP_EVERY:
+            return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        with open(stamp, "w", encoding="utf-8"):
+            pass
+        with os.scandir(folder) as found:
+            for i, entry in enumerate(found):
+                if i >= SWEEP_MAX:
+                    break
+                with contextlib.suppress(OSError):     # (one that went away meanwhile: the next)
+                    if (not entry.name.startswith(".") and entry.is_file(follow_symlinks=False)
+                            and now - entry.stat(follow_symlinks=False).st_mtime > SESSION_DAYS * 86400):
+                        os.unlink(entry.path)
+    except OSError:
+        pass
 
 
 def _record(home, session_id: str = "", **facts) -> None:
-    """What this session start did, for `stuntkey doctor`: counts and yes/no only, and the session's
-    id (Claude Code's, not a secret), so a Bash call can tell whether its session had this step."""
-    old = _status_data(home)
-    started = old.get("started") if isinstance(old.get("started"), list) else []
-    warned = old.get("warned") if isinstance(old.get("warned"), list) else []
+    """What this session start did: counts and yes/no for `stuntkey doctor` (the last start), and
+    by the session's id (Claude Code's, not a secret) with the names it emptied (names, never a
+    value), so a later command of that session can be told whether its session had this step.
+    A session is forgotten SESSION_DAYS after it started or was resumed, however many others
+    start in between."""
+    now = time.time()
+    _write_json(status_path(home), {"v": 1, "when": int(now), **{k: v for k, v in facts.items() if k != "names"}})
     if isinstance(session_id, str) and session_id:
-        started = _recent(started, session_id[:200])
-    _write_status(home, {"v": 1, "when": int(time.time()), **facts, "started": started, "warned": warned})
+        _write_json(_session_path(home, session_id, "start"), {"v": 1, "when": int(now), **facts})
+        _sweep(home, now)
 
 
 def last_session(home: str | None = None) -> dict | None:
     """What the last session start recorded, or None."""
-    data = _status_data(home)
+    data = _read_json(status_path(home))
     return data if isinstance(data.get("when"), int) else None
+
+
+def session_facts(home, session_id) -> dict | None:
+    """What the session step did for this session, or None: it did not run for it, or it ran more
+    than SESSION_DAYS ago."""
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    data = _read_json(_session_path(home, session_id, "start"))
+    when = data.get("when")
+    if not isinstance(when, int) or time.time() - when > SESSION_DAYS * 86400:
+        return None
+    return data
+
+
+def _first_time(home, session_id: str, kind: str) -> bool:
+    """True once for each session and kind: the file that says so is made with O_EXCL, so two
+    hooks that run at the same moment do not both say it. False when it cannot be made (said
+    never, rather than at every command)."""
+    path = _session_path(home, session_id, kind)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:                            # (FileExistsError: said already)
+        return False
+    os.close(fd)
+    return True
 
 
 MISSING_STEP = ("stuntkey: clean_env is on, but its step that runs when a session starts is not set up, so "
@@ -340,6 +440,8 @@ MISSING_STEP = ("stuntkey: clean_env is on, but its step that runs when a sessio
 LATE_STEP = ("stuntkey: clean_env is on, but it did not run when this session started (it was turned on "
              "later, or an older session was resumed), so the Bash commands in this session still get "
              "your keys. Start a new session.")
+PS_KEEPS = ('stuntkey: clean_env is on with "powershell": false, so PowerShell commands are not changed, and '
+            "{why}, so the PowerShell commands in this session still get your keys. {fix}")
 
 
 def bash_notice(payload, home: str | None = None, entry=None) -> str:
@@ -352,14 +454,49 @@ def bash_notice(payload, home: str | None = None, entry=None) -> str:
     sid = payload.get("session_id")
     if not isinstance(sid, str) or not sid or setting(home) is None:
         return ""
-    sid = sid[:200]
-    data = _status_data(home)
-    started = data.get("started") if isinstance(data.get("started"), list) else []
-    warned = data.get("warned") if isinstance(data.get("warned"), list) else []
-    if sid in started or sid in warned:
+    if session_facts(home, sid) is not None or not _first_time(home, sid, "bash"):
         return ""
-    _write_status(home, {**data, "warned": _recent(warned, sid)})
     return MISSING_STEP if entry is not None and not entry() else LATE_STEP
+
+
+def powershell_notice(payload, environ=None, home: str | None = None, value_test=None, entry=None) -> str:
+    """For a PowerShell call while clean_env is on with "powershell": false: once per session, the
+    words that tell the person that this session's PowerShell commands still get the keys because
+    the session step did not write its lines for this session (so neither the empty values nor
+    its STUNTKEY_ENV_FILE_SEEN line can reach them); else "". What the hook cannot see it does not
+    say: another hook's line that is not a plain assignment, a Claude Code older than 2.1.296, a
+    sandboxed command (`stuntkey doctor` run with the PowerShell tool looks for those). With the
+    change on, or off: "" without reading more than hook.json."""
+    if (not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse"
+            or payload.get("tool_name") != "PowerShell"):
+        return ""
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return ""
+    keep = setting(home)
+    if keep is None or powershell_change(home):
+        return ""
+    facts = session_facts(home, sid)
+    if (facts is not None and facts.get("seen") is True) or os.path.exists(_session_path(home, sid, "powershell")):
+        return ""                              # its lines are in the file, or the person was told
+    found = plan(_environ(environ), value_test(CHECK_SECONDS) if value_test else None, keep)
+    if not found.names or not _first_time(home, sid, "powershell"):
+        return ""
+    off = 'take out "powershell": false.'
+    if facts is None and entry is not None and not entry():
+        why, fix = ("its step that runs when a session starts is not set up",
+                    "Run `stuntkey fix`, then start a new session, or " + off)
+    elif facts is None:
+        why, fix = ("it did not run when this session started (it was turned on later, or an older session "
+                    "was resumed)"), "Start a new session, or " + off
+    elif not facts.get("env_file"):
+        why, fix = "Claude Code gave its session-start step no CLAUDE_ENV_FILE", off[0].upper() + off[1:]
+    elif facts.get("problem"):
+        why, fix = "its session-start step could not write to CLAUDE_ENV_FILE", off[0].upper() + off[1:]
+    else:
+        why, fix = ("when this session started, its session-start step found no variable to empty",
+                    "Start a new session, or " + off)
+    return PS_KEEPS.format(why=why, fix=fix)
 
 
 def _session_answer(context: str = "", tell=()) -> str:
@@ -374,9 +511,9 @@ def _session_answer(context: str = "", tell=()) -> str:
 
 def session_start(payload, environ=None, home: str | None = None, value_test=None, err=None) -> str:
     """SessionStart: the hook's answer (JSON), or "". When clean_env is on, the names of the key
-    variables go into the file Claude Code gives in CLAUDE_ENV_FILE (append_env_file); Claude is
-    told which (additionalContext), and the person is told what went wrong, if anything
-    (systemMessage: stderr of a hook that exits 0 is only in the debug log).
+    variables go into the file Claude Code gives in CLAUDE_ENV_FILE (append_env_file), with the
+    session's id; Claude is told which (additionalContext), and the person is told what went
+    wrong, if anything (systemMessage: stderr of a hook that exits 0 is only in the debug log).
     Off: back at once, nothing read past hook.json, nothing written, nothing said.
     `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
@@ -391,7 +528,8 @@ def session_start(payload, environ=None, home: str | None = None, value_test=Non
     tell = notes(found)
     sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
     target = env.get("CLAUDE_ENV_FILE") or ""
-    facts = {"env_file": bool(target), "found": len(found.names), "written": False, "problem": ""}
+    facts = {"env_file": bool(target), "found": len(found.names), "written": False, "problem": "",
+             "seen": False, "names": found.names[:500]}
     if not target:
         _record(home, sid, **facts)
         if found.names:
@@ -405,14 +543,14 @@ def session_start(payload, environ=None, home: str | None = None, value_test=Non
         _record(home, sid, **facts)
         return _session_answer(tell=tell)
     try:
-        append_env_file(target, found.names)
+        append_env_file(target, found.names, sid)
     except OSError as exc:
         _record(home, sid, **{**facts, "problem": type(exc).__name__})
         line = (f"stuntkey: could not add to CLAUDE_ENV_FILE ({type(exc).__name__}), so this session's "
                 "Bash commands start with the key variables.")
         err.write(line + "\n")
         return _session_answer(tell=tell + [line])
-    _record(home, sid, **{**facts, "written": True})
+    _record(home, sid, **{**facts, "written": True, "seen": bool(sid)})
     return _session_answer(_note(SESSION_NOTE, found.names), tell)
 
 
@@ -465,9 +603,9 @@ def must_stay_first(command: str) -> bool:
 
 def rewrite(payload, environ=None, home: str | None = None, value_test=None, err=None) -> dict | None:
     """The hookSpecificOutput that starts this PowerShell call without the key variables, or
-    None: off, the change turned off ("powershell": false), not such a call, nothing to remove,
-    the changed call sent again, or a command that must start with `param` or `using` (said on
-    stderr). Every command alike: none
+    None: off, the change turned off ("powershell": false; powershell_notice() says when that
+    leaves the keys), not such a call, nothing to remove, the changed call sent again, or a
+    command that must start with `param` or `using` (said on stderr). Every command alike: none
     is let through with its variables because of what it says. Never a permission decision. Bash
     is not changed: its key variables are emptied when the session starts (session_start).
     `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
@@ -548,6 +686,56 @@ def _when(stamp: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
 
 
+OPT_OUT = ('{"clean_env": {"powershell": false}} turns that change off. Then a PowerShell command keeps the '
+           "keys in any session whose CLAUDE_ENV_FILE does not reach it (a hook that writes a line that is not a "
+           "plain assignment, an older Claude Code, a sandboxed command), and you are told only about a session "
+           "that did not get the session step. Run this check again after you add a hook or change Claude Code.")
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _powershell_check(env, environ, home, keep) -> tuple:
+    """For doctor in a command the PowerShell change ran in front of (STUNTKEY_SHELL): (what it
+    saw, a fix or "", a gap). The change may be turned off only when this command got this
+    session's CLAUDE_ENV_FILE (its STUNTKEY_ENV_FILE_SEEN holds this session's id, and the file's
+    variables come all or none) and the session step emptied variables in that file. Never from
+    "no key variable set" alone: the change itself takes them away. A command that has the empty
+    variables as a Bash command of the session has them (the change would have taken them away)
+    is not taken for a PowerShell command, so setting STUNTKEY_SHELL in Bash does not bring the
+    advice."""
+    sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+    facts = session_facts(home, sid) if sid else None
+    names = facts.get("names") if facts else None
+    emptied = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+    have = {k.upper() for k in env}
+    as_in_bash = [n for n in emptied if n.upper() in have]
+    left = plan(_environ(environ), None, keep).names
+    if left:
+        return (f"this command was started with {SHELL_ENV} set, as the change to PowerShell commands does, "
+                f"but it still has {_listed(left)}"), "", True
+    if as_in_bash:
+        return (f"this command has {SHELL_ENV} set, as the change to PowerShell commands does, but it also has "
+                f"{_listed(as_in_bash)}, empty, as this session's Bash commands have them (the change takes them "
+                "away), so it is not taken for a PowerShell command and nothing is said about the change"), "", False
+    if not sid:
+        return ("this PowerShell command cannot tell which session it is in (no CLAUDE_CODE_SESSION_ID), so the "
+                "change to each PowerShell command is still needed"), "", False
+    if env.get(SEEN_ENV) != seen_value(sid):
+        return ("this PowerShell command did not get this session's CLAUDE_ENV_FILE (Claude Code older than "
+                "2.1.296, a line in the file that is not a plain assignment, or a sandboxed command), so the "
+                "change to each PowerShell command is still needed"), "", False
+    n = _count(facts.get("found")) if facts else 0
+    if not facts or facts.get("written") is not True or not n:
+        return ("this PowerShell command got this session's CLAUDE_ENV_FILE, but there is no record that the "
+                "session step emptied a variable in it, so the change to each PowerShell command is still "
+                "needed"), "", False
+    return (f"this PowerShell command got this session's CLAUDE_ENV_FILE, with the {n} variable"
+            f"{'' if n == 1 else 's'} the session step emptied in it: PowerShell commands here get the empty "
+            "values, so the change to each PowerShell command only adds approval prompts"), OPT_OUT, False
+
+
 def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool | None = None,
                 read_saved=None, holds_key=None) -> list:
     """[(check, detail, fix, gap)] for `stuntkey doctor`. Names and counts only.
@@ -561,7 +749,8 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
         parts, fixes, gap, new_session = [], [], False, False
         parts.append("on: when a session starts, the hook empties the variables that hold keys for "
                      "that session's Bash commands, and it changes each PowerShell command to remove "
-                     "them first (such a command may ask for approval)")
+                     "them first (such a command may ask for approval; run `stuntkey doctor` with "
+                     "Claude's PowerShell tool to see whether that is still needed)")
         if entry is not None and not entry():
             gap = True
             parts.append("but its session-start step is not in Claude Code's settings, so Bash commands "
@@ -587,21 +776,37 @@ def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool
                          + (f"{n} variable{'' if n == 1 else 's'} {'was' if n == 1 else 'were'} emptied "
                             "for Bash commands" if n else "no variable held a key"))
         changed = powershell_change(home)
-        # (run with the PowerShell tool, doctor now gets the change like any command, so its own
-        # environment no longer says whether PowerShell commands get CLAUDE_ENV_FILE's values)
-        if env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
+        sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+        seen = bool(sid) and env.get(SEEN_ENV) == seen_value(sid)
+        later = ""                                      # a fix that comes after "start a new session"
+        if changed and env.get(SHELL_ENV) == "powershell":     # the PowerShell change ran in front of this one
+            part, fix, bad = _powershell_check(env, environ, home, keep)
+            parts.append(part)
+            gap = gap or bad
+            if fix:
+                fixes.append(fix)
+        elif env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
             left = plan(_environ(environ), None, keep).names
             if left:
                 gap = True
                 parts.append(f"this command, started by Claude Code, still has {_listed(left)} (a session "
                              "started before it was turned on, or one resumed, may not have the step)")
+                if not changed and not seen:
+                    parts.append("if Claude ran it with its PowerShell tool, this session's CLAUDE_ENV_FILE did "
+                                 "not reach PowerShell commands, and with \"powershell\": false nothing else "
+                                 "takes the keys away from them")
+                    later = 'If it ran in PowerShell, take out "powershell": false.'
                 new_session = True
             else:
                 parts.append("this command, started by Claude Code, has no key variable left")
         if not changed:
-            parts.append("PowerShell commands are not changed (\"powershell\": false)")
+            parts.append("PowerShell commands are not changed (\"powershell\": false): they keep the keys in "
+                         "any session whose CLAUDE_ENV_FILE does not reach them, and you are told only about "
+                         "a session that did not get the session step")
         if new_session:
             fixes.append("Then start a new session." if fixes else "Start a new session.")
+        if later:
+            fixes.append(later)
         rows.append(("clean_env", "; ".join(parts) + ". " + LIMITS + LIMITS_NOT[windows] + ".",
                      " ".join(fixes), gap))
     if windows:

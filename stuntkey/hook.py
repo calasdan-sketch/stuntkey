@@ -2713,8 +2713,9 @@ def _clean_env_answer(payload) -> str:
     with the key variables removed first (cleanenv.rewrite), and no permission decision. Bash
     calls are never changed: their key variables are emptied when the session starts
     (_clean_env_session); a Bash call only carries, once per session, a message for the person
-    when that did not happen (cleanenv.bash_notice). A problem here leaves the call as it was:
-    this is an extra layer, and it must not stop work."""
+    when that did not happen (cleanenv.bash_notice), and so does a PowerShell call when the
+    change to PowerShell commands is turned off (cleanenv.powershell_notice). A problem here
+    leaves the call as it was: this is an extra layer, and it must not stop work."""
     if not isinstance(payload, dict) or payload.get("tool_name") not in ("Bash", "PowerShell"):
         return ""
     if payload.get("tool_name") == "Bash":
@@ -2729,11 +2730,17 @@ def _clean_env_answer(payload) -> str:
     try:
         from . import cleanenv
         answer = cleanenv.rewrite(payload, value_test=_stored_value_test)
+        # with the change turned off ("powershell": false): once per session, a message for the
+        # person when the session step did not write its lines for this session
+        notice = "" if answer else cleanenv.powershell_notice(payload, value_test=_stored_value_test,
+                                                               entry=session_entry_installed)
     except Exception as exc:                    # noqa: BLE001
         sys.stderr.write(f"stuntkey hook: could not start this command without the key variables "
                          f"({type(exc).__name__}); it runs as it was.\n")
         return ""
-    return json.dumps({"hookSpecificOutput": answer}) + "\n" if answer else ""
+    if answer:
+        return json.dumps({"hookSpecificOutput": answer}) + "\n"
+    return json.dumps({"systemMessage": notice}) + "\n" if notice else ""
 
 
 def _clean_env_session(payload) -> str:

@@ -100,6 +100,16 @@ class Base(unittest.TestCase):
         except FileNotFoundError:
             return ""
 
+    def call(self, tool, command="npm test", session_id="s1"):
+        """The hook's whole answer (parsed) to one call with a session id, or {}."""
+        status, out = hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool,
+                                             "session_id": session_id, "cwd": self.work,
+                                             "tool_input": {"command": command}}))
+        self.assertEqual(status, 0)
+        for fake in FAKES:
+            self.assertNotIn(fake, out)
+        return json.loads(out) if out else {}
+
     def ps_answers(self, commands):
         return [hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "PowerShell",
                                        "cwd": self.work, "tool_input": {"command": c}})) for c in commands]
@@ -141,6 +151,7 @@ class Off(Base):
                 self.assertEqual(self.session(), ("", ""), value)
             self.assertFalse(os.path.exists(self.env_file), value)
             self.assertFalse(os.path.exists(cleanenv.status_path(self.home)), value)
+            self.assertFalse(os.path.exists(cleanenv._sessions_dir(self.home)), value)
 
 
 class Session(Base):
@@ -154,7 +165,7 @@ class Session(Base):
         said, err = self.session()
         self.assertEqual(err, "")
         lines = [ln for ln in self.file().split("\n") if ln.startswith("export ")]
-        self.assertEqual(lines, [f"export {n}=''" for n in GONE])
+        self.assertEqual(lines, [f"export {n}=''" for n in GONE] + ["export STUNTKEY_ENV_FILE_SEEN='s1'"])
         self.assertIn(cleanenv.ENV_HEADER, self.file())
         context, person = self.told(said)
         self.assertEqual(json.loads(said)["hookSpecificOutput"]["hookEventName"], "SessionStart")
@@ -188,6 +199,33 @@ class Session(Base):
         os.environ["NEW_API_KEY"] = "made-up-value-1234"
         self.session(source="clear")
         self.assertEqual(self.file(), first + "\nexport NEW_API_KEY=''\n")         # only what is new
+
+    def test_the_sessions_line_comes_once_and_follows_a_new_id(self):
+        self.session()
+        first = self.file()
+        self.assertEqual(first.count(cleanenv.SEEN_ENV), 1)
+        self.session(source="resume")                                    # the same session: nothing new
+        self.assertEqual(self.file(), first)
+        self.session(source="clear", session_id="s2")                    # a new id, the same file
+        self.assertEqual(self.file(), first + "\nexport STUNTKEY_ENV_FILE_SEEN='s2'\n")
+        self.session(source="resume")                                    # back to s1: its line is last again
+        self.assertTrue(self.file().endswith("\nexport STUNTKEY_ENV_FILE_SEEN='s1'\n"))
+        for line in self.file().split("\n"):
+            self.assertRegex(line, PLAIN)
+        facts = cleanenv.session_facts(self.home, "s1")
+        self.assertEqual((facts["found"], facts["written"], facts["seen"], facts["names"]), (3, True, True, GONE))
+        self.assertNotIn("names", cleanenv.last_session(self.home))      # the last-start file: counts only
+        self.assertNotIn("started", cleanenv.last_session(self.home))
+
+    def test_an_odd_session_id_still_makes_a_plain_line(self):
+        for sid in ("a/b\\c", "it's", "x y;z", "$(touch pwned)", "\u00e9" * 3, "a" * 300, "\n"):
+            self.assertRegex(cleanenv.seen_line(sid), PLAIN, sid)
+            self.assertNotRegex(cleanenv.seen_value(sid), r"[/\\'\s]", sid)   # Windows leaves out / and \
+            self.assertLessEqual(len(cleanenv.seen_value(sid)), 100)
+        real = "0b6f3c1e-9d2a-4c8e-b1f0-7a5e2d9c4b31"
+        self.assertEqual(cleanenv.seen_value(real), real)                 # a real id stays as it is
+        self.session(session_id="x'; touch pwned; '")
+        self.assertIn("export STUNTKEY_ENV_FILE_SEEN='x___touch_pwned___'", self.file())
 
     @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "no bash here (on Windows it may be WSL's)")
     def test_the_commands_of_the_session_run_without_them(self):
@@ -276,7 +314,7 @@ class Session(Base):
                 pass
         said, err = self.session()
         lines = [ln for ln in self.file().split("\n") if ln.startswith("export ")]
-        self.assertEqual(lines, [f"export {n}=''" for n in GONE])
+        self.assertEqual(lines, [f"export {n}=''" for n in GONE] + ["export STUNTKEY_ENV_FILE_SEEN='s1'"])
         for line in self.file().split("\n"):
             self.assertRegex(line, PLAIN)
         self.assertIn("MY-API-TOKEN", self.told(said)[1])            # shown to the person, names only
@@ -324,6 +362,57 @@ class Session(Base):
         with mock.patch.object(hook, "session_entry_installed", side_effect=AssertionError("read")):
             self.assertEqual(self.bash(), "")
         self.assertFalse(os.path.exists(cleanenv.status_path(self.home)))
+        self.assertFalse(os.path.exists(cleanenv._sessions_dir(self.home)))
+
+    def test_a_session_is_not_forgotten_when_others_start(self):
+        self.session(session_id="mine")
+        for i in range(40):
+            self.session(session_id=f"other-{i}")
+        with mock.patch.object(hook, "session_entry_installed", return_value=True):
+            self.assertEqual(self.bash("mine"), "")                       # 40 starts later: still known
+            self.assertEqual(self.bash("other-0"), "")
+            self.assertEqual(json.loads(self.bash("never")), {"systemMessage": cleanenv.LATE_STEP})
+        names = sorted(os.listdir(cleanenv._sessions_dir(self.home)))
+        self.assertEqual(len([n for n in names if n.endswith(".start")]), 41)
+        for name in names:
+            with open(os.path.join(cleanenv._sessions_dir(self.home), name), encoding="utf-8") as f:
+                text = f.read()
+            for fake in FAKES:
+                self.assertNotIn(fake, text)                              # names and counts, never a value
+
+    def test_a_session_is_forgotten_after_seven_days(self):
+        self.session(session_id="old")
+        path = cleanenv._session_path(self.home, "old", "start")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        data["when"] -= 8 * 86400
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.assertIsNone(cleanenv.session_facts(self.home, "old"))
+        with mock.patch.object(hook, "session_entry_installed", return_value=True):
+            self.assertEqual(json.loads(self.bash("old")), {"systemMessage": cleanenv.LATE_STEP})
+        self.session(session_id="old", source="resume")                  # a resume starts its days again
+        self.assertIsNotNone(cleanenv.session_facts(self.home, "old"))
+
+    def test_files_of_forgotten_sessions_are_swept_at_most_once_an_hour(self):
+        self.session(session_id="old")
+        old = cleanenv._session_path(self.home, "old", "start")
+        long_ago = time.time() - 8 * 86400
+        os.utime(old, (long_ago, long_ago))
+        self.session(session_id="new")                                   # swept less than an hour ago: kept
+        self.assertTrue(os.path.exists(old))
+        stamp = os.path.join(cleanenv._sessions_dir(self.home), ".swept")
+        os.utime(stamp, (time.time() - 7200,) * 2)
+        self.session(session_id="newer")
+        self.assertFalse(os.path.exists(old))
+        for sid in ("new", "newer"):
+            self.assertTrue(os.path.exists(cleanenv._session_path(self.home, sid, "start")), sid)
+
+    def test_told_once_even_when_two_calls_come_at_once(self):
+        # the mark that says so is made with O_EXCL: the second call finds it there
+        self.assertTrue(cleanenv._first_time(self.home, "s9", "bash"))
+        self.assertFalse(cleanenv._first_time(self.home, "s9", "bash"))
+        self.assertTrue(cleanenv._first_time(self.home, "s9", "powershell"))     # each kind on its own
 
     def test_it_is_quick(self):
         for i in range(300):
@@ -512,6 +601,34 @@ class PowerShell(Base):
             self.setting({"clean_env": {"powershell": value}})
             self.assertTrue(cleanenv.powershell_change(self.home), value)
             self.assertIsNotNone(cleanenv.setting(self.home), value)
+
+    def test_turned_off_a_session_without_the_steps_lines_is_told_once(self):
+        self.setting({"clean_env": {"powershell": False}})
+        with mock.patch.object(hook, "session_entry_installed", return_value=True):
+            first = self.call("PowerShell", session_id="late")
+            self.assertEqual(set(first), {"systemMessage"})          # a message: no decision, no change
+            self.assertIn('"powershell": false', first["systemMessage"])
+            self.assertIn("did not run when this session started", first["systemMessage"])
+            self.assertIn("still get your keys", first["systemMessage"])
+            self.assertEqual(self.call("PowerShell", session_id="late"), {})                 # once per session
+            self.assertEqual(self.call("PowerShell", "Get-ChildItem", session_id="late"), {})
+            self.assertEqual(self.call("Bash", session_id="late"), {"systemMessage": cleanenv.LATE_STEP})  # its own
+        with mock.patch.object(hook, "session_entry_installed", return_value=False):
+            self.assertIn("stuntkey fix", self.call("PowerShell", session_id="unset")["systemMessage"])
+        self.session(session_id="fine")
+        self.assertEqual(self.call("PowerShell", session_id="fine"), {})          # its lines are in the file
+        os.environ.pop("CLAUDE_ENV_FILE")
+        self.session(session_id="nofile")
+        self.assertIn("no CLAUDE_ENV_FILE", self.call("PowerShell", session_id="nofile")["systemMessage"])
+
+    def test_no_notice_with_the_change_on_or_nothing_to_remove(self):
+        with mock.patch.object(hook, "session_entry_installed", return_value=True):
+            self.assertEqual(set(self.call("PowerShell", session_id="late")), {"hookSpecificOutput"})
+            self.setting({"clean_env": {"powershell": False}})
+            for name in GONE:
+                os.environ.pop(name)
+            self.assertEqual(self.call("PowerShell", session_id="late2"), {})
+        self.assertFalse(os.path.exists(cleanenv._session_path(self.home, "late2", "powershell")))
 
     def test_nothing_to_remove_is_no_change(self):
         for name in GONE:
@@ -775,17 +892,101 @@ class Doctor(Base):
         self.assertIn("not in Claude Code's settings", detail)
         self.assertIn("stuntkey fix", fix)
 
-    def test_with_the_mark_it_says_nothing_about_the_powershell_change(self):
-        # doctor run with the PowerShell tool gets the change like any command: its environment no
-        # longer shows what a PowerShell command starts with, so it gives no advice about the change
+    def powershell_env(self, command, copy=True):
+        """The environment `stuntkey doctor` starts with when Claude runs it with its PowerShell tool
+        and the hook changed it: Claude Code's own, with the session file's variables copied in when
+        `copy` (Claude Code 2.1.296 or later, every line in it plain: all of them, or none), then the
+        assignments of the prefix run."""
+        env = dict(os.environ)
+        if copy:
+            for line in self.file().split("\n"):
+                m = re.match(r"export ([A-Za-z_][A-Za-z0-9_]*)='([^']*)'\Z", line)
+                if m:
+                    env[m.group(1)] = m.group(2)
+        for name, value in re.findall(r"\$env:([A-Za-z_][A-Za-z0-9_]*) = (\$null|'[^']*'); ", command):
+            if value == "$null":
+                env.pop(name, None)
+            else:
+                env[name] = value.strip("'")
+        env.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "s1"})
+        return env
+
+    def doctor_in_powershell(self, copy=True):
+        new = self.answer("PowerShell", "stuntkey doctor")["updatedInput"]["command"]
+        return self.rows(windows=True, entry=lambda: True, read_saved=lambda: [],
+                         environ=self.powershell_env(new, copy))["clean_env"]
+
+    def test_in_powershell_the_change_can_go_only_when_the_sessions_file_reached_it(self):
         self.setting({"clean_env": True})
-        os.environ.update({"CLAUDE_CODE_CHILD_SESSION": "1", cleanenv.SHELL_ENV: "powershell"})
-        for name in GONE:
-            os.environ.pop(name)
-        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
-        self.assertNotIn("powershell", fix)
-        self.assertNotIn("only adds approval prompts", detail)
+        self.session()                                     # s1: its step emptied 3 variables
+        detail, fix, gap = self.doctor_in_powershell(copy=True)
+        self.assertIn("got this session's CLAUDE_ENV_FILE, with the 3 variables the session step emptied", detail)
+        self.assertIn("only adds approval prompts", detail)
+        self.assertTrue(fix.startswith('{"clean_env": {"powershell": false}} turns that change off.'), fix)
+        self.assertIn("keeps the keys in any session whose CLAUDE_ENV_FILE does not reach it", fix)
         self.assertFalse(gap)
+        detail, fix, gap = self.doctor_in_powershell(copy=False)      # an older Claude Code, or a line not plain
+        self.assertIn("did not get this session's CLAUDE_ENV_FILE", detail)
+        self.assertIn("is still needed", detail)
+        self.assertNotIn("powershell", fix)
+        self.assertFalse(gap)
+        for fake in FAKES:
+            self.assertNotIn(fake, detail + fix)
+
+    def test_no_key_variable_set_alone_brings_no_advice(self):
+        self.setting({"clean_env": True})
+        # the prefix took every key away, but this session's file did not reach the command
+        env = {k: v for k, v in os.environ.items() if k not in GONE}
+        env.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "s1",
+                    cleanenv.SHELL_ENV: "powershell"})
+        for seen, words in ((None, "is still needed"), ("s0", "is still needed"),          # none, another session's
+                            ("s1", "no record that the session step emptied")):          # no step for s1
+            if seen:
+                env[cleanenv.SEEN_ENV] = seen
+            detail, fix, gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+            self.assertIn(words, detail, seen)
+            self.assertNotIn("powershell", fix, seen)
+            self.assertFalse(gap, seen)
+        env.pop("CLAUDE_CODE_SESSION_ID")
+        detail, fix, _gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+        self.assertIn("cannot tell which session", detail)
+        self.assertNotIn("powershell", fix)
+        for name in GONE:                                  # a session start with nothing to empty
+            os.environ.pop(name)
+        self.session()
+        env.update({"CLAUDE_CODE_SESSION_ID": "s1", cleanenv.SEEN_ENV: "s1"})
+        detail, fix, _gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+        self.assertIn("no record that the session step emptied", detail)
+        self.assertNotIn("powershell", fix)
+
+    def test_the_mark_set_by_hand_in_bash_brings_no_advice(self):
+        self.setting({"clean_env": True})
+        self.session()
+        # a Bash command of session s1: the file ran in its shell, so the variables are there, empty
+        env = {**os.environ, **{name: "" for name in GONE}, "CLAUDE_CODE_CHILD_SESSION": "1",
+               "CLAUDE_CODE_SESSION_ID": "s1", cleanenv.SEEN_ENV: "s1", cleanenv.SHELL_ENV: "powershell"}
+        detail, fix, gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+        self.assertIn("is not taken for a PowerShell command", detail)
+        self.assertNotIn("powershell", fix)
+        self.assertFalse(gap)
+        env.update({name: os.environ[name] for name in GONE})          # and with the keys still in it: a gap
+        detail, fix, gap = self.rows(windows=False, entry=lambda: True, environ=env)["clean_env"]
+        self.assertTrue(gap)
+        self.assertIn("still has GH_TOKEN and OPENAI_API_KEY", detail)
+        self.assertNotIn("powershell", fix)
+
+    def test_turned_off_it_says_what_that_leaves(self):
+        self.setting({"clean_env": {"powershell": False}})
+        os.environ.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "s1"})
+        for mark in ("", "powershell"):                    # with the change off, the mark is not the change's
+            os.environ[cleanenv.SHELL_ENV] = mark
+            detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: [])["clean_env"]
+            self.assertTrue(gap)
+            self.assertIn("still has GH_TOKEN and OPENAI_API_KEY", detail)
+            self.assertIn("if Claude ran it with its PowerShell tool", detail)
+            self.assertIn("you are told only about a session that did not get the session step", detail)
+            self.assertEqual(fix, 'Start a new session. If it ran in PowerShell, take out "powershell": false.')
+            self.assertNotIn(FAKE_GH, detail + fix)
 
     def test_a_new_session_is_said_once(self):
         self.setting({"clean_env": True})
