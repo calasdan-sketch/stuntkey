@@ -1323,7 +1323,7 @@ def cut_short_in(text: str, rel: str, starts, findings: list, budget: Budget) ->
         return out
     for number in sorted(hits):
         if number not in taken and len(out) < CUT_SHORT_PER_FILE:
-            out.append({"file": rel, "line": number, "kinds": [scrub.CUT_KINDS[k] for k in sorted(hits[number])],
+            out.append({"file": rel, "line": number, "kinds": scrub.cut_labels(hits[number]),
                         "note": scrub.CUT_PLAIN_ONLY})
     return out
 

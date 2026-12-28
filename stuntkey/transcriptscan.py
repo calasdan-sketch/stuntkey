@@ -195,6 +195,12 @@ def _hits(text: str, prints, forms) -> set:
     return out
 
 
+def _most(into: dict, hits: dict) -> None:
+    """Keep, for each stored key, the most of its characters seen (scrub.KeyStarts.lines)."""
+    for what, seen in hits.items():
+        into[what] = max(into.get(what, 0), seen)
+
+
 def _day(when: float | None) -> str | None:
     return None if when is None else time.strftime("%Y-%m-%d", time.localtime(when))
 
@@ -277,7 +283,7 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
                                 lines.add(number)
                     if starts:
                         for number, how in starts.lines(text, first).items():
-                            starts_at.setdefault(number, set()).update(how)
+                            _most(starts_at.setdefault(number, {}), how)
                     if time.perf_counter() >= until:
                         done = False
                         break
@@ -293,9 +299,11 @@ def scan(home: str | None = None, project: str | None = None, seconds: float = S
         starts_at = {k: v for k, v in starts_at.items() if k not in lines}     # a whole key is a finding
         if starts_at:
             numbers = sorted(starts_at)
+            merged: dict = {}
+            for how in starts_at.values():
+                _most(merged, how)
             cut_short.append({"file": path, "lines": len(numbers), "line_numbers": numbers[:CUT_LINES_SHOWN],
-                              "kinds": [scrub.CUT_KINDS[k] for k in sorted(set().union(*starts_at.values()))],
-                              "note": scrub.CUT_PLAIN_ONLY})
+                              "kinds": scrub.cut_labels(merged), "note": scrub.CUT_PLAIN_ONLY})
         if not done:                              # the time ran out inside this file
             stopped["at"], stopped["in_part"] = n, 1
             return result()

@@ -6,7 +6,9 @@ import contextlib
 import io
 import json
 import os
+import random
 import shutil
+import string
 import tempfile
 import time
 import unittest
@@ -24,55 +26,79 @@ H2 = "4e8a2c6f0b1d3e5a7c9f2b4d6e8a0c1f"
 NEED = len(STEM) + scrub.CUT_MORE                         # 20: the shared start and 8 more
 
 
-def lines(ks, *rows):
-    return ks.lines("\n".join(rows))
+def at(ks, *rows):
+    """The numbers of the lines that are warned about."""
+    return set(ks.lines("\n".join(rows)))
+
+
+def labels(ks, text):
+    """The words of each warned line."""
+    return {n: scrub.cut_labels(hits) for n, hits in ks.lines(text).items()}
 
 
 class TheStart(unittest.TestCase):
     def test_the_shared_start_and_8_more(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
-        got = lines(ks, "printed " + K1[:NEED] + "...", K1[:NEED - 1], STEM, K2[:NEED], "fine")
-        self.assertEqual(got, {1: {0}, 4: {0}})
+        self.assertEqual(at(ks, "printed " + K1[:NEED] + "...", K1[:NEED - 1], STEM, K2[:NEED], "fine"), {1, 4})
 
     def test_a_whole_key_is_not_this_warning(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
-        self.assertEqual(lines(ks, K1, "x" + K1 + "y", K1[:-1]), {3: {0}})
+        self.assertEqual(at(ks, K1, "x" + K1 + "y", K1[:-1]), {3})
 
-    def test_the_start_is_worked_out_per_service(self):
+    def test_the_start_is_worked_out_across_all_stored_keys(self):
         other = "ab" + "Xy7Kq2Wm9Rt4Vn8Lp3Hs6Dz1Fg5Jc0B"           # fake, a second made-up format
-        other2 = "ab" + "Qz5Tn1Wk8Ld3Ms6Yv0Hp9Rc2Fj7Gx4N"          # its stem "ab" is short
+        other2 = "ab" + "Qz5Tn1Wk8Ld3Ms6Yv0Hp9Rc2Fj7Gx4N"          # its shared start "ab" is short
         ks = scrub.KeyStarts({"zzq": [K1, K2], "ab": [other, other2]})
         # "ab" + 8 is only 10 characters: never fewer than 16 in all
-        self.assertEqual(lines(ks, other[:10], other[:15], other[:16], K1[:16], K1[:NEED]),
-                         {3: {0}, 5: {0}})
+        self.assertEqual(at(ks, other[:10], other[:15], other[:16], K1[:16], K1[:NEED]), {3, 5})
+        # the same format kept under two services still shares its start
+        ks = scrub.KeyStarts({"zzq-a": [K1], "zzq-b": [K2]})
+        self.assertEqual(at(ks, K1[:16], K1[:NEED - 1], K1[:NEED]), {3})
 
-    def test_one_key_of_a_service_is_a_fixed_16(self):
+    def test_one_key_is_its_first_16(self):
         ks = scrub.KeyStarts({"solo": [SOLO]})
-        self.assertEqual(lines(ks, SOLO[:scrub.CUT_LEAST], SOLO[:scrub.CUT_LEAST - 1]), {1: {1}})
-        self.assertIn("fixed length", scrub.CUT_KINDS[1])
-        self.assertIn("only one key", scrub.CUT_KINDS[1])
+        self.assertEqual(at(ks, SOLO[:scrub.CUT_LEAST], SOLO[:scrub.CUT_LEAST - 1]), {1})
+        self.assertEqual(labels(ks, SOLO[:16]), {1: ["the first 16 of the 36 characters of your stored solo key"]})
         # the same value stored twice is still one key
-        self.assertEqual(lines(scrub.KeyStarts({"solo": [SOLO, SOLO]}), SOLO[:16]), {1: {1}})
+        self.assertEqual(at(scrub.KeyStarts({"solo": [SOLO, SOLO]}), SOLO[:16]), {1})
 
     def test_keys_that_share_nothing_need_16_characters(self):
         ks = scrub.KeyStarts({"hex": [H1, H2]})
-        self.assertEqual(lines(ks, H1[:scrub.CUT_MORE], H1[:15], H2[:16]), {3: {0}})
+        self.assertEqual(at(ks, H1[:scrub.CUT_MORE], H1[:15], H2[:16]), {3})
 
     def test_inside_other_text(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
-        for text in ('"' + K1[:24] + '"', "Bearer " + K1[:24], "TOKEN=" + K1[:24], "/v1/" + K1[:30] + "/x"):
-            self.assertEqual(ks.lines(text), {1: {0}}, text)
+        for text in ('"' + K1[:24] + '"', "Bearer " + K1[:24], "TOKEN=" + K1[:24], "/v1/" + K1[:30] + "/x",
+                     K1[:24] + "\u2026", "(" + K1[:24] + ")"):
+            self.assertEqual(at(ks, text), {1}, text)
+
+    def test_a_copy_must_stop_where_the_key_stops(self):
+        # another key that starts the same way goes on with more key characters
+        ks = scrub.KeyStarts({"zzq": [K1, K2]})
+        self.assertEqual(at(ks, K1[:NEED + 4] + "Zq9wE", K1[:NEED + 4] + "-x"), set())
+        # (the key's own characters are letters, digits and what is in it: "-" here, not "_")
+        self.assertEqual(at(ks, K1[:NEED + 4] + "...", K1[:NEED + 4] + " and", K1[:NEED + 4] + ".", K1[:NEED + 4],
+                            K1[:NEED + 4] + "_y"), {1, 2, 3, 4, 5})
+
+    def test_the_words_say_how_much_was_seen(self):
+        ks = scrub.KeyStarts({"zzq": [K1, K2]})
+        self.assertEqual(labels(ks, "a " + K1[:30] + "... and " + K1[:22] + "..."),
+                         {1: ["the first 30 of the 44 characters of your stored zzq key; "
+                              "the first 12 are text that keys of its kind share"]})
+        self.assertEqual(labels(ks, K2[:21] + "..."),
+                         {1: ["the first 21 of the 44 characters of your stored zzq key; "
+                              "the first 12 are text that keys of its kind share"]})
 
     def test_only_the_plain_text_is_compared(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
         b64 = base64.b64encode(K1[:30].encode()).decode()
-        self.assertEqual(lines(ks, b64, K1[:30].encode().hex(), K1[:30].upper()), {})
+        self.assertEqual(at(ks, b64, K1[:30].encode().hex(), K1[:30].upper()), set())
         self.assertIn("plain text only", scrub.CUT_PLAIN_ONLY)
         self.assertIn("base64 or URL-encoded", scrub.CUT_PLAIN_ONLY)
 
     def test_line_numbers_count_from_first(self):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
-        self.assertEqual(ks.lines("a\nb\n" + K2[:22] + "\n" + K1[:22], first=10), {12: {0}, 13: {0}})
+        self.assertEqual(set(ks.lines("a\nb\n" + K2[:22] + "\n" + K1[:22], first=10)), {12, 13})
 
     def test_a_key_too_short_to_be_cut(self):
         self.assertFalse(scrub.KeyStarts({"tiny": ["abcdef1234567890"]}))      # 16: only whole
@@ -82,6 +108,69 @@ class TheStart(unittest.TestCase):
         ks = scrub.KeyStarts({"zzq": [K1, K2]})
         with self.assertRaises(scrub.CheckTimeout):
             ks.lines((K1[:9] + " ") * 1000, deadline=time.monotonic() - 1)
+
+
+B64URL = string.ascii_letters + string.digits + "-_"
+ALNUM = string.ascii_letters + string.digits
+
+
+class MixedFormats(unittest.TestCase):
+    """The review's cases (2026-12-26): two key formats in one service, and JWTs. Each must stay
+    quiet; a real cut-off copy of your own key must still be warned about. Every key here is made
+    up as the test runs, from random characters in the shape of a real format."""
+
+    def setUp(self):
+        rng = random.Random(1226)
+        self.rand = lambda n, chars=B64URL: "".join(rng.choice(chars) for _ in range(n))
+
+    def b64(self, data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
+
+    def jwt(self, claims: dict) -> str:
+        return self.b64({"alg": "HS256", "typ": "JWT"}) + "." + self.b64(claims) + "." + self.rand(43)
+
+    def test_a_the_admin_api_hint_of_your_own_key(self):
+        api = "sk-ant-" + "api03-" + self.rand(93) + "AA"
+        admin = "sk-ant-" + "admin01-" + self.rand(93) + "AA"
+        ks = scrub.KeyStarts({"anthropic": [api, admin]})
+        hint = api[:16] + "..." + api[-4:]                # what the Admin API shows of a key
+        for text in ("partial_key_hint: " + hint, json.dumps({"partial_key_hint": hint}), hint):
+            self.assertEqual(at(ks, text), set(), text)
+        fixed = scrub.format_part(api)[0]
+        self.assertGreaterEqual(fixed, len("sk-ant-api03-"))
+        self.assertEqual(labels(ks, "key=" + api[:fixed + 12] + "..."),
+                         {1: [f"the first {fixed + 12} of the 108 characters of your stored anthropic key; "
+                              f"the first {fixed} are text that keys of its kind share"]})
+
+    def test_b_someone_elses_fine_grained_token(self):
+        classic = "ghp_" + self.rand(36, ALNUM)
+        mine = "github_" + "pat_" + "11ABCDEFG0" + self.rand(12, ALNUM) + "_" + self.rand(59, ALNUM)
+        theirs = "github_" + "pat_" + "11ABCDEFG0" + self.rand(12, ALNUM) + "_" + self.rand(59, ALNUM)
+        ks = scrub.KeyStarts({"github": [classic, mine]})
+        for text in ("token: " + theirs, '"' + theirs + '"', theirs[:30] + "...", "GH_TOKEN=" + theirs):
+            self.assertEqual(at(ks, text), set(), text)
+        self.assertEqual(at(ks, mine[:30] + "...", classic[:20] + "..."), {1, 2})
+
+    def test_c_one_stored_jwt(self):
+        mine = self.jwt({"sub": "1234567890", "name": "me", "iat": 1516239022})
+        theirs = self.jwt({"sub": "42", "name": "someone", "iat": 1600000000})
+        ks = scrub.KeyStarts({"supabase": [mine]})
+        signature = mine.rindex(".") + 1
+        for text in ("Authorization: Bearer " + theirs, theirs[:40] + "...", mine[:40] + "...",
+                     mine[:signature] + "...", mine[:signature + 7] + "..."):
+            self.assertEqual(at(ks, text), set(), text)
+        self.assertEqual(labels(ks, mine[:signature + 8] + "..."),
+                         {1: [f"the first {signature + 8} of the {len(mine)} characters of your stored supabase "
+                              f"key; the first {signature} are its header and claims, which anyone can read"]})
+
+    def test_d_two_services_with_a_jwt_each(self):
+        mine = self.jwt({"sub": "1234567890", "iat": 1516239022})
+        other = self.jwt({"sub": "abc", "role": "service", "iat": 1516239999})
+        theirs = self.jwt({"sub": "42", "iat": 1600000000})
+        ks = scrub.KeyStarts({"supabase": [mine], "auth0": [other]})
+        for text in (theirs, "x=" + theirs + ";", theirs[:60] + "..."):
+            self.assertEqual(at(ks, text), set(), text)
+        self.assertEqual(at(ks, other[:other.rindex(".") + 10] + "..."), {1})
 
 
 class Home(unittest.TestCase):
@@ -165,8 +254,11 @@ class ProjectScan(Home):
         got = json.loads(out)
         self.assertEqual(got["findings"], [])
         self.assertEqual(got["cut_short"], [
-            {"file": "app.py", "line": 3, "kinds": [scrub.CUT_KINDS[0]], "note": scrub.CUT_PLAIN_ONLY},
-            {"file": "app.py", "line": 4, "kinds": [scrub.CUT_KINDS[1]], "note": scrub.CUT_PLAIN_ONLY}])
+            {"file": "app.py", "line": 3, "kinds": ["the first 24 of the 44 characters of your stored zzq key; "
+                                                     "the first 12 are text that keys of its kind share"],
+             "note": scrub.CUT_PLAIN_ONLY},
+            {"file": "app.py", "line": 4, "kinds": ["the first 16 of the 36 characters of your stored solo key"],
+             "note": scrub.CUT_PLAIN_ONLY}])
         self.assertEqual(got["cut_short_keys"], {"looked_for": 3, "not_in_keychain": 0})
         self.assertEqual(code, 0)                         # a warning, not a key found
         code, out, _err = self.run_cli("scan", self.proj)
@@ -226,7 +318,10 @@ class Transcripts(Home):
         got = json.loads(out)["transcripts"]
         self.assertEqual(got["findings"], [])
         self.assertEqual(got["cut_short"], [{"file": path, "lines": 2, "line_numbers": [2, 4],
-                                             "kinds": list(scrub.CUT_KINDS), "note": scrub.CUT_PLAIN_ONLY}])
+                                             "kinds": ["the first 30 of the 44 characters of your stored zzq key; "
+                                                       "the first 12 are text that keys of its kind share",
+                                                       "the first 20 of the 36 characters of your stored solo key"],
+                                             "note": scrub.CUT_PLAIN_ONLY}])
         self.assertEqual(code, 0)                          # a warning does not change the exit code
         code, out, _err = self.run_cli("scan", "--transcripts")
         self.assertIn("WARNING: 1 file holds the START of a stored key", out)

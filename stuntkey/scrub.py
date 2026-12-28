@@ -731,35 +731,63 @@ def stored_secrets(path: str | None = None, limit: int = 64) -> list[str]:
 # --transcripts` compare the start of it with the keys themselves: read from the keychain when
 # the scan starts, held in this process only, never written anywhere.
 #
-# The start that all keys of one service share (`sk-ant-api03-` for every Anthropic key) is the
-# same for everybody, so on its own it says nothing. It is worked out when the scan starts, from
-# the keys you store: the longest start that all the keys of one service have in common. There
-# is no list of starts in the code: a new key format has a new start, and a list would go out
-# of date without anyone noticing.
-#
-# CUT_MORE = 8 characters must follow that shared start. 8 characters of the random part of a
-# key are about 48 bits (letters, digits, - and _), so the chance that other text matches them
-# is about 1 in 10^14 at each place looked at. 8 is also more than the 3 or 4 characters that
-# vendors show on purpose in a hint ("sk-ant-api03-AbC...") and than `stuntkey scan` shows (the
+# The start of a key is often the same for every key of its kind (`sk-ant-api03-` for every
+# Anthropic key), so on its own it says nothing. How much of a key's start is such shared text
+# is worked out when the scan starts, with no list of starts in the code (a new key format has a
+# new start, and a list would go out of date without anyone noticing). It is the most of:
+#   * the start the key shares with any OTHER stored key, of any service (two formats of one
+#     service, an API key and an admin key, share little; the same format in two services
+#     shares its whole start);
+#   * by the key's own shape: up to the last - or _ in its first CUT_FORMAT_SPAN characters
+#     (`sk-ant-api03-`, `github_pat_`, `sk_live_`), and for a JWT (three parts with dots, the
+#     first starting with `eyJ`) up to the second dot: anyone can read its header and claims,
+#     only the signature is secret.
+# CUT_MORE = 8 characters must follow that part. 8 characters of the random part of a key are
+# about 48 bits (letters, digits, - and _), so the chance that other text matches them is about
+# 1 in 10^14 at each place looked at. 8 is also more than the 3 or 4 characters that vendors
+# show on purpose in a hint (`sk-ant-api03-R2D...igAA`) and than `stuntkey scan` shows (the
 # first 4), so a hint is not reported; and it is short enough to catch a cut-off key long before
-# most of it is out.
-# CUT_LEAST = 16: never fewer characters in all. A short shared start, or none (keys made of hex
-# digits share nothing), would leave only 8 hex digits, which are 32 bits, and gigabytes of
-# chats are full of hex (commit ids, UUIDs): a chance match would then be likely.
-# With ONE stored key for a service there is nothing to compare it with, so there is no shared
-# start: the first CUT_LEAST characters are looked for, and the finding says that this length
-# is a fixed guess (for a format whose fixed start is longer than that, it is format text only).
+# most of it is out. CUT_LEAST = 16: never fewer characters in all. A short shared start, or
+# none (keys made of hex digits share nothing), would leave only 8 hex digits, 32 bits, and
+# gigabytes of chats are full of hex (commit ids, UUIDs): a chance match would then be likely.
+#
+# And the copy must STOP where the key's characters stop (a space, a quote, `...`, the end of a
+# line): a cut-off key ends there, while another key that only starts the same way goes on with
+# more key characters. So a whole key of someone else's, of the same format, is not reported.
 CUT_MORE = 8
 CUT_LEAST = 16
+CUT_FORMAT_SPAN = 24     # a - or _ in a key's first 24 characters ends text such keys share
 _CUT_ANCHOR = 8          # a place is looked at only where the key's first 8 characters are
-CUT_KINDS = (
-    f"the start of a stored key: the start your keys for that service share, and at least "
-    f"{CUT_MORE} more characters of the key",
-    f"the first {CUT_LEAST} characters of a stored key: a fixed length, because only one key for "
-    f"that service is stored, so there is no shared start to go by",
-)
+_JWS_RE = re.compile(r"\AeyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
+_CUT_BASE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_CUT_MAYBE_CHARS = "-_+/="   # key characters too, for a key that has them ("." is not: a cut ends in "...")
 CUT_PLAIN_ONLY = ("Looked for as plain text only: a base64 or URL-encoded copy of the start of a "
                   "key is not found.")
+
+
+def format_part(key: str) -> tuple[int, bool]:
+    """(how many of the key's first characters are not secret by its shape alone, is it a JWT)."""
+    if _JWS_RE.match(key):
+        return key.rindex(".") + 1, True
+    head = key[:CUT_FORMAT_SPAN]
+    return max(head.rfind("-"), head.rfind("_")) + 1, False
+
+
+def cut_label(service: str, seen: int, total: int, fixed: int, jwt: bool = False) -> str:
+    """What one warning says: how many characters of which stored key were seen. Never one of them."""
+    if jwt:
+        part = f"; the first {fixed} are its header and claims, which anyone can read"
+    elif fixed:
+        part = f"; the first {fixed} are text that keys of its kind share"
+    else:
+        part = ""
+    return f"the first {seen} of the {total} characters of your stored {service} key{part}"
+
+
+def cut_labels(hits: dict) -> list:
+    """{(service, total, fixed, jwt): characters seen} -> the labels, the most seen first."""
+    return [cut_label(svc, seen, total, fixed, jwt)
+            for (svc, total, fixed, jwt), seen in sorted(hits.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def stored_by_service(path: str | None = None, limit: int = 64) -> tuple[dict, int]:
@@ -799,54 +827,72 @@ class KeyStarts:
     starts (from_keychain), from the keys themselves; held in this process only.
 
     No copy of the text a key may be in is made beyond the window that is compared: the text is
-    searched for a key's first 8 characters, and at each place found only the characters needed
-    are sliced out and compared with the stored key."""
+    searched for a key's first 8 characters, and at each place found only as many characters as
+    the key has are sliced out and compared with it."""
 
-    def __init__(self, by_service: dict | None = None, missing: int = 0):
+    def __init__(self, by_service: dict | None = None, missing: int = 0, not_checked: str = ""):
         self.missing = missing                 # names listed with no key in the keychain
-        self.keys = 0                          # stored keys whose start is looked for
-        self._at: dict[str, list] = {}         # first 8 characters -> [(key, characters needed, kind)]
-        for keys in (by_service or {}).values():
-            distinct = sorted({k for k in keys if isinstance(k, str) and k})
-            if len(distinct) >= 2:
-                need = max(len(os.path.commonprefix(distinct)) + CUT_MORE, CUT_LEAST)
-                kind = 0
-            else:
-                need, kind = CUT_LEAST, 1
-            for key in distinct:
-                self.keys += 1
-                if need < len(key):            # a key this short can only be there whole
-                    self._at.setdefault(key[:_CUT_ANCHOR], []).append((key, need, kind))
+        self.not_checked = not_checked         # why it could not be looked for (the keychain did not answer)
+        owner: dict[str, str] = {}
+        for service, keys in sorted((by_service or {}).items()):
+            for k in keys:
+                if isinstance(k, str) and k:
+                    owner.setdefault(k, str(service))
+        distinct = sorted(owner)
+        self.keys = len(distinct)              # stored keys whose start is looked for
+        self._at: dict[str, list] = {}         # first 8 characters -> [(key, the part needed, chars, label key)]
+        for n, key in enumerate(distinct):
+            # the most a key shares with any other is with its neighbour in sorted order
+            shared = max([len(os.path.commonprefix([key, other]))
+                          for other in distinct[max(n - 1, 0):n] + distinct[n + 1:n + 2]] or [0])
+            shape, jwt = format_part(key)
+            fixed = max(shared, shape)
+            need = max(fixed + CUT_MORE, CUT_LEAST)
+            if need < len(key):                # a key this short can only be there whole
+                chars = _CUT_BASE_CHARS | (set(key) & set(_CUT_MAYBE_CHARS))
+                self._at.setdefault(key[:_CUT_ANCHOR], []).append(
+                    (key, key[:need], frozenset(chars), (owner[key], len(key), fixed, jwt)))
 
     @classmethod
     def from_keychain(cls, path: str | None = None) -> "KeyStarts":
         return cls(*stored_by_service(path))
 
+    @classmethod
+    def unread(cls, why: str) -> "KeyStarts":
+        """None to look for, and why (a keychain that did not answer): the scan goes on without it."""
+        return cls(not_checked=why)
+
     def __bool__(self) -> bool:
         return bool(self._at)
 
     def find(self, text: str, deadline: float | None = None):
-        """(offset, kind) for each place in `text` that holds the start of a stored key, as
-        plain text, without the whole key there (a whole key is a key finding, not this)."""
+        """(offset, (service, length, shared part, jwt), characters seen) for each place in
+        `text` that holds the start of a stored key, as plain text, cut where the key's
+        characters stop, without the whole key there (a whole key is a key finding, not this)."""
         for anchor, entries in self._at.items():
             i = text.find(anchor)
             while i >= 0:
                 _tick(deadline)
-                for key, need, kind in entries:
-                    window = text[i:i + need]
-                    if len(window) == need and key.startswith(window) and not text.startswith(key, i):
-                        yield i, kind
+                for key, head, chars, what in entries:
+                    if not text.startswith(head, i):          # the quick test first: most places fail here
+                        continue
+                    seen = len(head) + len(os.path.commonprefix([text[i + len(head):i + len(key)], key[len(head):]]))
+                    end = i + seen
+                    if seen < len(key) and (end >= len(text) or text[end] not in chars):
+                        yield i, what, seen
                         break
                 i = text.find(anchor, i + 1)
 
     def lines(self, text: str, first: int = 1, deadline: float | None = None) -> dict:
-        """{line number: set of kinds}; `first` is the number of the text's first line."""
-        out: dict[int, set] = {}
+        """{line number: {(service, length, shared part, jwt): the most characters seen}};
+        `first` is the number of the text's first line. cut_labels() says them in words."""
+        out: dict[int, dict] = {}
         line, done = first, 0
-        for at, kind in sorted(self.find(text, deadline)):
+        for at, what, seen in sorted(self.find(text, deadline)):
             line += text.count("\n", done, at)
             done = at
-            out.setdefault(line, set()).add(kind)
+            got = out.setdefault(line, {})
+            got[what] = max(got.get(what, 0), seen)
         return out
 
 
