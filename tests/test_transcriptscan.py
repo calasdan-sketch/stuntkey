@@ -302,8 +302,7 @@ class TheReport(Home):
         self.assertEqual((code, got["partial"], got["read"]["files"]), (2, True, 1))
         code, out = self.run_cli()
         self.assertEqual(code, 2)
-        self.assertIn("2 files found = 1 read in full + 0 only the first 256 MB read + 0 stopped by the time "
-                      "limit + 0 of a kind not read + 0 could not be opened + 1 links not followed.", out)
+        self.assertIn("2 files found = 1 read in full + 1 link not followed. Each is counted once:", out)
         self.assertIn("NOT LOOKED AT: 1 link to a file (links are not followed).", out)
         self.assertIn("NOT LOOKED AT: 1 link to a folder (links are not followed), so the files in it are "
                       "not counted above.", out)
@@ -340,8 +339,8 @@ class TheReport(Home):
         # "files" (looked at) AND in "cut"; the new numbers count it once
         self.assertEqual((got["files"], got["cut"], got["skipped"], got["unreadable"]), (2, 1, 1, 2))
         self.assertEqual(got["read"]["files"], 2)
-        for line in ("5 files found = 1 read in full + 1 only the first 0 MB read + 0 stopped by the time limit "
-                     "+ 1 of a kind not read + 2 could not be opened + 0 links not followed. Each is counted once:",
+        for line in ("5 files found = 1 read in full + 1 only the first 0 MB read + 1 of a kind not read + 2 could "
+                     "not be opened. Each is counted once:",
                      "Read in full: 1",
                      "Only the first 0 MB looked at, once unpacked: 1 file",
                      "NOT LOOKED AT: 1 file of a kind", "Could not be opened: 2"):
@@ -418,25 +417,50 @@ class TheReport(Home):
             self.assertLessEqual(got["read"]["files"], got["found"] + 1, round_)     # (+ stuntkey's own log)
             self.assertEqual(code, 2 if got["partial"] else 0, round_)
 
-    def test_counts_that_do_not_add_up_give_no_report(self):
-        self.chat("a.jsonl", "fine")
+    def miscounted(self):
         real = transcriptscan.scan
 
-        def miscounted(*a, **k):
+        def scan(*a, **k):
             got = real(*a, **k)
             got["outcomes"]["read_in_full"] += 1           # a counter bumped twice in one branch
             return got
-        for argv in ([], ["--json"]):
-            err = io.StringIO()
-            with mock.patch.object(transcriptscan, "scan", miscounted), contextlib.redirect_stderr(err):
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    code = cli.main(["scan", "--transcripts", *argv])
-            self.assertEqual((code, out.getvalue()), (2, ""), argv)
-            self.assertIn("internal error: the 1 files found and the 2 counted in their outcomes do not add up",
-                          err.getvalue())
-        self.assertTrue(transcriptscan.adds_up(real()))
+        return mock.patch.object(transcriptscan, "scan", scan)
+
+    def run_quiet(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with self.miscounted(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["scan", "--transcripts", *argv])
+        for key in (STORED, INENV, FORMAT):
+            self.assertNotIn(key, out.getvalue() + err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_counts_that_do_not_add_up_are_said_and_not_shown(self):
+        self.chat("a.jsonl", "fine")
+        code, out, err = self.run_quiet()
+        self.assertEqual(code, 2)                          # nothing found, but the numbers cannot be trusted
+        self.assertIn("internal error: the 1 files found and the 2 counted in their outcomes do not add up", err)
+        self.assertIn(transcriptscan.COUNTS_WRONG, out)
+        self.assertNotIn("files found =", out)
+        self.assertNotIn("Found 1 file", out)
+        code, out, err = self.run_quiet("--json")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["transcripts"]["found"], 1)          # the JSON is still given
+        self.assertIn("internal error", err)
+        self.assertTrue(transcriptscan.adds_up(transcriptscan.scan()))
         self.assertTrue(transcriptscan.adds_up({"found": 3}))           # a result from before 0.9.12
+
+    def test_a_key_found_is_still_reported_when_the_counts_are_wrong(self):
+        path = self.chat("a.jsonl", "the key " + STORED)
+        code, out, err = self.run_quiet()
+        self.assertEqual(code, 1)                          # a key found is a key found
+        self.assertIn("1 of them holds a key:", out)
+        self.assertIn(os.path.basename(path), out)
+        self.assertIn("Replace each of those keys", out)
+        self.assertIn(transcriptscan.COUNTS_WRONG, out)
+        self.assertIn("internal error", err)
+        code, out, _err = self.run_quiet("--json")
+        got = json.loads(out)["transcripts"]
+        self.assertEqual((code, [f["file"] for f in got["findings"]]), (1, [path]))
 
     def test_all_read_in_full_is_one_line(self):
         self.chat("a.jsonl", "fine")
