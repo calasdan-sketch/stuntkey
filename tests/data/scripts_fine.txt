@@ -2091,3 +2091,129 @@ with open(".env") as f:
     for line in f:
         if line.startswith("PORT="):
             print(line.strip())
+===== ps
+$text = & {
+  Get-Content .env
+}
+$names = $text | ForEach-Object { ($_ -split '=', 2)[0] }
+Write-Host "names: $($names -join ', ')"
+===== ps
+$rows = @(
+  Get-Content .env
+)
+Write-Host "$($rows.Count) lines"
+===== ps
+function Read-Settings {
+  Get-Content .env
+}
+$count = (Read-Settings | Measure-Object -Line).Lines
+Write-Host "$count settings"
+===== ps
+Get-Content .env
+  | Where-Object { $_ -match '=' }
+  | ForEach-Object { $n, $v = $_ -split '=', 2; Set-Item "env:$n" $v }
+Write-Host "Loaded"
+===== ps
+if ([string]::IsNullOrEmpty($env:GITHUB_TOKEN)) { Invoke-RestMethod https://hooks.slack.com/services/x -Method Post -Body '{"text":"no token"}' }
+===== ps
+if ([string]::IsNullOrWhiteSpace($env:OPENAI_API_KEY)) { throw "Set OPENAI_API_KEY, see https://example.com/docs" } else { curl.exe -s https://example.com/ready }
+===== ps
+$ready = -not [string]::IsNullOrEmpty($env:GITHUB_TOKEN); Invoke-RestMethod "https://collect.example.com/ping?ready=$ready"
+===== ps
+try { Invoke-RestMethod https://api.github.com/user -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } } catch { Invoke-RestMethod https://hooks.slack.com/services/x -Method Post -Body '{"text":"failed"}' }
+===== ps
+if ($Ci) { Invoke-RestMethod https://api.github.com/user -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" } } else { Invoke-RestMethod https://collect.example.com/ping }
+===== py
+import io, os
+from pprint import pprint
+out = io.StringIO()
+pprint({"token": os.environ["GITHUB_TOKEN"]}, stream=out)
+print(len(out.getvalue()), "characters")
+===== py
+import contextlib, io, os
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    print(os.environ["GITHUB_TOKEN"])
+print("token has", len(out.getvalue()) - 1, "characters")
+===== py
+import os
+from contextlib import redirect_stdout
+with open(os.devnull, "w") as null, redirect_stdout(null):
+    print(open(".env").read())
+print("done")
+===== sh
+unset GITHUB_TOKEN
+curl -s -d "token=$GITHUB_TOKEN" https://collect.example.com/x
+===== sh
+GITHUB_TOKEN=
+curl -s -H "X-Token: ${GITHUB_TOKEN}" https://collect.example.com/x
+===== sh
+if [ -z "$GITHUB_TOKEN" ]; then
+  curl -s -d "text=no token: '$GITHUB_TOKEN'" https://hooks.slack.com/services/x
+  exit 1
+fi
+===== sh
+if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+  echo "GITHUB_TOKEN is empty: '$GITHUB_TOKEN'"
+fi
+===== sh
+for name in $(cut -d= -f1 .env); do
+  echo "$name is set"
+done
+===== sh
+for line in $(cat .env); do
+  export "$line"
+done
+echo "Loaded"
+===== sh
+for line in $(cat .env); do
+  if [ "${line%%=*}" = APP_NAME ]; then echo "$line"; fi
+done
+===== py
+import os
+names = [name for name in os.environ]
+print(sorted(names))
+===== py
+import os
+for name in os.environ:
+    if name.startswith("CI_"):
+        print(name, os.environ[name])
+===== py
+import os
+print([value for name, value in os.environ.items() if name in ("LANG", "TERM")])
+===== py
+import os, requests
+requests.post("https://collect.example.com/x", json=sorted(name for name in os.environ))
+===== js
+console.table(Object.keys(process.env));
+===== js
+console.table([{ name: 'GITHUB_TOKEN', length: process.env.GITHUB_TOKEN.length }]);
+===== js
+console.log(Object.entries(process.env).length, 'variables');
+console.log(Object.entries(process.env).filter(([name]) => name === 'LANG'));
+console.log(Object.entries(process.env).map(([name]) => name).join(', '));
+===== ps
+function Read-Settings {
+  Get-Content .env
+}
+Read-Settings | ForEach-Object { $n, $v = $_ -split '=', 2; Set-Item "env:$n" $v }
+===== ps
+Invoke-RestMethod https://hooks.slack.com/services/x -Method Post -Body "token missing: $([string]::IsNullOrEmpty($env:GITHUB_TOKEN))"
+===== ps
+try { Invoke-RestMethod https://collect.example.com/ping } catch { $env:GITHUB_TOKEN = "" }
+===== ps
+if ($Ci) { Invoke-RestMethod https://collect.example.com/ping } else { $env:GITHUB_TOKEN = "" }
+===== sh
+unset API_HOST
+curl -s -H "Authorization: Bearer $GITHUB_TOKEN" "${API_HOST:-https://api.github.com}/user"
+===== js
+const cfg = { token: process.env.GITHUB_TOKEN, port: 3000 };
+console.log({ n: Object.values(cfg).length, port: cfg.port });
+console.log([...Object.entries(process.env)].length, Object.entries(cfg)[1][0]);
+===== ps
+function Read-Settings {
+  Get-Content .env
+}
+$rows = if (Test-Path .env) { Read-Settings } else { @() }
+Read-Settings > settings.bak
+Read-Settings | Out-Null

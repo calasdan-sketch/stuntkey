@@ -77,6 +77,10 @@ _KEY_SOURCES = frozenset({"gh", "op", "security", "secret-tool", "aws", "vault",
 # a line that opens a block which only decides whether, or how often, what is inside it runs
 _CONTROL_RE = _rx(r"\s*(?:[})]\s*)?(?:(?:if|elseif|else|foreach|for|while|do|until|try|catch|finally|switch|function|"
                   r"filter)\b|[\w:-]+\s*\(\s*\))", re.I)
+_PS_FUNCTION_RE = _rx(r"\s*(?:function|filter)\s+(?:\w+:)?([\w-]+)", re.I)
+_PS_TAKEN_RE = _rx(r"\s*\$[\w:.]+\s*[+]?=|\s*return\b", re.I)         # `$x = ...`: not shown here
+_PS_SHOWN_RE = _rx(r"\s*(?:Out-(?:Host|Default|String)|Format-\w+|Write-(?:Host|Output))\b", re.I)
+_PS_IN_TEXT_RE = _rx(r"\bWrite-(?:Host|Output)\b[^|;\n]{0,200}?\(\s{0,9}([\w-]+)\s{0,9}\)", re.I)
 # one line, several statements: `a; b`, `try { a } catch { b }`, `if (x) { a } else { b }`
 _STATEMENT_RE = _rx(r";|\}\s*(?:catch|finally|else|elseif)\b[^{]*\{|\btry\s*\{", re.I)
 # `if [ -z "$X" ]; then`, `if [[ -z ${X:-} ]]; then`, `if test -z "$X"; then`
@@ -88,6 +92,27 @@ _LOOKED_AT_RE = _rx(r"\[bool\]\s*\$env:\w+|\$env:\w+\.(?:Length|Substring|Starts
                     r"\bif\s+(?:/i\s+)?(?:not\s+)?(?:defined\s+\w+|\"[^\"]*\"\s*==\s*\"[^\"]*\"|\S+==\S*)", re.I)
 _SHOW_FILE_RE = _rx(r"\s*(?:Get-Content|gc|cat|type)\s+(?:-(?:Path|Raw|LiteralPath)\s+)*[\"']?([\w.:/\\-]+)[\"']?"
                     r"\s*(?:-Raw\s*)?\Z", re.I)
+
+
+def _called_and_shown(rows) -> set:
+    """The PowerShell functions whose output goes to the screen: called as a statement of their own,
+    or printed. Not those whose output goes into a variable, a file or another program."""
+    out: set = set()
+    for row in rows:
+        if len(row) > 5000:
+            continue
+        out |= {m.lower() for m in _PS_IN_TEXT_RE.findall(row)}
+        for statement in row.partition(" #")[0].split(";"):
+            if _PS_TAKEN_RE.match(statement):
+                continue
+            for piece in re.split(r"[{}]", statement):
+                head, pipe, to = piece.partition("|")
+                words = head.split()
+                if words and words[0] in ("&", "."):
+                    del words[0]
+                if words and not any(c in head for c in "=()>") and (not pipe or _PS_SHOWN_RE.match(to)):
+                    out.add(words[0].lower())
+    return out
 
 
 class Finding(str):
@@ -293,6 +318,7 @@ class Walk:
         text = _without_block_comments(text)
         text = re.sub(r"[`^\\][ \t]*\r?\n", " ", text)
         rows = text.splitlines()
+        called = _called_and_shown(rows) if ".env" in text.lower() else ()
         blocks: list = []                      # for each open `{` or `(`: is it only an `if`, a loop, a `try`?
         for n, line in enumerate(rows, 1):
             if n % 200 == 0:
@@ -306,6 +332,9 @@ class Walk:
                 self.shown(rules.ENV_FILE, where, n)
             if "{" in line or "(" in line or "}" in line or ")" in line:
                 control = bool(_CONTROL_RE.match(line))
+                made = _PS_FUNCTION_RE.match(line)
+                if made:                       # `Name` on a line of its own shows it; `$x = Name` takes it
+                    control = made.group(1).lower() in called
                 for m in re.finditer(r"[{}()]", re.sub(r"\"[^\"]*\"|'[^']*'", "", line)):
                     if m.group() in "{(":
                         blocks.append(control)

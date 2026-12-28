@@ -983,6 +983,9 @@ _JS_MEASURED_RE = _rx(r"\)\s*\.(?:length|slice|substring|substr|startsWith)\b[^,
 # (JSON.stringify with a list of the entries to show is one of those)
 _JS_KEEPS_RE = _rx(r"\bJSON\.stringify\s*\((?!\s*[\w$.]+\s*,(?!\s*(?:null\b|undefined\b|\d)))|"
                    r"\b(?:Buffer\.from|btoa|String|encodeURIComponent|Deno\.env\.\w+(?:\.\w+)?)\s*\(|"
+                   # the whole environment as a list, unless it is only counted or one of them is taken
+                   r"\bObject\.(?:entries|values)\s*\((?=\s*process\.env\s*\))"
+                   r"(?!\s*process\.env\s*\)[\s\])]{0,9}(?:\??\.\s{0,9}length\b|(?:\?\.)?\[))|"
                    r"\.(?:toString|trim)\s*\(")
 _JS_REQUIRE_RE = _rx(r"\brequire\s*\([^()]*\)\.?")
 _JS_CALL_RE = _rx(r"[\w\])]\s*\(|=>|\bfunction\b")
