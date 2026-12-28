@@ -104,8 +104,9 @@ def _check_hook(data, text: str) -> list:
     if isinstance(clean, dict):
         from . import cleanenv
         for name in clean:
-            if name != "keep":
-                out.append((_line_of(text, repr(name)), f'clean_env: unknown setting "{str(name)[:40]}" (known: keep)'))
+            if name not in cleanenv.SETTING_KEYS:
+                out.append((_line_of(text, repr(name)), f'clean_env: unknown setting "{str(name)[:40]}" '
+                                                        '(known: keep), so clean_env stays off until it is fixed'))
         keep = clean.get("keep", [])
         for k in [keep] if isinstance(keep, str) else keep if isinstance(keep, list) else [None]:
             if not isinstance(k, str) or not cleanenv.NAME_RE.match(k.strip()):

@@ -1,12 +1,16 @@
-"""0.9.12: clean_env, an opt-in in ~/.stuntkey/hook.json. The hook starts the agent's Bash and
-PowerShell commands without the environment variables that hold keys (cleanenv.py): the call
-comes back with `unset -v NAMES; ` (Bash) or `$env:NAME = $null; ` (PowerShell) in front, and no
-permission decision. Off, nothing changes. Made-up keys only."""
+"""0.9.12: clean_env, an opt-in in ~/.stuntkey/hook.json (cleanenv.py). When a session starts the
+hook appends `export NAME=''` for each key variable to CLAUDE_ENV_FILE, which Claude Code runs
+before each Bash command, so Bash commands are never changed. PowerShell never runs that file, so
+a PowerShell call comes back with `$env:NAME = $null; ` in front. No permission decision either
+way. Off, nothing changes and nothing is read. Made-up keys only."""
 import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -15,7 +19,7 @@ import unittest
 from unittest import mock
 
 import _isolation  # noqa: F401
-from stuntkey import cleanenv, cli, configcheck, hook, sandboxcheck, scrub
+from stuntkey import cleanenv, cli, configcheck, fixcmd, gitscan, hook, sandboxcheck, scrub
 
 FAKE_OPENAI = "sk-" + "FAKEq8Wd2Lk9Xv3Rt7Yp1Mn5Bc6Zf4Hj0Gs"
 FAKE_GH = "ghp_" + "FAKEaB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1x"
@@ -23,6 +27,10 @@ FAKE_ODD = "lb" + "77aa0912bbcdef99aa12cd34ef5678"      # stored with stuntkey, 
 FAKES = (FAKE_OPENAI, FAKE_GH, FAKE_ODD)
 GONE = ["GH_TOKEN", "LB_PAYLOAD", "OPENAI_API_KEY"]
 CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "benign_commands.txt")
+# FROM-DOCS (https://code.claude.com/docs/en/hooks, "Persisted variables in PowerShell commands",
+# read 2026-12-27): the kinds of line that still let PowerShell commands get the file's variables
+PLAIN = re.compile(r"\A(?:|#.*|(?:export |declare -x )?[A-Za-z_][A-Za-z0-9_]*="
+                   r"""(?:[A-Za-z0-9_@%+=:,./-]|'[^']*'|"(?:[^"$`\\]|\\.)*")*)\Z""")
 
 
 def corpus():
@@ -39,10 +47,13 @@ class Base(unittest.TestCase):
         self.work = os.path.join(self.home, "work")
         os.makedirs(os.path.join(self.work, "sub"))
         os.makedirs(os.path.join(self.home, "kc"))
+        os.makedirs(os.path.join(self.home, "session-env"))
+        self.env_file = os.path.join(self.home, "session-env", "sessionstart-hook-1.sh")
         self.env = {"HOME": self.home, "USERPROFILE": self.home, "PATH": os.environ.get("PATH", ""),
                     "LANG": "C.UTF-8", "OPENAI_API_KEY": FAKE_OPENAI, "GH_TOKEN": FAKE_GH,
                     "LB_PAYLOAD": FAKE_ODD, "MY_LABEL": "hello", "CACHE_KEY": "v2",
-                    "STUNTKEY_KEYCHAIN": "file:" + os.path.join(self.home, "kc")}
+                    "STUNTKEY_KEYCHAIN": "file:" + os.path.join(self.home, "kc"),
+                    "CLAUDE_ENV_FILE": self.env_file}
         p = mock.patch.dict(os.environ, self.env, clear=True)
         p.start()
         self.addCleanup(p.stop)
@@ -63,8 +74,34 @@ class Base(unittest.TestCase):
             self.assertNotIn(fake, out)                   # names only, never a value
         return json.loads(out)["hookSpecificOutput"] if out else None
 
+    def session(self, **extra):
+        """(what goes to Claude's context, stderr) for one session start."""
+        payload = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "s1",
+                   "cwd": self.work, **extra}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, out = hook.check(json.dumps(payload))
+        self.assertEqual(status, 0)
+        for fake in FAKES:
+            self.assertNotIn(fake, out + err.getvalue() + self.file())
+        return out, err.getvalue()
+
+    def file(self) -> str:
+        try:
+            with open(self.env_file, encoding="utf-8", newline="") as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def ps_answers(self, commands):
+        return [hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "PowerShell",
+                                       "cwd": self.work, "tool_input": {"command": c}})) for c in commands]
+
 
 class Off(Base):
+    OFF = ({}, {"clean_env": False}, {"clean_env": "yes"}, {"clean_env": 1}, {"clean_env": None}, "not json",
+           {"clean_env": {"enabled": False}}, {"clean_env": {"keep": ["GH_TOKEN"], "mode": "all"}})
+
     def test_off_unless_turned_on(self):
         commands = corpus()
         self.assertGreater(len(commands), 200)
@@ -76,60 +113,318 @@ class Off(Base):
         self.assertTrue(all(out == "" for _status, out in answers(("Bash",))))    # the corpus runs as it is
         some = commands[:40] + ["npm test", "python app.py"]
         before = answers(some=some)                                               # no hook.json at all
-        for value in ({}, {"clean_env": False}, {"clean_env": "yes"}, {"clean_env": 1},
-                      {"clean_env": None}, "not json"):
+        for value in self.OFF:
             self.setting(value)
             got = answers(some=some)
             self.assertEqual(got, before, value)
             self.assertFalse(any("updatedInput" in out for _status, out in got), value)
 
+    def test_an_object_with_another_setting_leaves_it_off(self):
+        for value in ({"enabled": False}, {"enabled": True}, {"keep": [], "extra": 1}, {"Keep": ["GH_TOKEN"]}):
+            self.setting({"clean_env": value})
+            self.assertIsNone(cleanenv.setting(self.home), value)
+        self.setting({"clean_env": {}})
+        self.assertEqual(cleanenv.setting(self.home), frozenset())
 
-class On(Base):
+    def test_a_session_start_does_nothing_and_reads_nothing(self):
+        for value in self.OFF:
+            self.setting(value)
+            with mock.patch.object(scrub, "load_fingerprints", side_effect=AssertionError("read")), \
+                    mock.patch.object(hook, "_stored_value_test", side_effect=AssertionError("read")):
+                self.assertEqual(self.session(), ("", ""), value)
+            self.assertFalse(os.path.exists(self.env_file), value)
+            self.assertFalse(os.path.exists(cleanenv.status_path(self.home)), value)
+
+
+class Session(Base):
+    """Bash: the key variables are emptied when the session starts, through CLAUDE_ENV_FILE."""
+
+    def setUp(self):
+        super().setUp()
+        self.setting({"clean_env": True})
+
+    def test_a_line_for_each_key_variable(self):
+        said, err = self.session()
+        self.assertEqual(err, "")
+        lines = [ln for ln in self.file().split("\n") if ln.startswith("export ")]
+        self.assertEqual(lines, [f"export {n}=''" for n in GONE])
+        self.assertIn(cleanenv.ENV_HEADER, self.file())
+        self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY empty", said)        # for Claude's context
+        self.assertIn("stuntkey run", said)
+        self.assertNotIn("hookSpecificOutput", said)          # plain text: added to Claude's context
+        last = cleanenv.last_session(self.home)
+        self.assertEqual((last["env_file"], last["found"], last["written"], last["problem"]), (True, 3, True, ""))
+
+    def test_every_line_is_a_plain_assignment(self):
+        # so PowerShell commands still get the variables other hooks put in the file
+        self.session()
+        for line in self.file().split("\n"):
+            self.assertRegex(line, PLAIN)
+
+    def test_appended_after_what_other_hooks_wrote(self):
+        with open(self.env_file, "w", encoding="utf-8", newline="") as f:
+            f.write("export NODE_ENV=production\nexport DEBUG_LOG=true")          # no newline at the end
+        self.session()
+        text = self.file()
+        self.assertTrue(text.startswith("export NODE_ENV=production\nexport DEBUG_LOG=true\n"))
+        self.assertNotIn("\r", text)
+        self.assertIn("\nexport GH_TOKEN=''\n", text)
+
+    def test_twice_is_once(self):
+        self.session()
+        first = self.file()
+        self.session(source="resume")
+        self.session(source="compact")
+        self.assertEqual(self.file(), first)
+        os.environ["NEW_API_KEY"] = "made-up-value-1234"
+        self.session(source="clear")
+        self.assertEqual(self.file(), first + "\nexport NEW_API_KEY=''\n")         # only what is new
+
+    @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "no bash here (on Windows it may be WSL's)")
+    def test_the_commands_of_the_session_run_without_them(self):
+        with open(self.env_file, "w", encoding="utf-8") as f:
+            f.write("export NODE_ENV=production\n")                  # another hook's line
+        self.session()
+        # (a test of each name, not a print of it)
+        command = ("cd sub\n"
+                   '[ -n "$OPENAI_API_KEY" ] && echo has-openai\n'
+                   '[ -n "$GH_TOKEN" ] && echo has-gh\n'
+                   '[ -n "$LB_PAYLOAD" ] && echo has-lb\n'
+                   '[ -n "$MY_LABEL" ] && echo has-label\n'
+                   'echo "node=$NODE_ENV"\n'
+                   'basename "$PWD"\n'
+                   "bash -c '[ -n \"$OPENAI_API_KEY\" ] && echo child-has-openai; "
+                   "[ -n \"$PATH\" ] && echo child-has-path'\n"
+                   "cat <<'EOT'\nheredoc fine\nEOT\n"
+                   "false")
+        # FROM-DOCS (env-vars page): the file's contents run before each Bash command, in the same shell
+        as_claude_runs_it = "source " + shlex.quote(self.env_file) + "\n" + command
+        for text, want in ((command, ["has-openai", "has-gh", "has-lb", "has-label", "node=", "sub",
+                                      "child-has-openai", "child-has-path", "heredoc fine"]),
+                           (as_claude_runs_it, ["has-label", "node=production", "sub", "child-has-path",
+                                                "heredoc fine"])):
+            done = subprocess.run(["bash", "-c", text], cwd=self.work, env={**self.outside, **self.env},
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1, done.stderr)          # the last command's status, as before
+            self.assertEqual(done.stdout.splitlines(), want)
+            self.assertEqual(done.stderr, "")
+
+    def test_bash_calls_are_never_changed(self):
+        commands = corpus()[:60] + ["npm test", "gh pr list"]
+        on = [hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": self.work,
+                                     "tool_input": {"command": c}})) for c in commands]
+        self.setting({"clean_env": False})
+        off = [hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": self.work,
+                                      "tool_input": {"command": c}})) for c in commands]
+        self.assertEqual(on, off)
+        self.assertTrue(all(out == "" for _status, out in on))
+
+    def test_keep(self):
+        self.setting({"clean_env": {"keep": ["gh_token"]}})
+        self.session()
+        self.assertNotIn("GH_TOKEN", self.file())
+        self.assertIn("export OPENAI_API_KEY=''", self.file())
+
+    def test_nothing_to_empty_writes_nothing(self):
+        for name in GONE:
+            os.environ.pop(name)
+        self.assertEqual(self.session(), ("", ""))
+        self.assertEqual(self.file(), "")
+        self.assertEqual(cleanenv.last_session(self.home)["found"], 0)
+
+    def test_no_env_file_is_said(self):
+        os.environ.pop("CLAUDE_ENV_FILE")
+        said, err = self.session()
+        self.assertEqual(said, "")
+        self.assertIn("gave this session-start step no CLAUDE_ENV_FILE", err)
+        last = cleanenv.last_session(self.home)
+        self.assertEqual((last["env_file"], last["found"], last["written"]), (False, 3, False))
+
+    def test_a_file_that_cannot_be_written_is_said(self):
+        os.environ["CLAUDE_ENV_FILE"] = os.path.join(self.home, "session-env")     # a folder
+        said, err = self.session()
+        self.assertEqual(said, "")
+        self.assertIn("could not add to CLAUDE_ENV_FILE", err)
+        self.assertTrue(cleanenv.last_session(self.home)["problem"])
+
+    def test_a_problem_here_leaves_the_session_as_it_was(self):
+        with mock.patch.object(cleanenv, "session_start", side_effect=RuntimeError("bug")):
+            said, err = self.session()
+        self.assertEqual(said, "")
+        self.assertIn("could not empty the key variables", err)
+
+    def test_hostile_names_never_reach_the_file_or_a_command(self):
+        hostile = {"X;touch pwned_TOKEN": "a1", "$(touch pwned)_TOKEN": "a2", "A`id`_SECRET": "a3",
+                   "a.b_TOKEN": "a4", "MY-API-TOKEN": "a5", "B'C_API_KEY": "a6"}
+        for name, value in hostile.items():
+            try:
+                os.environ[name] = value
+            except (ValueError, OSError):           # a name this system will not hold
+                pass
+        said, err = self.session()
+        lines = [ln for ln in self.file().split("\n") if ln.startswith("export ")]
+        self.assertEqual(lines, [f"export {n}=''" for n in GONE])
+        for line in self.file().split("\n"):
+            self.assertRegex(line, PLAIN)
+        self.assertIn("MY-API-TOKEN", err)                          # named, so the person knows it stays
+        self.assertIn("a.b_TOKEN", err)
+        self.assertIn("clean_env can remove", err)
+        with contextlib.redirect_stderr(io.StringIO()) as ps_err:
+            new = self.answer("PowerShell", "Get-ChildItem")["updatedInput"]["command"]
+        self.assertEqual(new, cleanenv.prefix(GONE) + "Get-ChildItem")
+        self.assertIn("MY-API-TOKEN", ps_err.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.work, "pwned")))
+
+    def test_a_name_shown_on_stderr_is_printable(self):
+        try:
+            os.environ["BAD\x1b[2J-NAME_TOKEN"] = "x1"
+        except (ValueError, OSError):
+            self.skipTest("this system does not hold such a name")
+        _said, err = self.session()
+        self.assertNotIn("\x1b", err)
+        self.assertIn("BAD?[2J-NAME_TOKEN", err)
+
+    def test_it_is_quick(self):
+        for i in range(300):
+            os.environ[f"SOME_SETTING_{i}"] = f"value-{i}-" + "abcdefgh" * 4
+        started = time.perf_counter()
+        self.session()
+        self.assertLess(time.perf_counter() - started, 1.0)       # once per session, with room for a slow disk
+
+
+class Values(Base):
+    """A value is checked against the stored keys by fingerprint; one that was not checked is
+    judged by its name, never removed for that alone."""
+
+    def test_out_of_time_removes_nothing_more(self):
+        more = {"JAVA_HOME": "/usr/lib/jvm/java-17", "SSH_AUTH_SOCK": "/tmp/ssh-x/agent.1",
+                "VIRTUAL_ENV": "/home/me/venv", "PYTHONPATH": "/home/me/lib", "KUBECONFIG": "/home/me/.kube/c"}
+        more.update({f"SOME_SETTING_{i}": f"value-{i}-" + "abcdefgh" * 4 for i in range(300)})
+        environ = {**os.environ, **more}
+        holds = hook._stored_value_test(0)          # the time is up before the first value
+        found = cleanenv.plan(environ, holds)
+        self.assertEqual(found.names, ["GH_TOKEN", "OPENAI_API_KEY"])         # by name only
+        self.assertIn("LB_PAYLOAD", found.unchecked)
+        self.assertIn("SOME_SETTING_7", found.unchecked)
+        for name in ("JAVA_HOME", "SSH_AUTH_SOCK", "VIRTUAL_ENV", "PYTHONPATH", "KUBECONFIG"):
+            self.assertNotIn(name, found.names)
+            self.assertNotIn(name, found.unchecked)     # shorter than any stored key: it cannot hold one
+        self.assertTrue(any("judged by name only" in line for line in cleanenv.notes(found)))
+        self.assertTrue(all(len(line) < 600 for line in cleanenv.notes(found)))   # a few names, then a count
+
+    def test_out_of_time_in_a_session_is_said_with_names_only(self):
+        self.setting({"clean_env": True})
+        real = hook._stored_value_test
+        with mock.patch.object(hook, "_stored_value_test", lambda seconds=None: real(0)):
+            _said, err = self.session()
+        self.assertIn("LB_PAYLOAD", err)
+        self.assertIn("not checked", err)
+        self.assertNotIn("export LB_PAYLOAD", self.file())
+        self.assertIn("export GH_TOKEN=''", self.file())
+
+    def test_in_time_the_value_decides(self):
+        holds = hook._stored_value_test(5)
+        self.assertEqual(cleanenv.plan(dict(os.environ), holds).names, GONE)
+        self.assertTrue(holds(FAKE_ODD))
+        self.assertFalse(holds("an ordinary value of some length"))
+
+    def test_a_value_too_short_for_any_stored_key_is_not_checked(self):
+        holds = hook._stored_value_test(5)
+        with mock.patch.object(scrub, "stored_key_in", side_effect=AssertionError("checked")):
+            self.assertFalse(holds(FAKE_ODD[:-1]))
+            self.assertFalse(holds("hello"))
+
+    def test_a_very_long_value_is_judged_by_its_name(self):
+        holds = hook._stored_value_test(5)
+        self.assertIsNone(holds("x" * (cleanenv.VALUE_CAP + 1) + FAKE_ODD))
+        found = cleanenv.plan({"LONG_THING": "x" * (cleanenv.VALUE_CAP + 1), "LONG_TOKEN": "y" * 20000}, holds)
+        self.assertEqual((found.names, found.unchecked), (["LONG_TOKEN"], ["LONG_THING"]))
+
+    def test_the_check_out_of_time_is_none_not_yes(self):
+        prints = scrub.load_fingerprints()
+        self.assertIsNone(scrub.stored_key_in("text " + FAKE_ODD, prints, time.monotonic() - 1))
+        self.assertTrue(scrub.has_stored_key("text " + FAKE_ODD, prints, time.monotonic() - 1))   # as before
+        self.assertTrue(scrub.stored_key_in("text " + FAKE_ODD, prints))
+        self.assertFalse(scrub.stored_key_in("nothing here", prints))
+        self.assertEqual(prints[1].shortest, len(FAKE_ODD))
+
+    def test_a_locked_fingerprint_file_still_removes_by_name(self):
+        self.setting({"clean_env": True})
+        with mock.patch.object(scrub, "load_fingerprints", side_effect=scrub.FingerprintLocked("locked")):
+            self.session()
+        self.assertIn("export GH_TOKEN=''", self.file())
+        self.assertNotIn("LB_PAYLOAD", self.file())
+
+    def test_what_a_program_needs_to_start_stays(self):
+        environ = {n: "x" * 30 + "Ab1" for n in ("PATH", "SystemRoot", "ComSpec", "TEMP", "LC_ALL", "PSModulePath",
+                                               "STUNTKEY_ENV_FILE", "HTTPS_PROXY", "SSH_AUTH_SOCK")}
+        environ.update({"DB_PASSWORD": "hunter2hunter2", "MYSQL_PWD": "x1", "STRIPE_KEY": "y", "EMPTY_TOKEN": "",
+                        "PUBLIC_KEY": "z", "BAD-NAME_TOKEN": "w"})
+        self.assertEqual(cleanenv.to_remove(environ), ["DB_PASSWORD", "MYSQL_PWD", "STRIPE_KEY"])
+        self.assertEqual(cleanenv.plan(environ).odd, ["BAD-NAME_TOKEN"])
+        self.assertEqual(cleanenv.to_remove({"LB_PAYLOAD": FAKE_ODD}, lambda v: v == FAKE_ODD), ["LB_PAYLOAD"])
+
+    def test_windows_names_keep_their_spelling(self):
+        fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows"})
+        now = {"MY_API_TOKEN": FAKE_GH, "PATH": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI}
+        with mock.patch.dict(sys.modules, {"nt": fake_nt}):
+            environ = cleanenv._environ(now, windows=True)
+        self.assertEqual(environ, {"My_Api_Token": FAKE_GH, "Path": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI})
+        self.assertEqual(cleanenv.to_remove(environ), ["ADDED_LATER_TOKEN", "My_Api_Token"])
+        self.assertIs(cleanenv._environ(now, windows=False), now)
+
+
+class PowerShell(Base):
+    """PowerShell never runs CLAUDE_ENV_FILE, so the call itself is changed."""
+
     def setUp(self):
         super().setUp()
         self.setting({"clean_env": True})
 
     def test_the_key_variables_go_first_and_nothing_else_changes(self):
-        got = self.answer("Bash", "npm test", description="run the tests", timeout=120000,
-                          run_in_background=False)
+        got = self.answer("PowerShell", "Get-ChildItem", description="list", timeout=120000)
         self.assertEqual(got["hookEventName"], "PreToolUse")
         self.assertNotIn("permissionDecision", got)       # your own permission rules still decide
-        self.assertEqual(got["updatedInput"], {"command": "unset -v " + " ".join(GONE) + "; npm test",
-                                               "description": "run the tests", "timeout": 120000,
-                                               "run_in_background": False})
+        self.assertEqual(got["updatedInput"], {"command": "".join(f"$env:{n} = $null; " for n in GONE)
+                                               + "Get-ChildItem", "description": "list", "timeout": 120000})
         self.assertIn("GH_TOKEN, LB_PAYLOAD, OPENAI_API_KEY", got["additionalContext"])
         self.assertIn("stuntkey run", got["additionalContext"])
 
-    def test_powershell(self):
-        got = self.answer("PowerShell", "Get-ChildItem")
-        self.assertEqual(got["updatedInput"]["command"],
-                         "".join(f"$env:{n} = $null; " for n in GONE) + "Get-ChildItem")
+    def test_what_must_come_first_is_left_as_it_was_and_said(self):
         for first in ("param($Path)\nGet-Item $Path", "using namespace System.IO\n[Path]::GetTempPath()",
-                      "# a note\n[CmdletBinding()]\nparam()", "begin { 1 } end { 2 }"):
-            self.assertIsNone(self.answer("PowerShell", first), first)   # nothing may come before these
+                      "# a note\n[CmdletBinding()]\nparam()", "begin { 1 } end { 2 }",
+                      "[OutputType([string])]\nparam([string]$Name)\n$Name",
+                      "[CmdletBinding()][OutputType([int], [string])] param()",
+                      "<# help #> param($x)", "\ufeffparam($x)\n$x", "\ufeff[OutputType([string])]\nparam()",
+                      "function Get-Thing {\n    param($a)\n    $a\n}\nGet-Thing 1",
+                      "Param\n(\n  $x\n)", "USING module Foo"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(self.answer("PowerShell", first), first)
+            self.assertIn("left as it was", err.getvalue(), first)
+            self.assertIn("GH_TOKEN", err.getvalue())
+        for fine in ("Get-ChildItem | Where-Object { $_.Name -like 'param*' }", "$using = 1; $using",
+                     "[string]$x = 'a'; $x", "Write-Output 'end {'"):
+            self.assertIsNotNone(self.answer("PowerShell", fine), fine)
 
-    @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "no bash here (on Windows it may be WSL's)")
-    def test_the_changed_command_runs_without_them(self):
-        # (a test of each name, not a print of it: the hook rightly refuses a command that prints a key)
-        command = ("cd sub\n"
-                   '[ -n "${OPENAI_API_KEY+x}" ] && echo has-openai\n'
-                   '[ -n "${GH_TOKEN+x}" ] && echo has-gh\n'
-                   '[ -n "${LB_PAYLOAD+x}" ] && echo has-lb\n'
-                   '[ -n "${MY_LABEL+x}" ] && echo has-label\n'
-                   'basename "$PWD"\n'
-                   "bash -c '[ -n \"${OPENAI_API_KEY+x}\" ] && echo child-has-openai; "
-                   "[ -n \"${PATH+x}\" ] && echo child-has-path'\n"
-                   "cat <<'EOT'\nheredoc fine\nEOT\n"
-                   "false")
-        new = self.answer("Bash", command)["updatedInput"]["command"]
-        for text, want in ((command, ["has-openai", "has-gh", "has-lb", "has-label", "sub", "child-has-openai",
-                                      "child-has-path", "heredoc fine"]),
-                           (new, ["has-label", "sub", "child-has-path", "heredoc fine"])):
-            done = subprocess.run(["bash", "-c", text], cwd=self.work, env={**self.outside, **self.env},
-                                  capture_output=True, text=True, timeout=60)
-            self.assertEqual(done.returncode, 1, done.stderr)          # the last command's status, as before
-            self.assertEqual(done.stdout.splitlines(), want)           # a program it starts sees the same
-            self.assertEqual(done.stderr, "")
+    def test_a_mark_at_the_start_stays_at_the_start(self):
+        got = self.answer("PowerShell", "\ufeffGet-ChildItem")
+        self.assertEqual(got["updatedInput"]["command"], "\ufeff" + cleanenv.prefix(GONE) + "Get-ChildItem")
+        self.assertIsNone(self.answer("PowerShell", got["updatedInput"]["command"]))   # sent again: as it is
+
+    def test_the_changed_call_sent_again_is_left_as_it_is(self):
+        new = self.answer("PowerShell", "Get-ChildItem")["updatedInput"]["command"]
+        self.assertIsNone(self.answer("PowerShell", new))
+
+    def test_nothing_to_remove_is_no_change(self):
+        for name in GONE:
+            os.environ.pop(name)
+        self.assertIsNone(self.answer("PowerShell", "Get-ChildItem"))
+
+    def test_keep(self):
+        self.setting({"clean_env": {"keep": ["gh_token"]}})
+        self.assertEqual(self.answer("PowerShell", "gh pr list")["updatedInput"]["command"],
+                         "$env:LB_PAYLOAD = $null; $env:OPENAI_API_KEY = $null; gh pr list")
 
     def test_the_changed_powershell_command_runs_without_them(self):
         ps = shutil.which("pwsh") or shutil.which("powershell")
@@ -152,67 +447,98 @@ class On(Base):
     def test_a_refused_call_is_still_refused(self):
         with open(os.path.join(self.work, ".env"), "w", encoding="utf-8") as f:
             f.write("OPENAI_API_KEY=" + FAKE_OPENAI + "\n")
-        got = self.answer("Bash", "cat .env")
+        got = self.answer("PowerShell", "Get-Content .env")
         self.assertEqual(got["permissionDecision"], "deny")
         self.assertNotIn("updatedInput", got)
 
-    def test_only_bash_and_powershell(self):
-        for tool, args in (("Monitor", {"command": "tail -f app.log"}), ("Read", {"file_path": "/tmp/x.txt"}),
-                           ("Grep", {"pattern": "todo", "path": "."}), ("mcp__x__y", {"q": "hi"})):
+    def test_only_powershell_calls(self):
+        for tool, args in (("Bash", {"command": "npm test"}), ("Monitor", {"command": "tail -f app.log"}),
+                           ("Read", {"file_path": "/tmp/x.txt"}), ("Grep", {"pattern": "todo", "path": self.work}),
+                           ("mcp__x__y", {"q": "hi"})):
             status, out = hook.check(json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool,
                                                  "cwd": self.work, "tool_input": args}))
             self.assertEqual((status, out), (0, ""), tool)
-
-    def test_keep(self):
-        self.setting({"clean_env": {"keep": ["gh_token"]}})
-        self.assertEqual(self.answer("Bash", "gh pr list")["updatedInput"]["command"],
-                         "unset -v LB_PAYLOAD OPENAI_API_KEY; gh pr list")
-
-    def test_nothing_to_remove_is_no_change(self):
-        for name in GONE:
-            os.environ.pop(name)
-        self.assertIsNone(self.answer("Bash", "npm test"))
-
-    def test_the_changed_call_sent_again_is_left_as_it_is(self):
-        new = self.answer("Bash", "npm test")["updatedInput"]["command"]
-        self.assertIsNone(self.answer("Bash", new))
-
-    def test_what_a_program_needs_to_start_stays(self):
-        environ = {n: "x" * 30 + "Ab1" for n in ("PATH", "SystemRoot", "ComSpec", "TEMP", "LC_ALL", "PSModulePath",
-                                               "STUNTKEY_ENV_FILE", "HTTPS_PROXY", "SSH_AUTH_SOCK")}
-        environ.update({"DB_PASSWORD": "hunter2hunter2", "MYSQL_PWD": "x1", "STRIPE_KEY": "y", "EMPTY_TOKEN": "",
-                        "PUBLIC_KEY": "z", "BAD-NAME_TOKEN": "w"})
-        self.assertEqual(cleanenv.to_remove(environ), ["DB_PASSWORD", "MYSQL_PWD", "STRIPE_KEY"])
-        self.assertEqual(cleanenv.to_remove({"LB_PAYLOAD": FAKE_ODD}, lambda v: v == FAKE_ODD), ["LB_PAYLOAD"])
-
-    def test_windows_names_keep_their_spelling(self):
-        fake_nt = mock.Mock(environ={"My_Api_Token": "at start", "Path": "C:\\Windows"})
-        now = {"MY_API_TOKEN": FAKE_GH, "PATH": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI}
-        with mock.patch.dict(sys.modules, {"nt": fake_nt}):
-            environ = cleanenv._environ(now, windows=True)
-        self.assertEqual(environ, {"My_Api_Token": FAKE_GH, "Path": "C:\\Windows", "ADDED_LATER_TOKEN": FAKE_OPENAI})
-        self.assertEqual(cleanenv.to_remove(environ), ["ADDED_LATER_TOKEN", "My_Api_Token"])
-        self.assertIs(cleanenv._environ(now, windows=False), now)
-
-    def test_a_locked_fingerprint_file_still_removes_by_name(self):
-        with mock.patch.object(scrub, "load_fingerprints", side_effect=scrub.FingerprintLocked("locked")):
-            got = self.answer("Bash", "npm test")
-        self.assertEqual(got["updatedInput"]["command"], "unset -v GH_TOKEN OPENAI_API_KEY; npm test")
 
     def test_a_problem_here_leaves_the_call_as_it_was(self):
         err = io.StringIO()
         with mock.patch.object(cleanenv, "rewrite", side_effect=RuntimeError("bug")), \
                 contextlib.redirect_stderr(err):
-            self.assertIsNone(self.answer("Bash", "npm test"))
+            self.assertIsNone(self.answer("PowerShell", "Get-ChildItem"))
         self.assertIn("it runs as it was", err.getvalue())
 
     def test_it_is_quick(self):
         for i in range(300):
             os.environ[f"SOME_SETTING_{i}"] = f"value-{i}-" + "abcdefgh" * 4
-        started = time.perf_counter()
-        for _ in range(20):
-            self.answer("Bash", "npm test")
-        self.assertLess((time.perf_counter() - started) / 20, 0.25)
+        times = []
+        for _ in range(21):
+            started = time.perf_counter()
+            self.answer("PowerShell", "Get-ChildItem")
+            times.append(time.perf_counter() - started)
+        # the middle of 21 calls, so one call slowed by a virus scanner or a busy disk does not
+        # decide; Windows starts and reads files more slowly, so it gets more room
+        self.assertLess(statistics.median(times), 0.5 if os.name == "nt" else 0.25)
+
+
+class Install(Base):
+    """`stuntkey hook install` (and so `stuntkey setup` and `fix`) registers the session step."""
+
+    def mine(self, data, event):
+        return [h for _g, h in hook._our_handlers(hook._pretool_list(data, create=False, event=event) or [])]
+
+    def test_added_once_with_no_matcher_and_no_on_failure(self):
+        data = {}
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "added")
+        groups = data["hooks"]["SessionStart"]
+        self.assertEqual(len(groups), 1)
+        self.assertNotIn("matcher", groups[0])                 # every start: new, resumed, cleared, compacted
+        self.assertNotIn("onFailure", groups[0]["hooks"][0])
+        self.assertEqual(groups[0]["hooks"][0]["statusMessage"], hook.MARKER)
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "unchanged")
+        self.assertEqual(len(data["hooks"]["SessionStart"]), 1)
+
+    def test_other_session_hooks_are_left_alone(self):
+        theirs = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+        shared = {"hooks": [{"type": "command", "command": "direnv export bash"}, hook.hook_handler()]}
+        data = {"hooks": {"SessionStart": [json.loads(json.dumps(theirs)), shared]}}
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "added")
+        groups = data["hooks"]["SessionStart"]
+        self.assertEqual(groups[0], theirs)
+        self.assertEqual(groups[1], {"hooks": [{"type": "command", "command": "direnv export bash"}]})
+        self.assertEqual(len(self.mine(data, "SessionStart")), 1)
+        self.assertEqual(hook.merge_uninstall(data), 3)
+        self.assertEqual(data["hooks"]["SessionStart"], [theirs, {"hooks": [{"type": "command",
+                                                                              "command": "direnv export bash"}]}])
+
+    def test_an_old_install_gets_it_on_update(self):
+        data = {"hooks": {"PreToolUse": [hook.hook_entry()],
+                          "PostToolUse": [hook.post_entry(hook.hook_handler())]}}
+        self.assertEqual(hook.merge_install(data, hook.hook_handler()), "updated")
+        self.assertEqual(len(self.mine(data, "SessionStart")), 1)
+
+    def test_uninstall_takes_it_out(self):
+        data = {"theme": "dark"}
+        hook.merge_install(data, hook.hook_handler())
+        self.assertEqual(hook.merge_uninstall(data), 3)
+        self.assertEqual(data, {"theme": "dark"})
+
+    def test_fix_says_when_clean_env_needs_it(self):
+        path = os.path.join(self.home, ".claude", "settings.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"PreToolUse": [hook.hook_entry()],
+                                 "PostToolUse": [hook.post_entry(hook.hook_handler())]}}, f)
+        self.assertEqual([i.level for i in fixcmd._hook_items(path, "user", True)], [fixcmd.GREEN])
+        self.setting({"clean_env": True})
+        items = fixcmd._hook_items(path, "user", True)
+        self.assertEqual(items[0].level, fixcmd.YELLOW)
+        self.assertIn("clean_env is on", items[0].text)
+        with mock.patch.object(hook, "self_test", lambda handler, run=None: True):   # (no program run here)
+            items[0].fixer()
+        self.assertEqual([i.level for i in fixcmd._hook_items(path, "user", True)], [fixcmd.GREEN])
+
+    def test_a_session_start_payload_was_already_quiet(self):
+        # with clean_env off the answer is what it was before 0.9.12: nothing
+        self.assertEqual(hook.check(json.dumps({"hook_event_name": "SessionStart", "source": "startup"})), (0, ""))
 
 
 class ConfigCheck(Base):
@@ -230,6 +556,7 @@ class ConfigCheck(Base):
             got = self.problems(bad)
             self.assertTrue(got, bad)
             self.assertIn("clean_env", got[0][1])
+        self.assertIn("stays off", self.problems({"clean_env": {"enabled": False}})[0][1])
 
     def test_the_cli_says_it(self):
         self.setting({"clean_env": "yes"})
@@ -241,16 +568,117 @@ class ConfigCheck(Base):
 
 
 class Doctor(Base):
-    def test_windows_points_at_it_and_says_when_it_is_on(self):
+    def rows(self, **kw):
+        return {name: (detail, fix, gap) for name, detail, fix, gap in cleanenv.doctor_rows(self.home, **kw)}
+
+    def test_windows_points_at_it_and_says_what_it_does_not_stop(self):
         with mock.patch.object(sandboxcheck, "native_windows", return_value=True):
             detail, fix = sandboxcheck.advisory(self.work, self.home)
             self.assertTrue(detail.startswith(sandboxcheck.NOT_COVERED))
             self.assertIn('{"clean_env": true}', fix)
+            self.assertIn("saved user variables", fix)
+            self.assertIn("stuntkey run", fix)
             self.setting({"clean_env": True})
             detail, fix = sandboxcheck.advisory(self.work, self.home)
-        self.assertTrue(detail.startswith(sandboxcheck.NOT_COVERED))     # still not covered: .env files
+        self.assertTrue(detail.startswith(sandboxcheck.NOT_COVERED))     # still not covered
         self.assertIn("clean_env is on", detail)
+        self.assertIn("reads or prints its own environment", detail)
+        self.assertIn("another process", detail)
+        self.assertIn("HKCU\\Environment", detail)
         self.assertNotIn("clean_env", fix)
+        self.assertIn("saved user variables", fix)
+
+    def test_off_and_not_windows_says_nothing(self):
+        self.assertEqual(self.rows(windows=False, entry=lambda: True), {})
+
+    def test_on_says_what_the_last_session_start_did(self):
+        self.setting({"clean_env": True})
+        detail, _fix, gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertIn("takes effect at the next one", detail)
+        self.assertFalse(gap)
+        self.assertIn("/proc/<pid>/environ", detail)
+        self.session()
+        detail, _fix, gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertIn("3 variables were emptied", detail)
+        self.assertFalse(gap)
+        os.environ.pop("CLAUDE_ENV_FILE")
+        self.session()
+        detail, fix, gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertIn("gave the hook no CLAUDE_ENV_FILE", detail)
+        self.assertTrue(gap)
+        self.assertIn("stuntkey run", fix)
+
+    def test_on_without_the_session_step_is_a_gap(self):
+        self.setting({"clean_env": True})
+        detail, fix, gap = self.rows(windows=False, entry=lambda: False)["clean_env"]
+        self.assertTrue(gap)
+        self.assertIn("not in Claude Code's settings", detail)
+        self.assertIn("stuntkey hook install", fix)
+
+    def test_run_by_claude_code_it_looks_at_its_own_environment(self):
+        self.setting({"clean_env": True})
+        os.environ["CLAUDE_CODE_CHILD_SESSION"] = "1"
+        detail, _fix, gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertTrue(gap)
+        self.assertIn("still has GH_TOKEN and OPENAI_API_KEY", detail)
+        for name in GONE:
+            os.environ[name] = ""                     # what the session's file does
+        detail, _fix, gap = self.rows(windows=False, entry=lambda: True)["clean_env"]
+        self.assertIn("has no key variable left", detail)
+
+    def test_saved_user_variables_are_named_never_shown(self):
+        saved = [("OPENAI_API_KEY", FAKE_OPENAI), ("Path", "C:\\Windows"), ("MY-API-TOKEN", "abc123"),
+                 ("TEMP", "C:\\Temp"), ("SOMETHING", FAKE_ODD), ("EMPTY_TOKEN", "")]
+        holds = hook._stored_value_test(5)
+        detail, fix, gap = self.rows(windows=True, entry=lambda: True, read_saved=lambda: saved,
+                                     holds_key=holds)["saved user variables"]
+        self.assertTrue(gap)
+        self.assertIn("3 variables saved for your Windows account hold keys: MY-API-TOKEN, OPENAI_API_KEY "
+                      "and SOMETHING", detail)
+        for fake in FAKES:
+            self.assertNotIn(fake, detail + fix)
+        self.assertIn("Edit environment variables for your account", fix)
+        self.assertIn("stuntkey get", fix)
+        detail, _fix, gap = self.rows(windows=True, read_saved=lambda: [("Path", "C:\\x")])["saved user variables"]
+        self.assertFalse(gap)
+        self.assertIn("none of the variables", detail)
+
+    def test_the_registry_is_read_with_winreg(self):
+        class FakeKey:
+            values = [("GH_TOKEN", FAKE_GH, 1), ("Path", "%USERPROFILE%\\bin", 2), ("Count", 3, 4)]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def enum(key, i):
+            if i >= len(key.values):
+                raise OSError("no more")
+            return key.values[i]
+        opened = []
+        fake = mock.Mock(HKEY_CURRENT_USER="HKCU", OpenKey=lambda root, sub: opened.append((root, sub)) or FakeKey(),
+                         EnumValue=enum)
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            self.assertEqual(cleanenv._read_saved(), [("GH_TOKEN", FAKE_GH), ("Path", "%USERPROFILE%\\bin"),
+                                                      ("Count", "")])
+        self.assertEqual(opened, [("HKCU", "Environment")])
+        with mock.patch.object(cleanenv.os, "name", "posix"):
+            self.assertIsNone(cleanenv.saved_user_variables())       # not Windows: not read
+
+    def test_doctor_shows_the_rows(self):
+        self.setting({"clean_env": True})
+        with mock.patch.object(cleanenv, "saved_user_variables", return_value=["OPENAI_API_KEY"]), \
+                mock.patch.object(cleanenv.os, "name", "nt"), \
+                mock.patch.object(hook, "_stored_value_test", return_value=None), \
+                mock.patch("stuntkey.selftest.checked", return_value=(1, 1, True)):
+            got = gitscan.doctor()
+        rows = {c["check"]: c for c in got["checks"]}
+        self.assertIn("clean_env", rows)
+        self.assertTrue(rows["clean_env"]["info"])
+        self.assertIn("OPENAI_API_KEY", rows["saved user variables"]["detail"])
+        self.assertFalse(rows["saved user variables"]["ok"])          # a gap, said as one
 
 
 if __name__ == "__main__":

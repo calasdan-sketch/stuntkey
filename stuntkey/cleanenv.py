@@ -3,44 +3,60 @@
 Off unless you turn it on in ~/.stuntkey/hook.json:
     {"clean_env": true}
     {"clean_env": {"keep": ["GH_TOKEN"]}}        a variable named in "keep" is left in
+An object with any other setting in it leaves clean_env off (`stuntkey config validate` says so),
+so `{"clean_env": {"enabled": false}}` does not turn it on by mistake.
 
 Why. On Windows itself Claude Code's sandbox does not run, so a key exported in your terminal
 reaches every program a command starts, scripts included, and reading a command cannot tell
 what a program it starts will do (SECURITY.md, "Closing the script gap").
 
-How. FROM-DOCS (https://code.claude.com/docs/en/hooks, read 2026-12-26): a PreToolUse hook may
-answer with `updatedInput`, which "Replaces the entire input object", and "Claude Code evaluates
-permission rules against the input your hook returns". So the hook gives back the same call with
-one statement in front of the command that removes the variables that hold keys:
-    Bash        unset -v NAME1 NAME2; <the command as it was>
-    PowerShell  $env:NAME1 = $null; $env:NAME2 = $null; <the command as it was>
-No permission decision goes with it, so your own permission rules still decide: an "allow" here
-would skip them. FROM-DOCS (https://code.claude.com/docs/en/permissions, read 2026-12-26): every
-part of a command must be allowed for it to run without a question, and `unset` is not among the
-read-only commands, so add `Bash(unset -v *)` to your allow rules or such a command asks first.
+How. FROM-DOCS (https://code.claude.com/docs/en/hooks and /env-vars, read 2026-12-27):
+  Bash: a SessionStart hook is given CLAUDE_ENV_FILE, a shell script that Claude Code runs
+  before each Bash command, in the same shell process. session_start() appends one line per
+  key variable to it, `export NAME=''`, so every Bash command of the session starts with those
+  variables empty. No command is changed: no permission rule is needed, auto mode has nothing
+  to turn down, and your own rules match your commands as before. The lines are plain
+  assignments on purpose: PowerShell commands get the file's variables only when every line in
+  it is a plain assignment, a blank line or a comment, and one `unset` line would take every
+  other hook's variables away from them. The file is written when a session starts, so turning
+  clean_env on takes effect at the next session.
+  PowerShell never runs that file, so a PowerShell call is changed instead (rewrite()): a
+  PreToolUse hook may answer with `updatedInput`, which replaces the whole input, so the call
+  comes back with `$env:NAME = $null; ` in front. Claude Code checks permission rules against
+  the changed call and every part of a compound command must be allowed, so a changed
+  PowerShell command may ask for approval.
+No permission decision goes with either: an "allow" here would skip your own rules.
 
 What goes: a variable whose NAME is a key's (the hook's rule for the environment, projectmask:
 ..._TOKEN, ..._API_KEY, ..._KEY, ..._SECRET, ..._PASSWORD and the usual names in keyhosts.py),
-and one whose VALUE holds a key stuntkey stores (by its fingerprint). What always stays: KEEP
-(what a program needs to start, on Windows too, and the proxy settings, as Claude Code's own
-scrub keeps them), STUNTKEY_*, LC_* and the names in "keep". When no variable has to go, the
-call is left exactly as it was.
+and one whose VALUE holds a key stuntkey stores (by its fingerprint). A value is never removed
+only because its check ran out of time: what was not checked is judged by its name and named on
+stderr. What always stays: KEEP (what a program needs to start, on Windows too, and the proxy
+settings, as Claude Code's own scrub keeps them), STUNTKEY_*, LC_* and the names in "keep".
 
-Not covered (and said in SECURITY.md): Monitor commands (not changed); a variable that only the
-command's own shell sets (its start files, CLAUDE_ENV_FILE), because the hook sees Claude Code's
-environment; a program that reads a .env file by itself; a PowerShell command that must begin
-with `param`, `using` or a named block (left as it was). In auto mode Claude Code can turn a changed call down
-once; FROM-DOCS (hooks page): Claude then sends the changed call again, and a command hook in the
-settings, as this one is, is not turned down in the terminal or VS Code on a direct connection to
-the Anthropic API.
+What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
+an env dump). What it does not stop, and SECURITY.md says so: a program that looks into another
+process (on Linux /proc/<pid>/environ of the shell or of Claude Code; on Windows another
+process of yours), or into your saved Windows user variables (HKCU\\Environment, written by
+setx or System Properties); a key in a tool's own config file or a .env file; a variable whose
+name and value say nothing (PGPASSWORD, a DATABASE_URL with a password in it, when the value
+is not a stored key); a variable whose name is not letters, digits and _ (MY-API-TOKEN: named
+on stderr); one that only the command's own shell sets; Monitor commands; and agents other
+than Claude Code.
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
+import stat
+import sys
+import tempfile
+import time
 
 SETTING = "clean_env"
-SHELLS = ("Bash", "PowerShell")
+SETTING_KEYS = ("keep",)                # the only setting the object may hold
 # what a program needs to start, on Windows too: never removed, whatever a rule below says
 KEEP = frozenset(n.upper() for n in (
     "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "LOGNAME",
@@ -54,26 +70,38 @@ KEEP = frozenset(n.upper() for n in (
     "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"))
 KEEP_STARTS = ("LC_", "STUNTKEY_")                  # locale settings, and stuntkey's own
 NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")       # a name either shell can remove; others stay
+_NOT_A_NAME_CHAR = re.compile(r"[^A-Za-z0-9_]")          # MY-API-TOKEN is read as MY_API_TOKEN, to say so
 # what PowerShell allows nothing in front of: `param(...)` (and the [attributes] before it), `using`,
-# and the named blocks of a script (`begin {`, `process {` ...), after spaces and comments
-PS_FIRST_RE = re.compile(r"\A(?:\s+|#[^\n]*(?:\n|\Z)|<#.*?#>|\[[A-Za-z][\w.]*(?:\([^\]]*\))?\])*"
-                         r"(?:param\s*\(|using\s|(?:begin|process|end|clean|dynamicparam)\s*\{)", re.I | re.S)
-NOTE = ("stuntkey started this command without {names} from your environment (the variable{s} "
-        "hold{v} keys). If the command needed one, ask the person to run it with "
-        "`stuntkey run <service> -- <command>`.")
-CHECK_SECONDS = 0.5      # the fingerprint check of the values; out of time counts as "holds a key"
+# and the named blocks of a script (`begin {`, `process {` ...)
+_PS_FIRST_WORD = re.compile(r"(?:param\s*(?:\(|\Z)|using\s|(?:begin|process|end|clean|dynamicparam)\s*(?:\{|\Z))",
+                            re.I)
+NOTE = ("stuntkey started this command without {names} from your environment ({what}). If the "
+        "command needed one, ask the person to run it with `stuntkey run <service> -- <command>`.")
+SESSION_NOTE = ("stuntkey: the Bash commands in this session start with {names} empty ({what}). If a "
+                "command needs one, ask the person to run it with `stuntkey run <service> -- <command>`.")
+CHECK_SECONDS = 0.5      # the fingerprint check of the values, for one PowerShell call
+SESSION_SECONDS = 2.0    # the same at the start of a session (once, so it may take longer)
+VALUE_CAP = 16 * 1024    # a longer value is not checked: it is judged by its name
+ENV_HEADER = "# stuntkey clean_env: these variables hold keys, so Bash commands start with them empty"
+ENV_FILE_READ = 1 << 20  # what is read of CLAUDE_ENV_FILE to see which lines are there already
+STATUS_FILE = "clean_env_session.json"     # in ~/.stuntkey: what the last session start did, for doctor
+SHOWN = 8                # names listed in one line on stderr
 # This module imports nothing that imports the hook: the test of a value against the stored keys
-# (scrub, by fingerprint) is handed in by the hook (value_test), so no import cycle grows.
+# (scrub, by fingerprint) is handed in by the hook (value_test), and doctor_rows() is handed what
+# it needs from the hook's settings, so no import cycle grows.
 
 
 def setting(home: str | None = None):
     """None when it is off; else the names (in capitals) to keep. A value that is not true or
-    an object leaves it off (`stuntkey config validate` says what is wrong)."""
+    an object leaves it off, and so does an object with a setting other than "keep" in it
+    (`stuntkey config validate` says what is wrong)."""
     from .keyhosts import settings
     value = settings(home).get(SETTING)
     if value is True:
         return frozenset()
     if isinstance(value, dict):
+        if any(k not in SETTING_KEYS for k in value):
+            return None
         keep = value.get("keep", [])
         keep = [keep] if isinstance(keep, str) else keep if isinstance(keep, list) else []
         return frozenset(k.strip().upper() for k in keep if isinstance(k, str) and k.strip())
@@ -103,48 +131,381 @@ def named_like_a_key(var: str) -> bool:
                 or projectmask.ENV_ANY_KEY_RE.search(var))
 
 
-def to_remove(environ, holds_key=None, keep=frozenset()) -> list:
-    """The names of the variables that hold keys, sorted. Never a value. `holds_key(value)`:
-    True when the value holds a key stuntkey stores (the hook passes one); None: names only."""
-    out = []
+class Plan:
+    """What clean_env found in an environment. Names only, never a value."""
+
+    def __init__(self, names=(), unchecked=(), odd=()):
+        self.names = sorted(names)            # hold keys: these go
+        self.unchecked = sorted(unchecked)    # value not checked (out of time, or too long): judged by name
+        self.odd = sorted(odd)                # hold keys, but not a name clean_env removes: these stay
+
+
+def plan(environ, holds_key=None, keep=frozenset()) -> Plan:
+    """`holds_key(value)`: True when the value holds a key stuntkey stores, False when not, None
+    when it was not checked (then the name alone decides, and the variable is in .unchecked);
+    holds_key None: names only."""
+    names, unchecked, odd = [], [], []
     for var, value in environ.items():
-        up = var.upper()
-        if (not value or not NAME_RE.match(var) or up in KEEP or up.startswith(KEEP_STARTS)
-                or up in keep):
+        if not (isinstance(var, str) and isinstance(value, str) and value):
             continue
-        if named_like_a_key(var) or (holds_key is not None and holds_key(value)):
-            out.append(var)
-    return sorted(out)
+        up = var.upper()
+        if up in KEEP or up.startswith(KEEP_STARTS) or up in keep:
+            continue
+        shell_name = bool(NAME_RE.match(var))
+        hit = named_like_a_key(var if shell_name else _NOT_A_NAME_CHAR.sub("_", var))
+        if not hit and holds_key is not None:
+            got = holds_key(value)
+            if got is None:
+                unchecked.append(var)
+            hit = got is True
+        if hit:
+            (names if shell_name else odd).append(var)
+    return Plan(names, unchecked, odd)
 
 
-def prefix(names, powershell: bool) -> str:
-    if powershell:
-        return "".join(f"$env:{n} = $null; " for n in names)
-    return "unset -v " + " ".join(names) + "; "
+def to_remove(environ, holds_key=None, keep=frozenset()) -> list:
+    """The names of the variables that hold keys and that a shell can remove, sorted."""
+    return plan(environ, holds_key, keep).names
 
 
-def rewrite(payload, environ=None, home: str | None = None, value_test=None) -> dict | None:
-    """The hookSpecificOutput that starts this Bash or PowerShell call without the key variables,
-    or None: off, not such a call, or nothing to remove. Never a permission decision.
-    `value_test()`: called only when it is on; gives holds_key for to_remove(), or None."""
+def _shown(name: str) -> str:
+    """A name as it may be printed: a control character in it is shown as "?"."""
+    return "".join(c if c.isprintable() else "?" for c in name)[:60]
+
+
+def _listed(names) -> str:
+    names = [_shown(n) for n in names]
+    more = len(names) - SHOWN
+    names = names[:SHOWN] if more > 0 else names
+    text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return text + (f" and {more} more" if more > 0 else "")
+
+
+def _one(names, singular: str, plural: str) -> str:
+    return singular if len(names) == 1 else plural
+
+
+def notes(found: Plan) -> list:
+    """Lines for stderr about what stays although it may hold a key. Names only."""
+    out = []
+    if found.odd:
+        out.append(f"stuntkey: {_listed(found.odd)} {_one(found.odd, 'holds a key', 'hold keys')}, but "
+                   f"{_one(found.odd, 'its name is not one', 'their names are not ones')} clean_env can "
+                   f"remove (letters, digits and _ only), so the agent's commands still get "
+                   f"{_one(found.odd, 'it', 'them')}. Rename "
+                   f"{_one(found.odd, 'it', 'them')}, or keep the key in stuntkey and start the program "
+                   "with `stuntkey run`.")
+    if found.unchecked:
+        out.append(f"stuntkey: the {_one(found.unchecked, 'value', 'values')} of {_listed(found.unchecked)} "
+                   f"{_one(found.unchecked, 'was', 'were')} not checked against your stored keys (out of "
+                   f"time, or longer than {VALUE_CAP // 1024} KB), so {_one(found.unchecked, 'it was', 'they were')} "
+                   "judged by name only.")
+    return out
+
+
+def _say(err, found: Plan) -> None:
+    err = sys.stderr if err is None else err
+    for line in notes(found):
+        err.write(line + "\n")
+
+
+def _note(template: str, names) -> str:
+    return template.format(names=", ".join(names),
+                           what="it holds a key" if len(names) == 1 else "they hold keys")
+
+
+# ---- Bash: a line per key variable in CLAUDE_ENV_FILE, written when a session starts ----
+
+def env_line(name: str) -> str:
+    """A plain assignment (so PowerShell commands still get the file's other variables)."""
+    return f"export {name}=''"
+
+
+def append_env_file(path: str, names) -> int:
+    """Adds `export NAME=''` for each name the file does not have yet: appended, never written
+    over (other hooks write to the same file), and the same session start run twice adds
+    nothing. Returns how many lines were added. Raises OSError."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        have = ""
+    else:
+        if not stat.S_ISREG(info.st_mode):       # a pipe would hang the session start
+            raise OSError("CLAUDE_ENV_FILE is not a plain file")
+        with open(path, "rb") as f:
+            have = f.read(ENV_FILE_READ).decode("utf-8", "replace")
+    present = {ln.strip() for ln in have.splitlines()}
+    new = [env_line(n) for n in dict.fromkeys(names) if NAME_RE.match(n) and env_line(n) not in present]
+    if not new:
+        return 0
+    # it starts on a line of its own, whatever the file ended with (a blank line is allowed)
+    block = "\n" + ("" if ENV_HEADER in present else ENV_HEADER + "\n") + "\n".join(new) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        os.write(fd, block.encode("ascii"))      # one write: a whole block, in Unix-style lines
+    finally:
+        os.close(fd)
+    return len(new)
+
+
+def status_path(home: str | None = None) -> str:
+    return os.path.join(home or os.path.expanduser("~"), ".stuntkey", STATUS_FILE)
+
+
+def _record(home, **facts) -> None:
+    """What this session start did, for `stuntkey doctor`: counts and yes/no only. Never raises."""
+    path = status_path(home)
+    tmp = None
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ce-", suffix=".tmp", dir=os.path.dirname(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "when": int(time.time()), **facts}, f)
+        os.replace(tmp, path)
+        tmp = None
+    except Exception:                          # noqa: BLE001  best effort: never in the way
+        pass
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
+def last_session(home: str | None = None) -> dict | None:
+    """What the last session start recorded, or None."""
+    try:
+        with open(status_path(home), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("when"), int) else None
+
+
+def session_start(payload, environ=None, home: str | None = None, value_test=None, err=None) -> str:
+    """SessionStart: the text for Claude's context, or "". When clean_env is on, the names of
+    the key variables go into the file Claude Code gives in CLAUDE_ENV_FILE (append_env_file).
+    Off: back at once, nothing read past hook.json, nothing written, nothing said.
+    `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
+        return ""
+    keep = setting(home)
+    if keep is None:
+        return ""
+    env = os.environ if environ is None else environ
+    err = sys.stderr if err is None else err
+    found = plan(_environ(environ), value_test(SESSION_SECONDS) if value_test else None, keep)
+    _say(err, found)
+    target = env.get("CLAUDE_ENV_FILE") or ""
+    facts = {"env_file": bool(target), "found": len(found.names), "written": False, "problem": ""}
+    if not target:
+        _record(home, **facts)
+        if found.names:
+            err.write("stuntkey: clean_env is on, but Claude Code gave this session-start step no "
+                      "CLAUDE_ENV_FILE, so this session's Bash commands start with the key variables. "
+                      "`stuntkey doctor` says more.\n")
+        return ""
+    if not found.names:
+        _record(home, **facts)
+        return ""
+    try:
+        append_env_file(target, found.names)
+    except OSError as exc:
+        _record(home, **{**facts, "problem": type(exc).__name__})
+        err.write(f"stuntkey: could not add to CLAUDE_ENV_FILE ({type(exc).__name__}), so this session's "
+                  "Bash commands start with the key variables.\n")
+        return ""
+    _record(home, **{**facts, "written": True})
+    return _note(SESSION_NOTE, found.names) + "\n"
+
+
+# ---- PowerShell: the call is changed, because PowerShell never runs CLAUDE_ENV_FILE -----------
+
+def prefix(names) -> str:
+    return "".join(f"$env:{n} = $null; " for n in names)
+
+
+def _first_word(line: str) -> bool:
+    """Does this line begin, after spaces and [attributes] (brackets inside them too, as in
+    [OutputType([string])]) and a <# comment #>, with what PowerShell allows nothing before?"""
+    i, n = 0, len(line)
+    while True:
+        while i < n and line[i] in " \t\r\ufeff":
+            i += 1
+        if line.startswith("<#", i):
+            end = line.find("#>", i + 2)
+            if end < 0:
+                return False
+            i = end + 2
+            continue
+        if i < n and line[i] == "[":
+            depth = 0
+            while i < n:
+                if line[i] == "[":
+                    depth += 1
+                elif line[i] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            if i >= n:
+                return False
+            i += 1
+            continue
+        return bool(_PS_FIRST_WORD.match(line, i))
+
+
+def must_stay_first(command: str) -> bool:
+    """True when a line of this PowerShell command starts with `param(`, `using` or a named block
+    (`begin {` ...): nothing may come before those, so the command is left as it is. Any line,
+    not only the first statement: a command is never broken by a prefix in the wrong place."""
+    return any(_first_word(line) for line in command.split("\n"))
+
+
+def rewrite(payload, environ=None, home: str | None = None, value_test=None, err=None) -> dict | None:
+    """The hookSpecificOutput that starts this PowerShell call without the key variables, or
+    None: off, not such a call, nothing to remove, or a command that must start with `param`
+    or `using` (said on stderr). Never a permission decision. Bash is not changed: its key
+    variables are emptied when the session starts (session_start).
+    `value_test(seconds)`: called only when it is on; gives holds_key for plan(), or None."""
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return None
-    tool, args = payload.get("tool_name"), payload.get("tool_input")
-    if tool not in SHELLS or not isinstance(args, dict) or not isinstance(args.get("command"), str):
+    args = payload.get("tool_input")
+    if (payload.get("tool_name") != "PowerShell" or not isinstance(args, dict)
+            or not isinstance(args.get("command"), str)):
         return None
     keep = setting(home)
     if keep is None:
         return None
-    command, powershell = args["command"], tool == "PowerShell"
-    if powershell and PS_FIRST_RE.match(command):
-        return None                     # nothing may come before `param` or `using` in PowerShell
-    names = to_remove(_environ(environ), value_test() if value_test else None, keep)
-    if not names:
+    command = args["command"]
+    bom = "\ufeff" if command.startswith("\ufeff") else ""
+    body = command[len(bom):]
+    found = plan(_environ(environ), value_test(CHECK_SECONDS) if value_test else None, keep)
+    if not found.names:
+        _say(err, found)
         return None
-    head = prefix(names, powershell)
-    if command.startswith(head):        # the changed call, sent again
+    head = prefix(found.names)
+    if body.startswith(head):           # the changed call, sent again
         return None
-    one = len(names) == 1
-    return {"hookEventName": "PreToolUse", "updatedInput": {**args, "command": head + command},
-            "additionalContext": NOTE.format(names=", ".join(names), s="" if one else "s",
-                                             v="s" if one else "")}
+    _say(err, found)
+    if must_stay_first(body):
+        (sys.stderr if err is None else err).write(
+            f"stuntkey: this PowerShell command was left as it was, so it still starts with "
+            f"{_listed(found.names)}: it has a line that begins with `param(`, `using` or a named "
+            "block, and PowerShell allows nothing before those.\n")
+        return None
+    return {"hookEventName": "PreToolUse", "updatedInput": {**args, "command": bom + head + body},
+            "additionalContext": _note(NOTE, found.names)}
+
+
+# ---- stuntkey doctor ------------------------------------------------------------------------
+
+SAVED_KEY = r"Environment"           # HKEY_CURRENT_USER\Environment: setx and System Properties
+
+
+def saved_user_variables(read=None, holds_key=None) -> list | None:
+    """Windows: the names (never the values) of the variables saved for your account
+    (HKCU\\Environment) that hold keys, by name or, with holds_key, by value. None when they
+    could not be read (not Windows, or no registry). `read()`: [(name, value)], for tests."""
+    if read is None:
+        if os.name != "nt":
+            return None
+        read = _read_saved
+    try:
+        pairs = list(read())
+    except OSError:
+        return None
+    found = plan({n: v for n, v in pairs if isinstance(n, str) and isinstance(v, str)}, holds_key)
+    return sorted(set(found.names) | set(found.odd))
+
+
+def _read_saved():
+    import winreg                              # type: ignore[import-not-found]  (Windows only)
+    out = []
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SAVED_KEY) as key:
+        i = 0
+        while True:
+            try:
+                name, value, _kind = winreg.EnumValue(key, i)
+            except OSError:                     # no more values
+                break
+            out.append((name, value if isinstance(value, str) else ""))
+            i += 1
+    return out
+
+
+LIMITS = "It stops a program that reads or prints its own environment (an SDK, a crash reporter, an env dump), "
+LIMITS_NOT = {True: "not one that looks into another process of yours or into your saved user variables "
+                    "(HKCU\\Environment)",
+              False: "not one that looks into another process (/proc/<pid>/environ of the shell or of "
+                     "Claude Code)"}
+
+
+def _when(stamp: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
+
+
+def doctor_rows(home: str | None = None, environ=None, entry=None, windows: bool | None = None,
+                read_saved=None, holds_key=None) -> list:
+    """[(check, detail, fix, gap)] for `stuntkey doctor`. Names and counts only.
+    `entry()`: is the SessionStart step in Claude Code's settings (the hook knows; passed in so
+    this module imports no hook); `read_saved`, `holds_key`: as for saved_user_variables."""
+    env = os.environ if environ is None else environ
+    windows = os.name == "nt" if windows is None else windows
+    rows = []
+    keep = setting(home)
+    if keep is not None:
+        parts, fixes, gap = [], [], False
+        parts.append("on: when a session starts, the hook empties the variables that hold keys for "
+                     "that session's Bash commands, and it changes each PowerShell command to remove "
+                     "them first (such a command may ask for approval)")
+        if entry is not None and not entry():
+            gap = True
+            parts.append("but its session-start step is not in Claude Code's settings, so Bash commands "
+                         "keep the keys")
+            fixes.append("Run `stuntkey hook install` (or `stuntkey fix`), then start a new session.")
+        last = last_session(home)
+        if last is None:
+            parts.append("no session has started since it was turned on: it takes effect at the next one")
+        elif not last.get("env_file"):
+            gap = True
+            parts.append(f"at the last session start ({_when(last['when'])}) Claude Code gave the hook no "
+                         "CLAUDE_ENV_FILE, so Bash commands kept the keys")
+            fixes.append("Update Claude Code, and until then start programs that need a key with "
+                         "`stuntkey run <service> -- <command>`.")
+        elif last.get("problem"):
+            gap = True
+            parts.append(f"at the last session start ({_when(last['when'])}) CLAUDE_ENV_FILE could not be "
+                         f"written ({str(last['problem'])[:40]}), so Bash commands kept the keys")
+        else:
+            n = int(last.get("found") or 0)
+            parts.append(f"at the last session start ({_when(last['when'])}) "
+                         + (f"{n} variable{'' if n == 1 else 's'} {'was' if n == 1 else 'were'} emptied "
+                            "for Bash commands" if n else "no variable held a key"))
+        if env.get("CLAUDE_CODE_CHILD_SESSION") == "1":     # this doctor runs in a command Claude Code started
+            left = plan(_environ(environ), None, keep).names
+            if left:
+                gap = True
+                parts.append(f"this command, started by Claude Code, still has {_listed(left)} (a session "
+                             "started before it was turned on, or one resumed, may not have the step)")
+                fixes.append("Start a new session.")
+            else:
+                parts.append("this command, started by Claude Code, has no key variable left")
+        rows.append(("clean_env", "; ".join(parts) + ". " + LIMITS + LIMITS_NOT[windows] + ".",
+                     " ".join(fixes), gap))
+    if windows:
+        saved = saved_user_variables(read_saved, holds_key)
+        if saved is None:
+            rows.append(("saved user variables", "could not be read", "", False))
+        elif saved:
+            rows.append(("saved user variables",
+                         f"{len(saved)} variable{'' if len(saved) == 1 else 's'} saved for your Windows account "
+                         f"{'holds a key' if len(saved) == 1 else 'hold keys'}: {_listed(saved)}. Every program "
+                         "you start can read them from the registry (HKCU\\Environment), clean_env or not.",
+                         "Save each key in stuntkey (`stuntkey get <service>`), then delete it from your saved "
+                         "variables: Start menu, type \"environment\", open \"Edit environment variables for "
+                         "your account\", pick the variable, Delete, OK. Start programs that need a key with "
+                         "`stuntkey run <service> -- <command>`.", True))
+        else:
+            rows.append(("saved user variables", "none of the variables saved for your Windows account "
+                         "holds a key", "", False))
+    return rows

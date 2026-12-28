@@ -611,6 +611,7 @@ class _Prints(frozenset):
     lengths: tuple = ()      # key lengths searched for inside a word by HMAC (older files)
     delimited: tuple = ()
     crcs: tuple = ()         # ((length, {16-bit checksums}), ...): the quick way to find them
+    shortest: int = MIN_LEN  # the length of the shortest stored key (MIN_LEN when one is not known)
 
 
 # A key with one of these in it is cut into pieces by _WORD_RE, so no word of
@@ -971,6 +972,11 @@ def load_fingerprints(path: str | None = None) -> tuple[bytes, frozenset]:
                 and isinstance(d.get("roll"), int)):
             found.setdefault(d["length"], {})[d["roll"]] = d["fp"]
     prints.delimited = tuple((n, found[n]) for n in sorted(found)[:MAX_LENGTHS])
+    # a text shorter than every stored key cannot hold one whole (clean_env skips such values)
+    known = [ls for name, hs in data["keys"].items() if isinstance(hs, list) and hs
+             for ls in [lens.get(name) if isinstance(lens, dict) else None]]
+    if known and all(isinstance(ls, list) and ls and all(isinstance(n, int) for n in ls) for ls in known):
+        prints.shortest = max(MIN_LEN, min(n for ls in known for n in ls))
     return _effective_salt(data, path or fingerprint_path()), prints
 
 
@@ -1127,6 +1133,20 @@ def has_stored_key(text: str, prints: tuple[bytes, frozenset], deadline: float |
         return next(_all_stored_spans(text, salt, hashes, deadline), None) is not None
     except (CheckTimeout, MemoryError, RecursionError):
         return True
+
+
+def stored_key_in(text: str, prints: tuple[bytes, frozenset], deadline: float | None = None) -> bool | None:
+    """has_stored_key(), for a caller that must not act on a guess: None, not yes, when the
+    check ran out of time (clean_env removes a variable only for a key that is really there)."""
+    salt, hashes = prints
+    if not hashes:
+        return False
+    if deadline is None:
+        deadline = time.monotonic() + MASK_BUDGET_S
+    try:
+        return next(_all_stored_spans(text, salt, hashes, deadline), None) is not None
+    except (CheckTimeout, MemoryError, RecursionError):
+        return None
 
 
 # Round 21: a stored key written with ONE filler character after each of its characters

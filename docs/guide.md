@@ -432,14 +432,37 @@ hook to start the agent's Bash and PowerShell commands without them:
 {"clean_env": true}
 ```
 
-The hook then puts `unset -v NAME ...;` (PowerShell: `$env:NAME = $null;`) in front of each
-command, for the variables that hold keys: by their name (`..._TOKEN`, `..._API_KEY` ...) or
-because the value is a key you saved. `PATH` and the other variables programs need stay.
-`gh`, `npm` and your own app then no longer get their keys from the environment: keep the
-ones they need with `{"clean_env": {"keep": ["GH_TOKEN"]}}`. Claude Code checks your
-permission rules against the changed command, so add `Bash(unset -v *)` to your allow rules,
-or each changed command asks first. It does not stop a program that reads `.env` by itself.
-SECURITY.md lists the rest of what it does not cover.
+It takes effect at the next session you start. It works with Claude Code only. If you set
+up the hook before version 0.9.12, run `stuntkey hook install` once more so it also runs
+when a session starts (`stuntkey doctor` tells you if that step is missing).
+
+- **Bash commands are not changed.** When a session starts, the hook adds a line
+  `export NAME=''` for each variable that holds a key to the file Claude Code names in
+  `CLAUDE_ENV_FILE`, and Claude Code runs that file before each Bash command. So you need no
+  new permission rule, and your own rules work as before.
+- **PowerShell commands are changed**, because PowerShell never runs that file: the hook puts
+  `$env:NAME = $null;` in front of each one. Claude Code checks your permission rules against
+  the changed command, so **each changed PowerShell command may ask for your approval**.
+
+A variable goes when its name is a key's (`..._TOKEN`, `..._API_KEY` ...) or when its value is a
+key you saved. `PATH` and the other variables programs need stay. `gh`, `npm` and your own app
+then no longer get their keys from the environment: keep the ones they need with
+`{"clean_env": {"keep": ["GH_TOKEN"]}}`. Any other setting in that object leaves clean_env off.
+
+What it stops: a program that reads or prints its own environment (an SDK, a crash reporter,
+an env dump). What it does not stop: a program that looks into another process, or into your
+saved user variables. On Windows a key set with `setx` or in System Properties is saved there
+(`HKCU\Environment`) and any program can read it. So save each key in stuntkey
+(`stuntkey get <service>`), then delete it from your saved user variables:
+
+1. Open the Start menu and type `environment`.
+2. Click **Edit environment variables for your account**.
+3. In the top list, click the variable that holds the key, then **Delete**, then **OK**.
+
+Start a program that needs a key with `stuntkey run <service> -- <command>`.
+`stuntkey doctor` lists the saved variables that hold keys (names only) and says what the last
+session start did. It does not stop a program that reads `.env` by itself, or keys in a tool's
+own files (`gh auth login`, `~/.aws/credentials`, `.npmrc`). SECURITY.md lists the rest.
 
 ### What this hook does NOT stop
 

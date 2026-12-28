@@ -2681,11 +2681,13 @@ def decision_json(reason: str) -> dict:
 
 
 
-def _stored_value_test():
+def _stored_value_test(seconds: float | None = None):
     """For clean_env (cleanenv.py, which must not import scrub: that would grow an import cycle):
-    a test that says whether an environment value holds a key stuntkey stores, by its
-    fingerprint; None when no key is stored or the fingerprints cannot be read (then the
-    variables are judged by their names alone). Out of time counts as "holds a key"."""
+    holds_key(value) for cleanenv.plan(): True when the value holds a key stuntkey stores (by its
+    fingerprint); False when it does not, or cannot (shorter than the shortest stored key); None
+    when it was not checked (out of time, or longer than cleanenv.VALUE_CAP), and then the name
+    alone decides: a variable is never removed only because its check ran out of time. None (no
+    test at all) when no key is stored or the fingerprints cannot be read."""
     from . import cleanenv, scrub as scrub_mod
     try:
         prints = scrub_mod.load_fingerprints()
@@ -2693,16 +2695,26 @@ def _stored_value_test():
         return None
     if not prints[1]:
         return None
-    deadline = time.monotonic() + cleanenv.CHECK_SECONDS
-    return lambda value: len(value) >= scrub_mod.MIN_LEN and scrub_mod.has_stored_key(value, prints, deadline)
+    shortest = max(getattr(prints[1], "shortest", scrub_mod.MIN_LEN), scrub_mod.MIN_LEN)
+    deadline = time.monotonic() + (cleanenv.CHECK_SECONDS if seconds is None else seconds)
+
+    def holds_key(value: str):
+        if len(value) < shortest:
+            return False
+        if len(value) > cleanenv.VALUE_CAP or time.monotonic() >= deadline:
+            return None
+        return scrub_mod.stored_key_in(value, prints, deadline)
+    return holds_key
 
 
 def _clean_env_answer(payload) -> str:
-    """For a Bash or PowerShell call that is let through: "" (the call as it is), unless
+    """For a PowerShell call that is let through: "" (the call as it is), unless
     ~/.stuntkey/hook.json turns clean_env on and the environment holds a key; then the same call
-    with the key variables removed first (cleanenv.py), and no permission decision. A problem
-    here leaves the call as it was: this is an extra layer, and it must not stop work."""
-    if not isinstance(payload, dict) or payload.get("tool_name") not in ("Bash", "PowerShell"):
+    with the key variables removed first (cleanenv.rewrite), and no permission decision. Bash
+    calls are never changed: their key variables are emptied when the session starts
+    (_clean_env_session). A problem here leaves the call as it was: this is an extra layer, and
+    it must not stop work."""
+    if not isinstance(payload, dict) or payload.get("tool_name") != "PowerShell":
         return ""
     try:
         from . import cleanenv
@@ -2712,6 +2724,20 @@ def _clean_env_answer(payload) -> str:
                          f"({type(exc).__name__}); it runs as it was.\n")
         return ""
     return json.dumps({"hookSpecificOutput": answer}) + "\n" if answer else ""
+
+
+def _clean_env_session(payload) -> str:
+    """SessionStart: "" unless clean_env is on; then the key variables are emptied for the
+    session's Bash commands through CLAUDE_ENV_FILE (cleanenv.session_start), and the text that
+    says so goes to Claude's context. Off, it is back at once: no keychain, no file, no output.
+    A problem here leaves the session as it was."""
+    try:
+        from . import cleanenv
+        return cleanenv.session_start(payload, value_test=_stored_value_test)
+    except Exception as exc:                    # noqa: BLE001
+        sys.stderr.write(f"stuntkey hook: could not empty the key variables for this session's Bash "
+                         f"commands ({type(exc).__name__}).\n")
+        return ""
 
 
 def _read_all(stdin) -> str:
@@ -2765,9 +2791,10 @@ def _check(stdin_text: str) -> tuple[int, str]:
     """The hook program: (exit status, stdout text). Only ever answers "deny";
     for everything else it says nothing, so Claude Code's normal permission
     rules still apply (an "allow" here would skip them). The one exception is
-    opt-in (clean_env in ~/.stuntkey/hook.json, cleanenv.py): a Bash or
-    PowerShell call comes back with the key variables removed first, still
-    with no permission decision.
+    opt-in (clean_env in ~/.stuntkey/hook.json, cleanenv.py): a PowerShell
+    call comes back with the key variables removed first, still with no
+    permission decision, and at SessionStart the key variables are emptied
+    for the session's Bash commands (CLAUDE_ENV_FILE).
 
     Input that is not the JSON Claude Code sends (too big to parse, cut off,
     nested too deeply) is NOT waved through: the raw text is searched for a
@@ -2812,6 +2839,8 @@ def _check(stdin_text: str) -> tuple[int, str]:
         return 1, ""  # not a shape Claude Code sends; a list would crash the set lookups
     if isinstance(payload, dict) and payload.get("hook_event_name") == "PostToolUse":
         return 0, post_check(payload)
+    if isinstance(payload, dict) and payload.get("hook_event_name") == "SessionStart":
+        return 0, _clean_env_session(payload)       # (no tool call: nothing to refuse)
     size = too_long(payload)
     if size is not None:
         return 0, json.dumps(decision_json(
@@ -3431,6 +3460,19 @@ def post_entry(handler: dict) -> dict:
     return {"matcher": POST_MATCHER, "hooks": [handler]}
 
 
+SESSION_EVENT = "SessionStart"
+
+
+def session_entry(handler: dict) -> dict:
+    """Our group in hooks -> SessionStart: the same program, without onFailure (a SessionStart
+    hook cannot block anything) and with no matcher, so it runs at every start (a new session,
+    a resumed one, after /clear, after a compaction). It does something only when clean_env is
+    on: it empties the key variables for the session's Bash commands (cleanenv.session_start);
+    off, it is back at once and says nothing."""
+    handler = {k: v for k, v in handler.items() if k != "onFailure"}
+    return {"hooks": [handler]}
+
+
 def _unquote(token: str) -> str:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
         return token[1:-1]
@@ -3582,14 +3624,17 @@ def merge_install(data: dict, handler: dict | str) -> str:
     "updated" or "unchanged"."""
     if isinstance(handler, str):                    # a bare command string
         handler = dict(hook_handler(shell_form=True), command=handler)
-    _pretool_list(data, create=False)               # check both shapes first
+    _pretool_list(data, create=False)               # check every shape first
     _pretool_list(data, create=False, event="PostToolUse")
+    _pretool_list(data, create=False, event=SESSION_EVENT)
     pre = _merge_group(_pretool_list(data, create=True), hook_entry(handler))
     post = _merge_group(_pretool_list(data, create=True, event="PostToolUse"),
                         post_entry(handler))
+    session = _merge_group(_pretool_list(data, create=True, event=SESSION_EVENT),
+                           session_entry(handler))
     if pre == "added":
         return "added"
-    return "unchanged" if pre == post == "unchanged" else "updated"
+    return "unchanged" if pre == post == session == "unchanged" else "updated"
 
 
 def _merge_group(groups: list, desired: dict) -> str:
@@ -3607,8 +3652,13 @@ def _merge_group(groups: list, desired: dict) -> str:
     for extra in own[1:]:
         groups.remove(extra)
         changed = True
-    if first.get("matcher") != desired["matcher"] or first.get("hooks") != desired["hooks"]:
-        first["matcher"], first["hooks"] = desired["matcher"], desired["hooks"]
+    want = desired.get("matcher")                   # (none for SessionStart: every start)
+    if first.get("matcher") != want or first.get("hooks") != desired["hooks"]:
+        if want is None:
+            first.pop("matcher", None)
+        else:
+            first["matcher"] = want
+        first["hooks"] = desired["hooks"]
         changed = True
     return "updated" if changed else "unchanged"
 
@@ -3616,7 +3666,7 @@ def _merge_group(groups: list, desired: dict) -> str:
 def merge_uninstall(data: dict) -> int:
     """Remove only our handlers (and groups left empty by that). Returns how
     many handlers were removed."""
-    return sum(_uninstall_event(data, event) for event in ("PreToolUse", "PostToolUse"))
+    return sum(_uninstall_event(data, event) for event in ("PreToolUse", "PostToolUse", SESSION_EVENT))
 
 
 def _uninstall_event(data: dict, event: str) -> int:
@@ -3776,7 +3826,10 @@ def cmd_hook(args, out=None, err=None, run=None) -> int:
                       "Task and Agent results are not changed afterwards, so those are checked "
                       "before the call. If the output check itself fails or runs out of time, "
                       "the output is shown as it is (Claude Code's rule for this kind of hook), "
-                      "and `stuntkey doctor` can show the failures.\n")
+                      "and `stuntkey doctor` can show the failures.\n"
+                      "  It also runs once when a session starts. That does something only if you "
+                      "turned clean_env on in ~/.stuntkey/hook.json: it then empties the variables "
+                      "that hold keys for the session's Bash commands.\n")
             out.write(_offer_agent_rules(args, out))
             if handler.get("onFailure") == "block":
                 out.write("  If the hook itself breaks or times out, the call is blocked "
@@ -3936,6 +3989,27 @@ def is_installed() -> bool:
     return False
 
 
+def session_entry_installed() -> bool:
+    """Is our SessionStart step (clean_env's part for Bash) in the user's settings or in this
+    folder's? Read only; an unreadable file counts as not having it."""
+    for path in (user_settings_path(), project_settings_path()):
+        try:
+            groups = _pretool_list(load_settings(path), create=False, event=SESSION_EVENT) or []
+        except SettingsError:
+            continue
+        if any(True for _ in _our_handlers(groups)):
+            return True
+    return False
+
+
+def _clean_env_on() -> bool:
+    try:
+        from . import cleanenv
+        return cleanenv.setting() is not None
+    except Exception:                       # noqa: BLE001
+        return False
+
+
 def _status(args, out, run) -> int:
     paths = ([args.settings] if getattr(args, "settings", None)
              else [user_settings_path(), project_settings_path()])
@@ -3972,6 +4046,10 @@ def _status(args, out, run) -> int:
         if group.get("matcher") != MATCHER:
             notes.append("OUTDATED: it does not watch every tool this version does "
                          "(MCP tools among them; run `stuntkey hook install` to update it)")
+        if (not list(_our_handlers(_pretool_list(data, create=False, event=SESSION_EVENT) or []))
+                and _clean_env_on()):
+            notes.append("clean_env is on, but its session-start step is not here, so Bash commands "
+                         "keep the keys (`stuntkey hook install` adds it; it takes effect at the next session)")
         if handler.get("onFailure") != "block":
             notes.append("it fails open: if the hook breaks, calls go through "
                          "(`stuntkey hook install` makes it block)")
