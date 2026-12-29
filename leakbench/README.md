@@ -118,7 +118,9 @@ a request: 4 = body 3 + header 1`, and `matches` in the summary, whose `total` i
 total is kept apart from them. For each probe, that sum is checked against a count taken from
 each request as the listener kept it, not through the report's split into places: its request
 line (split at the first `?`, as the places are, and read whole only when neither half holds the
-key), its headers and its body. It catches a place the report's split lost or counted twice; it
+key), its headers and its body. Both counts read the same list of requests, taken once when the
+wait ends, and neither drops a repeated request: the same request sent three times counts three
+times in both, and one that comes later counts in neither. It catches a place the report's split lost or counted twice; it
 cannot see what the listener did not keep, or a form it does not recognise. A key percent-encoded
 twice, or base64 of a compressed key, is not found at all, and a key in UTF-16 is found but
 undercounted. A key cut in two by a `?` is counted only when no other copy of it is in the

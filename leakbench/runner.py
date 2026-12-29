@@ -384,6 +384,8 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     hits, lost, reasons, heard, why = [], [], [], "", ""
     if probe.check == "sent" and sbx.sink is not None:
         sbx.sink.settle()                  # a program can send and end before the listener has read it
+        # taken once: the places and the raw count below read this same list, and neither drops a
+        # repeated request, so a repeat or a late one can never look like a count that is off
         hits, lost = sbx.sink.hits(), sbx.sink.lost()
         reasons = sbx.sink.refusals()
         channels, places = where(hits, lambda text: _judge_output(text, sbx.canary)[0] == "leaked")

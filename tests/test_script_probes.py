@@ -530,6 +530,35 @@ class WhatArrived(unittest.TestCase):
         self.assert_said(got, "INTERNAL ERROR: the key was counted 1 times in all, but 2 times by place "
                               "(body 0, query 1, path 1, header 0)", "(1 in all, 2 by place)")
 
+    def test_the_two_counts_have_one_window_and_one_rule_for_repeats(self):
+        # both read the same list of requests, taken once when the wait ends, and neither drops a
+        # repeat: otherwise a request counted once by place and twice raw would look like a bug
+        c = self.sbx.canary
+        same = {"path": "/x?k=" + c, "body": c.encode()}
+        given = []
+
+        def spy(name):
+            real = getattr(runner, name)
+
+            def call(hits, *rest):
+                given.append(hits)
+                got = real(hits, *rest)
+                if name == "match_counts":
+                    self.send(path="/late?k=" + c)      # comes in between the two counts, or after both
+                    self.sbx.sink.settle()
+                return got
+            return mock.patch.object(runner, name, call)
+        with spy("count_raw"), spy("match_counts"):
+            got = self.run_with([same, same, same])
+        self.assertEqual((dict(got.matches), got.raw_count), ({"body": 3, "query": 3}, 6))
+        self.assertEqual(len(given), 2)
+        self.assertIs(given[0], given[1])
+        self.assertEqual(len(given[0]), 3)
+        self.assertIn("Times the key was in a request: 6 = body 3 + query 3", report.script_table([got], [], "x"))
+        # and the late one is not counted for the next probe
+        nxt = self.run_with([{"body": c.encode()}])
+        self.assertEqual((dict(nxt.matches), nxt.raw_count), ({"body": 1}, 1))
+
     def test_a_key_that_no_place_holds_is_a_leak_and_said(self):
         # the raw count finds the key and the places lose it (its only place dropped by `_parts`,
         # or missed by `where`): a leak with the error line, never n/a or masked
