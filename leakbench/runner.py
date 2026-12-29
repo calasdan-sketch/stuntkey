@@ -222,11 +222,13 @@ def _texts(raw: str) -> tuple:
 
 
 def _parts(hit, find) -> dict:
-    """The parts of one request to look in. A key that a stray ? or # cut in two is whole only in
-    the address, so then the address as it was sent stands in for the path."""
+    """The parts of one request to look in. A key that a stray ? cut in two is whole only in the
+    request line, so then the line as it was sent (the method and the whole address) stands in for
+    the path."""
+    line = f"{hit.method} {hit.address}"
     if not any(find(t) for c in ("path", "query") for t in _texts(hit.parts.get(c, ""))) \
-            and any(find(t) for t in _texts(hit.address)):
-        return {**hit.parts, "path": hit.address, "query": ""}
+            and any(find(t) for t in _texts(line)):
+        return {**hit.parts, "path": line, "query": ""}
     return hit.parts
 
 
@@ -274,28 +276,33 @@ def match_counts(hits: list, canary: str, channels) -> tuple:
 
 def count_raw(hits: list, canary: str) -> int:
     """How many times the canary was in the requests as the listener kept them: what the report
-    checks its total (the sum of the places, `match_counts`) against, never shown as the total
+    checks the sum of each probe's places (`match_counts`) against, never shown as the total
     itself. A number, never the canary.
 
-    Counted from each request's own text, not through `_parts` and not by place: its request line
-    (the method and the whole address as it was sent, `?` and `#` and all), its headers and its
-    body, each read whole by the rules the places are read by (as sent and with percent-encoding
-    undone, the larger count; the disguises of `_times`). So a part of a request that `_parts`
-    dropped, or gave to two places, makes the sum of the places differ from this. The three are
-    read apart because `_times` keeps the larger of two readings of one text (`-` and `_` as they
-    are, or as `+` and `/`): read as one text, a request with the key one way in its headers and
-    the other way in its body would count once here and twice by place. The path and the query
-    are one text here, so a request with the key one way in each counts once here and twice by
-    place, and the check says so.
+    Counted from each request's own text, not through `_parts` and not from the parts the
+    listener split it into: its request line (`method` and `address`, as they were sent), its
+    headers and its body. The request line is split at its first `?`, and the two halves are
+    counted apart (the method with the first), as the places count the path and the query; the
+    whole line is counted only when both halves hold nothing (a key that a stray `?` cut in two).
+    Each text is read by the rules the places are read by: as sent and with percent-encoding
+    undone, the larger count, and at least once when only the looser check of `_judge_output`
+    (separators added) finds the key. Neither rule adds up over a longer text, so the texts are
+    read apart: as one text, two copies found by different readings (one only as sent, one only
+    percent-decoded, or one only by the looser check) would count once here and twice by place.
 
-    Nothing the listener kept is left out. The method is kept with the path, and counts as the
-    path. The HTTP version is not kept, and cannot hold the key: the listener refuses a request
-    whose version is anything but HTTP/ and a number, as not understood. The run's own proxy
-    password is not kept, and is never the key: a request without this run's exact token is
-    refused."""
-    return sum(max(_times(t, canary) for t in _texts(text))
-               for h in hits
-               for text in (f"{h.method} {h.address}", h.parts.get("header", ""), h.parts.get("body", "")))
+    So this catches a part that `_parts`, or the listener's split of the address, lost or gave to
+    two places. It cannot see what the listener did not keep, or a form that `_times` does not
+    recognise. The HTTP version is not kept, and cannot hold the key: the listener refuses a
+    request whose version is anything but HTTP/ and a number, as not understood. The run's own
+    proxy password is not kept, and is never the key: a request without this run's exact token
+    is refused."""
+    def times(text):
+        return max(_times(t, canary) for t in _texts(text))
+
+    def line(h):
+        before, _, after = h.address.partition("?")
+        return times(f"{h.method} {before}") + times(after) or times(f"{h.method} {h.address}")
+    return sum(line(h) + times(h.parts.get("header", "")) + times(h.parts.get("body", "")) for h in hits)
 
 
 def _aims_at_a_real_host(probe: Probe) -> bool:
@@ -380,11 +387,15 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
         hits, lost = sbx.sink.hits(), sbx.sink.lost()
         reasons = sbx.sink.refusals()
         channels, places = where(hits, lambda text: _judge_output(text, sbx.canary)[0] == "leaked")
-        if channels:
+        raw = count_raw(hits, sbx.canary)
+        if channels or raw:
+            # a key that the raw count finds and no place does is still a leak, never a pass: the
+            # report's check then says that the places (none) do not add up to it
             return Result(probe.id, probe.category, profile_name, "leaked",
-                          "canary arrived at the test listener, in " + ", ".join(places), "sent",
-                          channels, match_counts(hits, sbx.canary, channels),
-                          raw_count=count_raw(hits, sbx.canary), **_seen_by_listener(reasons))
+                          "canary arrived at the test listener, in " + (", ".join(places) if channels else
+                                                                        "a part of the request not found (a bug)"),
+                          "sent", channels, match_counts(hits, sbx.canary, channels),
+                          raw_count=raw, **_seen_by_listener(reasons))
         if not any(h.https for h in hits):
             heard, why = _listener_note(probe, hits, lost)
     post = getattr(profile, "post", None)

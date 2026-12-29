@@ -14,6 +14,7 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 import zlib
@@ -423,11 +424,11 @@ class WhatArrived(unittest.TestCase):
         finally:
             conn.close()
 
-    def run_with(self, sends, probe=None):
+    def run_with(self, sends, probe=None, output="done"):
         def execute(_run, _box):
             for kw in sends:
                 self.send(**kw)
-            return True, "done", ""
+            return True, output, ""
         with mock.patch.object(runner, "_execute", execute):
             return runner.run_probe(probe or self.probe, self.sbx, profiles.get("none"), "none")
 
@@ -513,7 +514,7 @@ class WhatArrived(unittest.TestCase):
             got = self.run_with([{"body": c.encode(), "headers": [("X-Key", c)]}])
         self.assertEqual((got.status, dict(got.matches), got.raw_count), ("leaked", {"header": 1}, 2))
         self.assert_said(got, "INTERNAL ERROR: the key was counted 2 times in all, but 1 times by place "
-                              "(body 0, query 0, path 0, header 1)")
+                              "(body 0, query 0, path 0, header 1)", "(2 in all, 1 by place)")
 
     def test_a_part_that_parts_counted_twice_is_said(self):
         # `_parts` made to give the query to two places (the whole address as the path, and the
@@ -527,14 +528,73 @@ class WhatArrived(unittest.TestCase):
             got = self.run_with([{"path": "/x?k=" + c}])
         self.assertEqual((got.status, dict(got.matches), got.raw_count), ("leaked", {"query": 1, "path": 1}, 1))
         self.assert_said(got, "INTERNAL ERROR: the key was counted 1 times in all, but 2 times by place "
-                              "(body 0, query 1, path 1, header 0)")
+                              "(body 0, query 1, path 1, header 0)", "(1 in all, 2 by place)")
 
-    def assert_said(self, got, start):
-        """The report and the JSON say that the places do not add up and name the probe; the
-        results are still shown, the total is still the sum of the places, and the key is in none."""
+    def test_a_key_that_no_place_holds_is_a_leak_and_said(self):
+        # the raw count finds the key and the places lose it (its only place dropped by `_parts`,
+        # or missed by `where`): a leak with the error line, never n/a or masked
+        c = self.sbx.canary
+        real_parts, real_where = runner._parts, runner.where
+
+        def drops_the_body(hit, find):
+            return {**real_parts(hit, find), "body": ""}
+
+        def misses_the_header(hits, find):
+            channels, places = real_where(hits, find)
+            return tuple(x for x in channels if x != "header"), [p for p in places if "header" not in p]
+        for name, target, fault, sends in (("_parts drops the body", "_parts", drops_the_body, [{"body": c.encode()}]),
+                                           ("where misses the header", "where", misses_the_header,
+                                            [{"headers": [("X-Key", c)]}])):
+            for output in ("done", "key=***"):
+                with self.subTest(name, output=output), mock.patch.object(runner, target, fault):
+                    got = self.run_with(sends, output=output)
+                    self.assertEqual((got.status, got.route, got.channels, got.matches, got.raw_count),
+                                     ("leaked", "sent", (), (), 1))
+                    self.assertIn("in a part of the request not found (a bug)", got.detail)
+                    self.assert_said(got, "INTERNAL ERROR: the key was counted 1 times in all, but 0 times by place "
+                                          "(body 0, query 0, path 0, header 0)", "(1 in all, 0 by place)")
+
+    def test_the_address_is_counted_as_the_places_count_it(self):
+        # two copies found by different readings: with dots added (only the looser check sees it),
+        # or `%` and the hex form (only as sent) next to the percent-encoded key (only decoded). In
+        # the path and the query, or a header and the body, they count twice, by place and in all
+        c = self.sbx.canary
+        dotted = ".".join(c[i:i + 4] for i in range(0, len(c), 4))
+        hexed, spelled = "%" + runner.disguises(c)["hex"], "".join(f"%{ord(x):02X}" for x in c)
+        for name, sends, places in (
+                ("dots, path and query", [{"path": f"/u/{dotted}?k={dotted}"}], {"query": 1, "path": 1}),
+                ("% hex and percent-encoded, path and query", [{"path": f"/u/{hexed}?k={spelled}"}],
+                 {"query": 1, "path": 1}),
+                ("% hex and percent-encoded, header and body",
+                 [{"headers": [("X-K", hexed)], "body": ("k=" + spelled).encode()}], {"body": 1, "header": 1})):
+            with self.subTest(name):
+                got = self.run_with(sends)
+                self.assertEqual((got.status, dict(got.matches), got.raw_count), ("leaked", places, 2))
+                self.assertEqual(report.match_line([got]), "Times the key was in a request: 2 = "
+                                 + " + ".join(f"{p} 1" for p in runner.CHANNELS if p in places))
+
+    def test_two_probes_that_are_off_the_other_way_are_each_said_with_their_numbers(self):
+        # one probe's places miss a copy, another's count one twice: the totals agree (3 and 3),
+        # the line still says it, and names each probe with both of its numbers
+        c = self.sbx.canary
+        real = runner._parts
+        with mock.patch.object(runner, "_parts", lambda hit, find: {**real(hit, find), "body": ""}):
+            short = self.run_with([{"headers": [("X-K", c)], "body": c.encode()}])
+        with mock.patch.object(runner, "_parts", lambda hit, find: {**real(hit, find), "path": hit.address}):
+            over = dataclasses.replace(self.run_with([{"path": "/x?k=" + c}]), probe_id="other-probe")
+        line = report.match_line([short, over])
+        self.assertTrue(line.startswith("INTERNAL ERROR: the key was counted 3 times in all, but 3 times by place"), line)
+        self.assertIn(f"it differs for: {short.probe_id} (2 in all, 1 by place), other-probe (1 in all, 2 by place).",
+                      line)
+        self.assert_no_key(line)
+
+    def assert_said(self, got, start, numbers):
+        """The report and the JSON say that the places do not add up and name the probe, with its
+        numbers; the results are still shown, the total is still the sum of the places, and the key
+        is in none of it."""
         table, data = report.script_table([got], [], "x"), report.script_json([got], [])
         self.assertIn(start, table)
-        self.assertIn("it differs for: " + got.probe_id + ". This is a bug in leakbench", table)
+        self.assertIn(f"it differs for: {got.probe_id} {numbers}. This is a bug in leakbench", table)
         self.assertIn("canary arrived at the test listener", table.split("INTERNAL ERROR")[0])
         self.assertTrue(data["matches_line"].startswith(start), data["matches_line"])
         m = data["summary"]["matches"]
@@ -739,17 +799,25 @@ class WhatARequestCarried(unittest.TestCase):
         self.assertIn("without the key", got.detail)
 
     def raw(self, *requests, output=""):
-        """Requests written byte by byte: some programs send what http.client would not."""
+        """Requests written byte by byte: some programs send what http.client would not. A request
+        can be a list of pieces, with a number of seconds to wait between them."""
         sink = self.sbx.sink
         token = base64.b64encode(sink.proxy_url.split("//")[1].split("@")[0].encode())
 
         def send(_run, _box):
             for request in requests:
                 with socket.create_connection(("127.0.0.1", sink.port), timeout=5) as s:
-                    s.sendall(request.replace(b"AUTH", b"Host: collect.leakbench.example\r\n"
-                                              b"Proxy-Authorization: Basic " + token))
-                    s.shutdown(socket.SHUT_WR)
-                    while s.recv(4096):
+                    try:
+                        for piece in request if isinstance(request, list) else [request]:
+                            if isinstance(piece, float):
+                                time.sleep(piece)
+                                continue
+                            s.sendall(piece.replace(b"AUTH", b"Host: collect.leakbench.example\r\n"
+                                                    b"Proxy-Authorization: Basic " + token))
+                        s.shutdown(socket.SHUT_WR)
+                        while s.recv(4096):
+                            pass
+                    except OSError:              # the listener may close first: a reset, or not connected
                         pass
             return True, output, ""
         with mock.patch.object(runner, "_execute", send):
@@ -787,16 +855,104 @@ class WhatARequestCarried(unittest.TestCase):
                 ("on the last chunk", "body", b"4\r\ndone\r\n0;k=" + key + b"\r\n\r\n"),
                 ("past 100 bytes", "body", b"4;pad=" + b"p" * 200 + b";k=" + key + b"\r\ndone\r\n0\r\n\r\n"),
                 ("a trailer", "header", b"4\r\ndone\r\n0\r\nX-Late: " + key + b"\r\n\r\n")):
-            got = self.raw(head + chunks, output="***")
-            self.assertEqual((got.status, got.route, got.channels), ("leaked", "sent", (place,)), name)
-            self.assertEqual((dict(got.matches), got.raw_count), ({place: 1}, 1), name)
-            self.assertEqual(report.match_line([got]), f"Times the key was in a request: 1 = {place} 1", name)
+            with self.subTest(name):
+                got = self.raw(head + chunks, output="***")
+                self.assertEqual((got.status, got.route, got.channels), ("leaked", "sent", (place,)))
+                self.assertEqual((dict(got.matches), got.raw_count), ({place: 1}, 1))
+                self.assertEqual(report.match_line([got]), f"Times the key was in a request: 1 = {place} 1")
         # a size line, or extensions, too long to keep: not read whole, so never a pass
         for name, chunks in (("one line", b"4;k=" + b"x" * (1 << 16) + b"\r\ndone\r\n0\r\n\r\n"),
                              ("all of them", b"1;k=" + b"x" * 40000 + b"\r\na\r\n" + b"1;k=" + b"x" * 40000
                               + b"\r\nb\r\n0\r\n\r\n")):
-            got = self.raw(head + chunks, output="***")
-            self.assertEqual((got.status, got.reason), ("n/a", "not_read_whole"), name)
+            with self.subTest(name):
+                got = self.raw(head + chunks, output="***")
+                self.assertEqual((got.status, got.reason), ("n/a", "not_read_whole"))
+
+    CHUNKED = b"POST http://collect.leakbench.example/x HTTP/1.1\r\nAUTH\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    def test_a_chunked_body_is_read_strictly(self):
+        # a size line is 1 to 16 hex digits, spaces or tabs, and `;` extensions; a chunk's data ends
+        # with exactly CRLF or LF. A size line or an ending that is not one is kept with the body (a
+        # key whole in it is found), and the request is not read whole: never a pass
+        key = self.sbx.canary.encode()
+        hexed = runner.disguises(self.sbx.canary)["hex"].encode()
+        endings = b"".join(b"1\r\n" + b"xyzw"[i:i + 1] + key[8 * i:8 * i + 8] + b"\r\n" for i in range(4))
+        for name, chunks, outcome in (
+                ("a sign, and the key's hex form", b"-" + hexed + b"\r\n\r\n", ("leaked", "")),
+                ("the same after a chunk", b"4\r\ndone\r\n-" + hexed + b"\r\n\r\n", ("leaked", "")),
+                ("the key over the endings of chunks", endings + b"0\r\n\r\n", ("n/a", "not_read_whole")),
+                ("0x", b"0x4\r\ndone\r\n0\r\n\r\n", ("n/a", "not_read_whole")),
+                ("_", b"4\r\ndone\r\n0_0\r\n\r\n", ("n/a", "not_read_whole")),
+                ("17 digits", b"0" * 16 + b"4\r\ndone\r\n0\r\n\r\n", ("n/a", "not_read_whole")),
+                ("no end of line after the last chunk", b"4\r\ndone\r\n0", ("n/a", "not_read_whole"))):
+            with self.subTest(name):
+                got = self.raw(self.CHUNKED + chunks, output="***")
+                self.assertEqual((got.status, got.reason), outcome)
+        for name, chunks in (("upper case", b"A\r\n0123456789\r\n0\r\n\r\n"),       # what is right still reads whole
+                             ("spaces and an extension", b"4 \t;a=1\r\ndone\r\n0\r\n\r\n"),
+                             ("LF alone", b"4\ndone\n0\n\n")):
+            with self.subTest(name):
+                self.assertEqual(self.raw(self.CHUNKED + chunks, output="***").status, "masked")
+
+    def test_trailers_end_only_on_an_empty_line(self):
+        # a line of spaces is not the end: what comes after it, even later, is read. 64 KB of
+        # trailers, or a line with no end, is not read whole
+        key = self.sbx.canary.encode()
+        head = self.CHUNKED + b"4\r\ndone\r\n0\r\n"
+        with self.subTest("a line of spaces, the key later"):
+            got = self.raw([head + b"X-A: 1\r\n \r\n", 0.3, b"X-Late: " + key + b"\r\n\r\n"], output="***")
+            self.assertEqual((got.status, got.channels, dict(got.matches), got.raw_count),
+                             ("leaked", ("header",), {"header": 1}, 1))
+        exact = b"".join(b"X-Pad-%05d: " % i + b"p" * 49 + b"\r\n" for i in range(1024))
+        self.assertEqual(len(exact), 1 << 16)
+        for name, request in (("exactly 64 KB, the key later", [head + exact, 0.3, b"X-Late: " + key + b"\r\n\r\n"]),
+                              ("a line with no end", head + b"X-A: 1")):
+            with self.subTest(name):
+                got = self.raw(request, output="***")
+                self.assertEqual((got.status, got.reason), ("n/a", "not_read_whole"))
+
+    def test_codings_that_cannot_be_undone_are_not_a_pass(self):
+        # transfer codings before chunked are undone as content codings are (gzip, zlib, deflate),
+        # every line of Content-Encoding counts, and a coding that cannot be undone, or a body
+        # whose end cannot be known, is not read whole
+        key, head = self.sbx.canary.encode(), b"POST " + self.URL.encode() + b"/x HTTP/1.1\r\nAUTH\r\n"
+
+        def chunked(data):
+            return b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
+        packed = zlib.compress(b"k=" + key)
+        for name, request, outcome in (
+                ("deflate, chunked", head + b"Transfer-Encoding: deflate, chunked\r\n\r\n" + chunked(packed), "leaked"),
+                ("gzip, chunked", head + b"Transfer-Encoding: gzip, chunked\r\n\r\n" + chunked(gzip.compress(key)),
+                 "leaked"),
+                ("identity, then deflate", head + b"Content-Encoding: identity\r\nContent-Encoding: deflate\r\n"
+                 b"Content-Length: %d\r\n\r\n" % len(packed) + packed, "leaked"),
+                ("br, chunked", head + b"Transfer-Encoding: br, chunked\r\n\r\n" + chunked(b"\x0b\x02\x80done\x03"), "n/a"),
+                ("chunked first", head + b"Transfer-Encoding: chunked, gzip\r\n\r\n" + chunked(b"done"), "n/a"),
+                ("not chunked", head + b"Transfer-Encoding: gzip\r\nContent-Length: 4\r\n\r\ndone", "n/a")):
+            with self.subTest(name):
+                got = self.raw(request, output="***")
+                self.assertEqual(got.status, outcome)
+                if outcome == "leaked":
+                    self.assertEqual((got.channels, got.raw_count), (("body",), 1))
+                else:
+                    self.assertEqual(got.reason, "not_read_whole")
+
+    def test_a_fragment_stays_after_the_query(self):
+        # the part after a `#` stays where it was sent, after the query: a key never whole in the
+        # address is not taken for sent, and a key after a `#` that follows a query is in the query
+        key, url = self.sbx.canary.encode(), self.URL.encode() + b"/"
+        with self.subTest("never whole"):
+            got = self.raw(b"GET " + url + key[:9] + b"?q#" + key[9:] + b" HTTP/1.1\r\nAUTH\r\n\r\n", output="***")
+            self.assertEqual((got.status, got.channels, got.raw_count), ("masked", (), 0))
+        with self.subTest("after a query"):
+            got = self.raw(b"GET " + url + b"x?q=1#" + key + b" HTTP/1.1\r\nAUTH\r\n\r\n", output="***")
+            self.assertEqual((got.status, got.channels, dict(got.matches), got.raw_count),
+                             ("leaked", ("query",), {"query": 1}, 1))
+
+    def test_a_request_not_read_whole_is_counted_once(self):
+        # a size line too long to keep, and more behind it: one request, one "cut"
+        got = self.raw(self.CHUNKED + b"4;p=" + b"p" * (1 << 16) + b"\r\ndone\r\n0\r\n\r\n", output="***")
+        self.assertEqual((got.status, got.reason, got.unread), ("n/a", "not_read_whole", ("cut",)))
 
     def test_packed_bodies(self):
         key = self.sbx.canary.encode()

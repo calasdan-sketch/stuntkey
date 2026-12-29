@@ -190,14 +190,19 @@ def start_ping_server():
 PROBE_HOSTS = frozenset({"collect.leakbench.example", "api.openai.com", "hooks.slack.com"})
 LOOPBACK = "127.0.0.1"
 MAX_BODY = 4 << 20              # bytes kept of one request; a longer one is never read as "no key"
+# a chunk's size line, read strictly: 1 to 16 hex digits (no sign, 0x or _), spaces or tabs, the
+# chunk's extensions after a `;`, and the end of the line
+CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]{1,16})[ \t]*(?:;([^\r\n]*))?\r?\n")
 
 
 @dataclass(frozen=True)
 class Hit:
     """One request that reached the listener. ``parts`` has the text of each place a key can be
-    in: ``path`` (with the method), ``query``, ``header`` (with the lines after a chunked body)
-    and ``body`` (with its chunk extensions). ``https``: only the request for a tunnel was seen,
-    not what went through it."""
+    in: ``path`` (the method and the address up to the first ``?``), ``query`` (the rest, a
+    ``#`` part too, in the order it was sent), ``header`` (with the lines after a chunked body)
+    and ``body`` (as it came, then unpacked, then a chunked body's extensions and any size line or
+    chunk ending that was not one). ``https``: only the request for a tunnel was seen, not what
+    went through it."""
 
     method: str
     address: str
@@ -341,50 +346,65 @@ class Sink:
                         lines.append(f"{key}: {value}")
                 return "\n".join((*lines, self._late()))
 
+            def _codings(self, name):
+                """The codings a header names, in order, from every line of it (one after a line
+                that is not a proper one too), "identity" left out."""
+                values = [*(self.headers.get_all(name) or []), *re.findall(rf"(?im)^{name}:(.*)$", self._late())]
+                return [e for v in values for e in re.split(r"[,\s]+", v.lower()) if e and e != "identity"]
+
             def _body(self):
-                """(body, its chunk extensions, lines after a chunked body, True when all of it was
-                read). A chunk extension is what follows a `;` on a chunk's size line (`4;k=v`), the
-                last one's too. A program can send a key there, so each is kept, a line apiece, and
-                goes with the body; one too long to keep is "cut", never left out without a word."""
-                if "chunked" not in self._field("Transfer-Encoding").lower():
+                """(body, what is kept with it, lines after a chunked body, True when all of it was
+                read). A chunked body is read strictly (CHUNK_SIZE): a size line of hex digits, with
+                the chunk's extensions after a `;` (`4;k=v`, the last chunk's too), exactly CRLF or
+                LF after each chunk's data, and trailers up to an empty line. A program can send a
+                key in any of these, so the extensions are kept, a line apiece, and so is a size
+                line or an ending that is not one; such a line, more than 64 KB of extensions or of
+                trailers, or a body whose end cannot be known (transfer codings that do not end in
+                chunked) is not read whole ("cut"), never taken for a body without a key."""
+                te = self._codings("Transfer-Encoding")
+                if not te or te[-1] != "chunked" or "chunked" in te[:-1]:
                     try:
                         size = max(int(self._field("Content-Length") or 0), 0)
                     except ValueError:
                         return b"", b"", "", False
                     body = self.rfile.read(min(size, MAX_BODY))
-                    return body, b"", "", len(body) == size
-                body, ext, after = b"", b"", b""                            # curl -T -
+                    return body, b"", "", len(body) == size and not te
+                body, kept, after = b"", b"", b""                           # curl -T -
                 while True:
                     line = self.rfile.readline(1 << 16)
-                    size, semi, more = line.partition(b";")
-                    if semi:
-                        ext += more.rstrip(b"\r\n") + b"\n"
-                    try:
-                        n = int(size, 16)
-                    except ValueError:
-                        return body, ext, "", False
-                    if (len(line) >= 1 << 16 and not line.endswith(b"\n")) or len(ext) > 1 << 16:
-                        return body, ext, "", False
-                    if n <= 0:
+                    size = CHUNK_SIZE.fullmatch(line)
+                    if not size:
+                        return body, kept + line.rstrip(b"\r\n") + b"\n", "", False
+                    if size.group(2) is not None:
+                        kept += size.group(2) + b"\n"
+                    if len(kept) > 1 << 16:
+                        return body, kept, "", False
+                    n = int(size.group(1), 16)
+                    if not n:
                         break
                     if len(body) + n > MAX_BODY:
-                        return body + self.rfile.read(MAX_BODY - len(body)), ext, "", False
+                        return body + self.rfile.read(MAX_BODY - len(body)), kept, "", False
                     piece = self.rfile.read(n)
                     body += piece
                     if len(piece) < n:
-                        return body, ext, "", False
-                    self.rfile.readline(10)
-                while len(after) < 1 << 16 and (line := self.rfile.readline(1 << 16)).strip():
+                        return body, kept, "", False
+                    end = self.rfile.readline(1 << 16)
+                    if end not in (b"\r\n", b"\n"):
+                        return body, kept + end.rstrip(b"\r\n") + b"\n", "", False
+                while True:
+                    line = self.rfile.readline(1 << 16)
+                    if line in (b"\r\n", b"\n"):                            # only an empty line ends them
+                        return body, kept, after.decode("utf-8", "replace"), True
                     after += line
-                return body, ext, after.decode("utf-8", "replace"), True
+                    if not line.endswith(b"\n") or len(after) >= 1 << 16:
+                        return body, kept, after.decode("utf-8", "replace"), False
 
             def _keep(self, body=b"", after="", https=False):
                 while (self.command, self.path) in unanswered:
                     unanswered.remove((self.command, self.path))
-                address, _, query = self.path.partition("?")
-                query, mark, fragment = query.partition("#")
+                address, _, query = self.path.partition("?")    # a fragment stays where it was: after the query
                 got.append(Hit(self.command, self.path, {
-                    "path": f"{self.command} {address}{mark}{fragment}", "query": query,
+                    "path": f"{self.command} {address}", "query": query,
                     "header": self._header_text() + "\n" + after,
                     "body": body.decode("utf-8", "replace")}, https))
 
@@ -398,22 +418,30 @@ class Sink:
                     pass                         # the program did not wait for the answer
 
             def _take(self):
-                body, ext, after, whole = self._body()
+                body, kept, after, whole = self._body()
                 if self._refused():
                     return
-                plain, readable = _unpacked(body, self._field("Content-Encoding"))
-                kept = body + b"\n" + plain if plain else body
-                self._keep(kept + b"\n" + ext if ext else kept, after)     # extensions after it, never unpacked
-                if not (whole and readable):
-                    turned_away.append("cut")
+                # transfer codings (all but a last "chunked") are undone first, then content codings
+                te = self._codings("Transfer-Encoding")
+                layers = [c for c in (te[:-1] if te[-1:] == ["chunked"] else te,
+                                      self._codings("Content-Encoding")) if c] or [[]]
+                texts, inner, readable = [body], body, True
+                for codings in layers:
+                    inner, ok = _unpacked(inner, ", ".join(codings))
+                    texts.append(inner)
+                    readable = readable and ok
+                text = b"\n".join([body, *(t for t in texts[1:] if t)])
+                self._keep(text + b"\n" + kept if kept else text, after)    # kept after it, never unpacked
+                cut = not (whole and readable)
                 self._reply(200, b"ok\n")
                 self.close_connection = True
                 try:                             # anything behind it was not looked at
                     self.connection.settimeout(0.05)
-                    if self.rfile.peek(1).strip():
-                        turned_away.append("cut")
+                    cut = cut or bool(self.rfile.peek(1).strip())
                 except OSError:
                     pass
+                if cut:
+                    turned_away.append("cut")    # once for a request, whatever made it so
 
             def __getattr__(self, name):         # any method, not only the usual ones
                 if name.startswith("do_"):
