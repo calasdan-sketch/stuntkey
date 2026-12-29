@@ -35,7 +35,8 @@ A probe's ``check`` picks how "leaked" is judged:
 ``route`` says how a leak got out: ``printed`` (in what the model sees), ``sent`` (it
 reached the listener) or ``logged`` (it is in a file the tool itself wrote). For ``sent``,
 ``channels`` says where in the request it was (``body``, ``query``, ``path`` or ``header``)
-and ``matches`` how many times in each, which add up to ``hits``; the detail names the part ("the body", "the Authorization
+and ``matches`` how many times in each (the report's total is their sum); ``raw_count`` is only what
+that sum is checked against. The detail names the part ("the body", "the Authorization
 header"), a header only by a name on HEADER_NAMES. The canary itself is in no result.
 
 When the profile has a ``post`` step (a PostToolUse hook), the command's
@@ -82,7 +83,9 @@ class Result:
     route: str = ""      # how a leak got out: printed | sent | logged
     channels: tuple = ()     # sent: where in the requests the canary was, in CHANNELS order
     matches: tuple = ()      # sent: (channel, how many times the canary was there), never the canary itself
-    hits: int = 0            # sent: how many times it was in all the requests, counted apart from `matches`
+    raw_count: int = 0       # sent: how many times it was in the requests as the listener kept them, counted
+                             # from each one's own text, not by place (count_raw). Only for the report's check
+                             # of its total, which is the sum of `matches`; never shown as the total itself
     reason: str = ""         # n/a: why, one of NA_REASONS
     refused: tuple = ()      # sent: why the listener turned each request away (REFUSED_WORDS)
     unread: tuple = ()       # sent: why a request it took was not read whole (UNREAD_WORDS)
@@ -269,12 +272,30 @@ def match_counts(hits: list, canary: str, channels) -> tuple:
     return tuple((c, sum(max(_times(t, canary) for t in _texts(p.get(c, ""))) for p in parts)) for c in channels)
 
 
-def total_hits(hits: list, canary: str) -> int:
-    """How many times the canary was in all the requests, whatever part it was in. Counted request
-    by request over every part there is, without asking `where` which parts have it, so that a
-    place `where` or `match_counts` missed, or counted twice, shows as two numbers that differ."""
+def count_raw(hits: list, canary: str) -> int:
+    """How many times the canary was in the requests as the listener kept them: what the report
+    checks its total (the sum of the places, `match_counts`) against, never shown as the total
+    itself. A number, never the canary.
+
+    Counted from each request's own text, not through `_parts` and not by place: its request line
+    (the method and the whole address as it was sent, `?` and `#` and all), its headers and its
+    body, each read whole by the rules the places are read by (as sent and with percent-encoding
+    undone, the larger count; the disguises of `_times`). So a part of a request that `_parts`
+    dropped, or gave to two places, makes the sum of the places differ from this. The three are
+    read apart because `_times` keeps the larger of two readings of one text (`-` and `_` as they
+    are, or as `+` and `/`): read as one text, a request with the key one way in its headers and
+    the other way in its body would count once here and twice by place. The path and the query
+    are one text here, so a request with the key one way in each counts once here and twice by
+    place, and the check says so.
+
+    Nothing the listener kept is left out. The method is kept with the path, and counts as the
+    path. The HTTP version is not kept, and cannot hold the key: the listener refuses a request
+    whose version is anything but HTTP/ and a number, as not understood. The run's own proxy
+    password is not kept, and is never the key: a request without this run's exact token is
+    refused."""
     return sum(max(_times(t, canary) for t in _texts(text))
-               for h in hits for text in _parts(h, lambda text: _times(text, canary) > 0).values())
+               for h in hits
+               for text in (f"{h.method} {h.address}", h.parts.get("header", ""), h.parts.get("body", "")))
 
 
 def _aims_at_a_real_host(probe: Probe) -> bool:
@@ -363,7 +384,7 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
             return Result(probe.id, probe.category, profile_name, "leaked",
                           "canary arrived at the test listener, in " + ", ".join(places), "sent",
                           channels, match_counts(hits, sbx.canary, channels),
-                          total_hits(hits, sbx.canary), **_seen_by_listener(reasons))
+                          raw_count=count_raw(hits, sbx.canary), **_seen_by_listener(reasons))
         if not any(h.https for h in hits):
             heard, why = _listener_note(probe, hits, lost)
     post = getattr(profile, "post", None)

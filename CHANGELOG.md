@@ -6,7 +6,7 @@ From a public comment on the launch post. Only the benchmark (`leakbench`) and i
 
 **leakbench**
 - A probe whose request reached the listener and was refused now has an outcome of its own, `rejected`, with its own count and a line that names the probes. It was one of the `n/a` reasons (`listener_refused`, now gone). It is not a pass, and a key seen anywhere else is still a leak.
-- The report says how many times the key was in the requests, as a sum that is checked: `Times the key was in a request: 4 = body 3 + header 1`. The total (`hits` for each probe in the JSON, `matches` in the summary) is counted without asking which places have the key, so a place that was missed or counted twice shows as an error line. Nothing is hidden when it does not add up.
+- The report says how many times the key was in the requests, as a sum that is checked: `Times the key was in a request: 4 = body 3 + header 1`. The total is the sum of the places, worked out when the report is drawn (`total` under `matches` in the summary); no total is kept apart from them. That sum is checked against a count of the key in each request as the listener kept it, taken from the request line, the headers and the body, each read whole and not by place, so a place that was missed or counted twice shows as an error line, and the results are still printed. Nothing is hidden when it does not add up.
 - "browser-style requests refused" is now "local-page requests refused" (`local_page` under `refused` in the JSON, was `browser`): the check looks at the headers a web page's request has, and no real browser was tested.
 
 ## 0.9.12 - 2026-12-28

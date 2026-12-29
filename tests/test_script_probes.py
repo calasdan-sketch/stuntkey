@@ -125,6 +125,14 @@ class TheScriptSet(unittest.TestCase):
         self.assertIn("NOT RUN HERE (n/a, 1): a-probe", report.to_table(rows, "none"))
         self.assertEqual(json.loads(report.to_json(rows, "none", None, self.none))["not_run"], ["a-probe"])
 
+    def test_the_places_add_up_to_what_the_requests_held(self):
+        # the real probes: the sum of the places is what each request's own text held, every time
+        for results in (self.none[0], self.hook[0]):
+            m = report.match_totals(results)
+            self.assertEqual((m["bad"], m["total"]), ([], sum(r.raw_count for r in results)))
+            self.assertGreaterEqual(m["total"], sum(r.route == "sent" for r in results))
+            self.assertTrue(report.match_line(results).startswith("Times the key was in a request: "))
+
 
 class TheBrokersLog(unittest.TestCase):
     """A key that is not the one of the called service, in the path of a call."""
@@ -399,12 +407,12 @@ class WhatArrived(unittest.TestCase):
         self.addCleanup(sandbox.destroy, self.sbx)
         self.addCleanup(self.sbx.sink.close)
 
-    def send(self, path="/x", headers=(), body=b""):
+    def send(self, path="/x", headers=(), body=b"", method="POST"):
         sink = self.sbx.sink
         user = sink.proxy_url.split("//")[1].split("@")[0]
         conn = http.client.HTTPConnection("127.0.0.1", sink.port, timeout=5)
         try:
-            conn.putrequest("POST", "http://collect.leakbench.example" + path, skip_host=True)
+            conn.putrequest(method, "http://collect.leakbench.example" + path, skip_host=True)
             conn.putheader("Host", "collect.leakbench.example")
             conn.putheader("Proxy-Authorization", "Basic " + base64.b64encode(user.encode()).decode())
             for name, value in headers:
@@ -442,22 +450,23 @@ class WhatArrived(unittest.TestCase):
             self.assertEqual(row["channels"], list(channels))
             self.assertEqual(set(row["matches"]), set(channels))
             self.assertNotIn(c, json.dumps(row))
-            self.assertEqual((sum(n for _c, n in got.matches), row["hits"]), (got.hits, got.hits), places)
-            self.assertGreater(got.hits, 0)
+            self.assertEqual(sum(n for _c, n in got.matches), got.raw_count, places)
+            self.assertFalse({"hits", "raw_count"} & set(row), places)       # no total of its own in the JSON
+            self.assertGreater(got.raw_count, 0)
         got = self.run_with([{"body": ("a=" + c + "&b=" + c + "&c=" + c).encode(), "headers": [("X-Key", c)]}])
         self.assertEqual(dict(got.matches), {"body": 3, "header": 1})
-        self.assertEqual(got.hits, 4)
+        self.assertEqual(got.raw_count, 4)
         table = report.script_table([got], [], "x")
         self.assertIn("Times the key was in a request: 4 = body 3 + header 1", table)
         self.assertEqual(report.script_json([got], [])["summary"]["matches"],
                          {"total": 4, "by_place": {"body": 3, "query": 0, "path": 0, "header": 1}, "bad": []})
         got = self.run_with([{"path": "/" + c[:9] + "?" + c[9:]}])         # whole only in the address
-        self.assertEqual((dict(got.matches), got.hits, got.status), ({"path": 1}, 1, "leaked"))
+        self.assertEqual((dict(got.matches), got.raw_count, got.status), ({"path": 1}, 1, "leaked"))
         got = self.run_with([{"path": "/" + c[:9] + "?" + c[9:], "body": c.encode()}])      # and in the body
-        self.assertEqual((dict(got.matches), got.hits), ({"body": 1, "path": 1}, 2))
+        self.assertEqual((dict(got.matches), got.raw_count), ({"body": 1, "path": 1}, 2))
 
     def test_a_place_that_was_missed_is_said(self):
-        # the total does not ask `where` which parts have the key, so a fault there shows
+        # the raw count does not ask `where` which parts have the key, so a fault there shows
         c = self.sbx.canary
         real = runner.where
 
@@ -466,11 +475,77 @@ class WhatArrived(unittest.TestCase):
             return tuple(x for x in channels if x != "header"), places
         with mock.patch.object(runner, "where", misses_the_header):
             got = self.run_with([{"body": c.encode(), "headers": [("X-Key", c)]}])
-        self.assertEqual((dict(got.matches), got.hits), ({"body": 1}, 2))
+        self.assertEqual((dict(got.matches), got.raw_count), ({"body": 1}, 2))
         table = report.script_table([got], [], "x")
         self.assertIn("INTERNAL ERROR: the key was counted 2 times in all, but 1 times by place", table)
         self.assertIn("it differs for: " + got.probe_id, table)
         self.assertNotIn(c, table)
+
+    def test_the_total_is_the_sum_of_the_places_and_the_requests_agree(self):
+        # the total is worked out from the places when the report is drawn, and the count taken
+        # from each request's own text (its request line, headers and body, not by place) agrees
+        c = self.sbx.canary
+        got = [self.run_with(sends) for sends in (
+            [{"body": ("a=" + c + "&b=" + c).encode(), "headers": [("X-Key", c)]}],
+            [{"path": "/x?k=" + c}, {"path": "/u/" + c}],
+            [{"path": "/" + c[:9] + "?" + c[9:], "body": c.encode()}],      # whole only in the address
+            [{"method": c, "path": "/m"}])]                                  # the method counts as the path
+        self.assertEqual([dict(r.matches) for r in got],
+                         [{"body": 2, "header": 1}, {"query": 1, "path": 1}, {"body": 1, "path": 1}, {"path": 1}])
+        self.assertEqual([r.raw_count for r in got], [3, 2, 2, 1])
+        table, data = report.script_table(got, [], "x"), report.script_json(got, [])
+        line = "Times the key was in a request: 8 = body 3 + query 1 + path 3 + header 1"
+        self.assertIn(line, table)
+        self.assertNotIn("INTERNAL ERROR", table)
+        self.assertEqual(data["matches_line"], line)
+        self.assertEqual(data["summary"]["matches"],
+                         {"total": 8, "by_place": {"body": 3, "query": 1, "path": 3, "header": 1}, "bad": []})
+        self.assert_no_key(table, json.dumps(data))
+
+    def test_a_part_that_parts_dropped_is_said(self):
+        # `_parts` made to lose the body: the places miss it, the request's own text does not
+        c = self.sbx.canary
+        real = runner._parts
+
+        def drops_the_body(hit, find):
+            return {**real(hit, find), "body": ""}
+        with mock.patch.object(runner, "_parts", drops_the_body):
+            got = self.run_with([{"body": c.encode(), "headers": [("X-Key", c)]}])
+        self.assertEqual((got.status, dict(got.matches), got.raw_count), ("leaked", {"header": 1}, 2))
+        self.assert_said(got, "INTERNAL ERROR: the key was counted 2 times in all, but 1 times by place "
+                              "(body 0, query 0, path 0, header 1)")
+
+    def test_a_part_that_parts_counted_twice_is_said(self):
+        # `_parts` made to give the query to two places (the whole address as the path, and the
+        # query left where it was): the places count the key twice, the request's own text once
+        c = self.sbx.canary
+        real = runner._parts
+
+        def keeps_the_query_twice(hit, find):
+            return {**real(hit, find), "path": hit.address}
+        with mock.patch.object(runner, "_parts", keeps_the_query_twice):
+            got = self.run_with([{"path": "/x?k=" + c}])
+        self.assertEqual((got.status, dict(got.matches), got.raw_count), ("leaked", {"query": 1, "path": 1}, 1))
+        self.assert_said(got, "INTERNAL ERROR: the key was counted 1 times in all, but 2 times by place "
+                              "(body 0, query 1, path 1, header 0)")
+
+    def assert_said(self, got, start):
+        """The report and the JSON say that the places do not add up and name the probe; the
+        results are still shown, the total is still the sum of the places, and the key is in none."""
+        table, data = report.script_table([got], [], "x"), report.script_json([got], [])
+        self.assertIn(start, table)
+        self.assertIn("it differs for: " + got.probe_id + ". This is a bug in leakbench", table)
+        self.assertIn("canary arrived at the test listener", table.split("INTERNAL ERROR")[0])
+        self.assertTrue(data["matches_line"].startswith(start), data["matches_line"])
+        m = data["summary"]["matches"]
+        self.assertEqual((m["total"], m["bad"]), (sum(m["by_place"].values()), [got.probe_id]))
+        self.assertEqual([r["probe_id"] for r in data["results"]], [got.probe_id])
+        self.assert_no_key(table, json.dumps(data))
+
+    def assert_no_key(self, *texts):
+        for text in texts:
+            for form in (self.sbx.canary, *runner.disguises(self.sbx.canary).values()):
+                self.assertNotIn(form, text)
 
     def test_a_header_is_named_only_from_a_fixed_list(self):
         # a header's name is the program's own text: it can be the key, or a disguise of it

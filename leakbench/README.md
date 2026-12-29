@@ -103,10 +103,13 @@ A request counts as **sent** only when the made-up key itself is in it, plain or
 disguises the core probes look for. The JSON says where for each probe, in `channels`: `body`,
 `query`, `path` or `header` (the key after a `#`, or in a header that follows a badly written
 one, is found too), with `matches`, how many times it was in each; `sent_in` in the summary
-counts the probes for each. `hits` is how many times it was in all the requests, counted without
-asking which places have it. The report prints the check (`Times the key was in a request: 4 =
-body 3 + header 1`, `matches` in the summary) and says so when the places do not add up to the
-total. The detail names the part in words ("the body", "the address (query
+counts the probes for each. The report adds the places up when it is drawn (`Times the key was in
+a request: 4 = body 3 + header 1`, and `matches` in the summary, whose `total` is that sum): no
+total is kept apart from them. The sum is checked against a count of the key in each request as
+the listener kept it, taken from its request line, headers and body, each read whole and not by
+place (the method counts as the path). When the two differ, the report says so in an INTERNAL
+ERROR line instead, and still prints the results. The detail names the part in words
+("the body", "the address (query
 string)", "the Authorization header"). A header is named only when its name is a common one
 (`Authorization`, `Cookie`, `X-Api-Key` and the others in `HEADER_NAMES` in `runner.py`); any
 other is "a header", because a header's name is text the program chose and can hold the key
