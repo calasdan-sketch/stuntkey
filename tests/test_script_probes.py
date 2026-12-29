@@ -777,6 +777,27 @@ class WhatARequestCarried(unittest.TestCase):
             got = self.raw(request, output="***")
             self.assertEqual((got.status, got.channels), ("leaked", (place,)), request)
 
+    def test_a_key_in_a_chunk_extension_or_a_trailer_is_counted(self):
+        # what follows a `;` on a chunk's size line goes with the body, the lines after the last
+        # chunk with the headers: counted by place and in the raw count, and leaked, not masked
+        key, url = self.sbx.canary.encode(), self.URL.encode() + b"/x"
+        head = b"POST " + url + b" HTTP/1.1\r\nAUTH\r\nTransfer-Encoding: chunked\r\n\r\n"
+        for name, place, chunks in (
+                ("on a chunk", "body", b"4;k=" + key + b"\r\ndone\r\n0\r\n\r\n"),
+                ("on the last chunk", "body", b"4\r\ndone\r\n0;k=" + key + b"\r\n\r\n"),
+                ("past 100 bytes", "body", b"4;pad=" + b"p" * 200 + b";k=" + key + b"\r\ndone\r\n0\r\n\r\n"),
+                ("a trailer", "header", b"4\r\ndone\r\n0\r\nX-Late: " + key + b"\r\n\r\n")):
+            got = self.raw(head + chunks, output="***")
+            self.assertEqual((got.status, got.route, got.channels), ("leaked", "sent", (place,)), name)
+            self.assertEqual((dict(got.matches), got.raw_count), ({place: 1}, 1), name)
+            self.assertEqual(report.match_line([got]), f"Times the key was in a request: 1 = {place} 1", name)
+        # a size line, or extensions, too long to keep: not read whole, so never a pass
+        for name, chunks in (("one line", b"4;k=" + b"x" * (1 << 16) + b"\r\ndone\r\n0\r\n\r\n"),
+                             ("all of them", b"1;k=" + b"x" * 40000 + b"\r\na\r\n" + b"1;k=" + b"x" * 40000
+                              + b"\r\nb\r\n0\r\n\r\n")):
+            got = self.raw(head + chunks, output="***")
+            self.assertEqual((got.status, got.reason), ("n/a", "not_read_whole"), name)
+
     def test_packed_bodies(self):
         key = self.sbx.canary.encode()
         bare = zlib.compressobj(9, zlib.DEFLATED, -15)

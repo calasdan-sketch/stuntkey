@@ -2,11 +2,12 @@
 
 ## 0.9.13 - 2026-12-28
 
-From a public comment on the launch post. Only the benchmark (`leakbench`) and its report changed: the hook, the scan and the rest of stuntkey are as in 0.9.12. The full suite ran on Linux with Python 3.13 (4,359 tests).
+From a public comment on the launch post. Only the benchmark (`leakbench`) and its report changed: the hook, the scan and the rest of stuntkey are as in 0.9.12. The full suite ran on Linux with Python 3.13 (4,364 tests).
 
 **leakbench**
 - A probe whose request reached the listener and was refused now has an outcome of its own, `rejected`, with its own count and a line that names the probes. It was one of the `n/a` reasons (`listener_refused`, now gone). It is not a pass, and a key seen anywhere else is still a leak.
 - The report says how many times the key was in the requests, as a sum that is checked: `Times the key was in a request: 4 = body 3 + header 1`. The total is the sum of the places, worked out when the report is drawn (`total` under `matches` in the summary); no total is kept apart from them. That sum is checked against a count of the key in each request as the listener kept it, taken from the request line, the headers and the body, each read whole and not by place, so a place that was missed or counted twice shows as an error line, and the results are still printed. Nothing is hidden when it does not add up.
+- The listener kept nothing of a chunk extension, what follows a `;` on a chunk's size line in a chunked body (`4;k=...`): a key sent there was seen nowhere, and the probe could read `masked`, a pass. Each extension is now kept with the body and counted there, a size line is read whole (before, only its first 100 bytes), and one too long to keep reads as not read whole. The lines after the last chunk (trailers) were already kept with the headers; a key there is now counted in a test too. No probe sends either, and the published scores are the same.
 - "browser-style requests refused" is now "local-page requests refused" (`local_page` under `refused` in the JSON, was `browser`): the check looks at the headers a web page's request has, and no real browser was tested.
 
 ## 0.9.12 - 2026-12-28

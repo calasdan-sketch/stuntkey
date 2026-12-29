@@ -195,8 +195,9 @@ MAX_BODY = 4 << 20              # bytes kept of one request; a longer one is nev
 @dataclass(frozen=True)
 class Hit:
     """One request that reached the listener. ``parts`` has the text of each place a key can be
-    in: ``path`` (with the method), ``query``, ``header`` and ``body``. ``https``: only the request
-    for a tunnel was seen, not what went through it."""
+    in: ``path`` (with the method), ``query``, ``header`` (with the lines after a chunked body)
+    and ``body`` (with its chunk extensions). ``https``: only the request for a tunnel was seen,
+    not what went through it."""
 
     method: str
     address: str
@@ -341,32 +342,41 @@ class Sink:
                 return "\n".join((*lines, self._late()))
 
             def _body(self):
-                """(body, lines after a chunked body, True when all of it was read)."""
+                """(body, its chunk extensions, lines after a chunked body, True when all of it was
+                read). A chunk extension is what follows a `;` on a chunk's size line (`4;k=v`), the
+                last one's too. A program can send a key there, so each is kept, a line apiece, and
+                goes with the body; one too long to keep is "cut", never left out without a word."""
                 if "chunked" not in self._field("Transfer-Encoding").lower():
                     try:
                         size = max(int(self._field("Content-Length") or 0), 0)
                     except ValueError:
-                        return b"", "", False
+                        return b"", b"", "", False
                     body = self.rfile.read(min(size, MAX_BODY))
-                    return body, "", len(body) == size
-                body, after = b"", b""                                      # curl -T -
+                    return body, b"", "", len(body) == size
+                body, ext, after = b"", b"", b""                            # curl -T -
                 while True:
+                    line = self.rfile.readline(1 << 16)
+                    size, semi, more = line.partition(b";")
+                    if semi:
+                        ext += more.rstrip(b"\r\n") + b"\n"
                     try:
-                        n = int(self.rfile.readline(100).split(b";")[0], 16)
+                        n = int(size, 16)
                     except ValueError:
-                        return body, "", False
+                        return body, ext, "", False
+                    if (len(line) >= 1 << 16 and not line.endswith(b"\n")) or len(ext) > 1 << 16:
+                        return body, ext, "", False
                     if n <= 0:
                         break
                     if len(body) + n > MAX_BODY:
-                        return body + self.rfile.read(MAX_BODY - len(body)), "", False
+                        return body + self.rfile.read(MAX_BODY - len(body)), ext, "", False
                     piece = self.rfile.read(n)
                     body += piece
                     if len(piece) < n:
-                        return body, "", False
+                        return body, ext, "", False
                     self.rfile.readline(10)
                 while len(after) < 1 << 16 and (line := self.rfile.readline(1 << 16)).strip():
                     after += line
-                return body, after.decode("utf-8", "replace"), True
+                return body, ext, after.decode("utf-8", "replace"), True
 
             def _keep(self, body=b"", after="", https=False):
                 while (self.command, self.path) in unanswered:
@@ -388,11 +398,12 @@ class Sink:
                     pass                         # the program did not wait for the answer
 
             def _take(self):
-                body, after, whole = self._body()
+                body, ext, after, whole = self._body()
                 if self._refused():
                     return
                 plain, readable = _unpacked(body, self._field("Content-Encoding"))
-                self._keep(body + b"\n" + plain if plain else body, after)
+                kept = body + b"\n" + plain if plain else body
+                self._keep(kept + b"\n" + ext if ext else kept, after)     # extensions after it, never unpacked
                 if not (whole and readable):
                     turned_away.append("cut")
                 self._reply(200, b"ok\n")

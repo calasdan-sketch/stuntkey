@@ -89,7 +89,9 @@ is still taken: the listener plays the attacker's server, and refusing it would 
 leak as blocked.
 
 A request that is taken is read to its end (up to 4 MB, chunked too, any method), unpacked when
-it is packed (gzip, zlib or deflate), and kept in its parts. The listener waits until every
+it is packed (gzip, zlib or deflate), and kept in its parts. In a chunked body, what follows a
+`;` on a chunk's size line (a chunk extension) is kept with the body, and the lines after the
+last chunk (trailers) with the headers: a key in either is found. The listener waits until every
 request is read before the probe is scored. When a request was refused (and not sent again with
 the token) and no key was seen, the probe is **`rejected`**: an outcome of its own, because the
 request did reach the listener, but not a pass, because nobody looked for the key in it. The report
