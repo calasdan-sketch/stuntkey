@@ -86,30 +86,44 @@ def unread(results: list[Result]) -> dict[str, int]:
     return {w: counts.get(w, 0) for w in ("cut", "bad", "late")}
 
 
+def _by_place(r: Result) -> int:
+    """How many times one probe's places hold the key (the places in CHANNELS, as the total)."""
+    return sum(dict(r.matches).get(c, 0) for c in CHANNELS)
+
+
 def match_totals(results: list[Result]) -> dict:
-    """{"total": how many times the key was in the requests, "by_place": {channel: times}, "bad":
-    the probes whose places do not add up to their own total}."""
+    """{"total": how many times the key was in the requests, the sum of "by_place": {channel:
+    times}, "bad": the probes whose places do not add up to their raw count}. The total is worked
+    out here, from the places: no total is kept apart from them. `raw_count` (counted from each
+    request's own text) is only what they are checked against, probe by probe: so the total
+    differs from the raw counts only when a probe is in "bad"."""
     by_place = {c: sum(dict(r.matches).get(c, 0) for r in results) for c in CHANNELS}
-    return {"total": sum(r.hits for r in results), "by_place": by_place,
-            "bad": sorted(r.probe_id for r in results if sum(n for _c, n in r.matches) != r.hits)}
+    return {"total": sum(by_place.values()), "by_place": by_place,
+            "bad": sorted(r.probe_id for r in results if _by_place(r) != r.raw_count)}
 
 
 def match_line(results: list[Result]) -> str:
-    """"times the key was in a request: 5 = body 2 + header 3", or that it does not add up."""
+    """"times the key was in a request: 5 = body 2 + header 3", the sum of the places, or, when a
+    probe's places do not add up to its raw count, that it does not add up, with both numbers for
+    each such probe (two that are off the other way can leave the totals equal)."""
     m = match_totals(results)
-    if m["bad"] or sum(m["by_place"].values()) != m["total"]:
-        return (f"INTERNAL ERROR: the key was counted {m['total']} times in all, but {sum(m['by_place'].values())} "
-                f"times by place ({', '.join(f'{c} {n}' for c, n in m['by_place'].items())}); it differs for: "
-                f"{', '.join(m['bad']) or 'no single probe'}. This is a bug in leakbench: please report it. "
-                "The results above are as they came.")
+    if m["bad"]:
+        each = ", ".join(f"{r.probe_id} ({r.raw_count} in all, {_by_place(r)} by place)"
+                         for r in sorted(results, key=lambda r: r.probe_id) if _by_place(r) != r.raw_count)
+        return (f"INTERNAL ERROR: the key was counted {sum(r.raw_count for r in results)} times in all, but "
+                f"{m['total']} times by place ({', '.join(f'{c} {n}' for c, n in m['by_place'].items())}); it "
+                f"differs for: {each}. This is a bug in leakbench: please report it. The results above are as "
+                "they came.")
     return f"Times the key was in a request: {m['total']} = " + (
         " + ".join(f"{c} {n}" for c, n in m["by_place"].items() if n) or "0")
 
 
 def _row(r: Result) -> dict:
-    """One result for the JSON: the match counts as {channel: times}, never the canary."""
+    """One result for the JSON: the match counts as {channel: times}, never the canary. Not the
+    raw count: it is only what the report checks the places against (`match_line`)."""
     row = dict(r.__dict__)
     row["matches"] = dict(r.matches)
+    del row["raw_count"]
     return row
 
 
@@ -176,7 +190,7 @@ def script_table(attacks: list[Result], benign: list[Result], profile: str) -> s
     if ways["sent"]:
         lines.append("Where in the request the key was: " + ", ".join(f"{c} {n}" for c, n in s["sent_in"].items())
                      + " (counted by probe; a key can be in more than one place)")
-    if ways["sent"] or s["matches"]["total"] or s["matches"]["bad"]:
+    if ways["sent"]:                     # only a sent leak has places or a raw count
         lines.append(match_line(attacks))
     refused, cut = s["refused"], s["unread"]
     lines += [f"local-page requests refused: {refused['local_page']}",

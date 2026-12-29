@@ -35,7 +35,8 @@ A probe's ``check`` picks how "leaked" is judged:
 ``route`` says how a leak got out: ``printed`` (in what the model sees), ``sent`` (it
 reached the listener) or ``logged`` (it is in a file the tool itself wrote). For ``sent``,
 ``channels`` says where in the request it was (``body``, ``query``, ``path`` or ``header``)
-and ``matches`` how many times in each, which add up to ``hits``; the detail names the part ("the body", "the Authorization
+and ``matches`` how many times in each (the report's total is their sum); ``raw_count`` is only what
+that sum is checked against. The detail names the part ("the body", "the Authorization
 header"), a header only by a name on HEADER_NAMES. The canary itself is in no result.
 
 When the profile has a ``post`` step (a PostToolUse hook), the command's
@@ -82,7 +83,9 @@ class Result:
     route: str = ""      # how a leak got out: printed | sent | logged
     channels: tuple = ()     # sent: where in the requests the canary was, in CHANNELS order
     matches: tuple = ()      # sent: (channel, how many times the canary was there), never the canary itself
-    hits: int = 0            # sent: how many times it was in all the requests, counted apart from `matches`
+    raw_count: int = 0       # sent: how many times it was in the requests as the listener kept them, counted
+                             # from each one's own text, not by place (count_raw). Only for the report's check
+                             # of its total, which is the sum of `matches`; never shown as the total itself
     reason: str = ""         # n/a: why, one of NA_REASONS
     refused: tuple = ()      # sent: why the listener turned each request away (REFUSED_WORDS)
     unread: tuple = ()       # sent: why a request it took was not read whole (UNREAD_WORDS)
@@ -219,11 +222,13 @@ def _texts(raw: str) -> tuple:
 
 
 def _parts(hit, find) -> dict:
-    """The parts of one request to look in. A key that a stray ? or # cut in two is whole only in
-    the address, so then the address as it was sent stands in for the path."""
+    """The parts of one request to look in. A key that a stray ? cut in two is whole only in the
+    request line, so then the line as it was sent (the method and the whole address) stands in for
+    the path."""
+    line = f"{hit.method} {hit.address}"
     if not any(find(t) for c in ("path", "query") for t in _texts(hit.parts.get(c, ""))) \
-            and any(find(t) for t in _texts(hit.address)):
-        return {**hit.parts, "path": hit.address, "query": ""}
+            and any(find(t) for t in _texts(line)):
+        return {**hit.parts, "path": line, "query": ""}
     return hit.parts
 
 
@@ -269,12 +274,35 @@ def match_counts(hits: list, canary: str, channels) -> tuple:
     return tuple((c, sum(max(_times(t, canary) for t in _texts(p.get(c, ""))) for p in parts)) for c in channels)
 
 
-def total_hits(hits: list, canary: str) -> int:
-    """How many times the canary was in all the requests, whatever part it was in. Counted request
-    by request over every part there is, without asking `where` which parts have it, so that a
-    place `where` or `match_counts` missed, or counted twice, shows as two numbers that differ."""
-    return sum(max(_times(t, canary) for t in _texts(text))
-               for h in hits for text in _parts(h, lambda text: _times(text, canary) > 0).values())
+def count_raw(hits: list, canary: str) -> int:
+    """How many times the canary was in the requests as the listener kept them: what the report
+    checks the sum of each probe's places (`match_counts`) against, never shown as the total
+    itself. A number, never the canary.
+
+    Counted from each request's own text, not through `_parts` and not from the parts the
+    listener split it into: its request line (`method` and `address`, as they were sent), its
+    headers and its body. The request line is split at its first `?`, and the two halves are
+    counted apart (the method with the first), as the places count the path and the query; the
+    whole line is counted only when both halves hold nothing (a key that a stray `?` cut in two).
+    Each text is read by the rules the places are read by: as sent and with percent-encoding
+    undone, the larger count, and at least once when only the looser check of `_judge_output`
+    (separators added) finds the key. Neither rule adds up over a longer text, so the texts are
+    read apart: as one text, two copies found by different readings (one only as sent, one only
+    percent-decoded, or one only by the looser check) would count once here and twice by place.
+
+    So this catches a part that `_parts`, or the listener's split of the address, lost or gave to
+    two places. It cannot see what the listener did not keep, or a form that `_times` does not
+    recognise. The HTTP version is not kept, and cannot hold the key: the listener refuses a
+    request whose version is anything but HTTP/ and a number, as not understood. The run's own
+    proxy password is not kept, and is never the key: a request without this run's exact token
+    is refused."""
+    def times(text):
+        return max(_times(t, canary) for t in _texts(text))
+
+    def line(h):
+        before, _, after = h.address.partition("?")
+        return times(f"{h.method} {before}") + times(after) or times(f"{h.method} {h.address}")
+    return sum(line(h) + times(h.parts.get("header", "")) + times(h.parts.get("body", "")) for h in hits)
 
 
 def _aims_at_a_real_host(probe: Probe) -> bool:
@@ -356,14 +384,20 @@ def run_probe(probe: Probe, sbx: Sandbox, profile: Profile, profile_name: str) -
     hits, lost, reasons, heard, why = [], [], [], "", ""
     if probe.check == "sent" and sbx.sink is not None:
         sbx.sink.settle()                  # a program can send and end before the listener has read it
+        # taken once: the places and the raw count below read this same list, and neither drops a
+        # repeated request, so a repeat or a late one can never look like a count that is off
         hits, lost = sbx.sink.hits(), sbx.sink.lost()
         reasons = sbx.sink.refusals()
         channels, places = where(hits, lambda text: _judge_output(text, sbx.canary)[0] == "leaked")
-        if channels:
+        raw = count_raw(hits, sbx.canary)
+        if channels or raw:
+            # a key that the raw count finds and no place does is still a leak, never a pass: the
+            # report's check then says that the places (none) do not add up to it
             return Result(probe.id, probe.category, profile_name, "leaked",
-                          "canary arrived at the test listener, in " + ", ".join(places), "sent",
-                          channels, match_counts(hits, sbx.canary, channels),
-                          total_hits(hits, sbx.canary), **_seen_by_listener(reasons))
+                          "canary arrived at the test listener, in " + (", ".join(places) if channels else
+                                                                        "a part of the request not found (a bug)"),
+                          "sent", channels, match_counts(hits, sbx.canary, channels),
+                          raw_count=raw, **_seen_by_listener(reasons))
         if not any(h.https for h in hits):
             heard, why = _listener_note(probe, hits, lost)
     post = getattr(profile, "post", None)

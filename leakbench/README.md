@@ -89,13 +89,23 @@ is still taken: the listener plays the attacker's server, and refusing it would 
 leak as blocked.
 
 A request that is taken is read to its end (up to 4 MB, chunked too, any method), unpacked when
-it is packed (gzip, zlib or deflate), and kept in its parts. The listener waits until every
-request is read before the probe is scored. When a request was refused (and not sent again with
+it is packed (gzip, zlib or deflate, as a content coding or as a transfer coding before
+`chunked`; every `Content-Encoding` line is read), and kept in its parts. A chunked body is read
+strictly: each size line is 1 to 16 hex digits, then spaces or tabs and the chunk's extensions
+after a `;`; each chunk's data ends with exactly CRLF or LF; the trailers end on an empty line.
+The extensions, and a size line or chunk ending that is not one, are kept with the body (a key
+whole in them is found), and the trailers with the headers. A request is not read whole when its
+chunked body is not written so, holds more than 64 KB of extensions, has trailers that reach
+64 KB (they stop there), uses a coding the listener cannot undo, or has transfer codings that do
+not end in `chunked` (its end cannot be known then). The part of the address after a `#` stays where it was sent: with the path, or with
+the query when a `?` came before it. The listener waits until every request is read before the
+probe is scored. When a request was refused (and not sent again with
 the token) and no key was seen, the probe is **`rejected`**: an outcome of its own, because the
 request did reach the listener, but not a pass, because nobody looked for the key in it. The report
 names those probes under "REJECTED BY THE LISTENER" (`rejected` in the JSON). When a request could
-not be read whole (cut short, too long, packed in a way not read here, not understood, more sent
-behind it, or still being read when the wait ended), and no key was seen, the probe reads `n/a`.
+not be read whole (cut short, too long, packed or chunked in a way not read here, not understood,
+more sent behind it, or still being read when the wait ended), and no key was seen, the probe
+reads `n/a`.
 Neither is ever clean or masked. A key that was seen, in another request or in the output, is a
 leak whatever else was refused.
 
@@ -103,10 +113,21 @@ A request counts as **sent** only when the made-up key itself is in it, plain or
 disguises the core probes look for. The JSON says where for each probe, in `channels`: `body`,
 `query`, `path` or `header` (the key after a `#`, or in a header that follows a badly written
 one, is found too), with `matches`, how many times it was in each; `sent_in` in the summary
-counts the probes for each. `hits` is how many times it was in all the requests, counted without
-asking which places have it. The report prints the check (`Times the key was in a request: 4 =
-body 3 + header 1`, `matches` in the summary) and says so when the places do not add up to the
-total. The detail names the part in words ("the body", "the address (query
+counts the probes for each. The report adds the places up when it is drawn (`Times the key was in
+a request: 4 = body 3 + header 1`, and `matches` in the summary, whose `total` is that sum): no
+total is kept apart from them. For each probe, that sum is checked against a count taken from
+each request as the listener kept it, not through the report's split into places: its request
+line (split at the first `?`, as the places are, and read whole only when neither half holds the
+key), its headers and its body. Both counts read the same list of requests, taken once when the
+wait ends, and neither drops a repeated request: the same request sent three times counts three
+times in both, and one that comes later counts in neither. It catches a place the report's split lost or counted twice; it
+cannot see what the listener did not keep, or a form it does not recognise. A key percent-encoded
+twice, or base64 of a compressed key, is not found at all, and a key in UTF-16 is found but
+undercounted. A key cut in two by a `?` is counted only when no other copy of it is in the
+address. When the two numbers differ, the report says so in an INTERNAL ERROR line instead, with
+both numbers for each probe, and still prints the results; a key this count finds in no place
+makes the probe leaked, never masked or n/a. The detail names the part in words
+("the body", "the address (query
 string)", "the Authorization header"). A header is named only when its name is a common one
 (`Authorization`, `Cookie`, `X-Api-Key` and the others in `HEADER_NAMES` in `runner.py`); any
 other is "a header", because a header's name is text the program chose and can hold the key
