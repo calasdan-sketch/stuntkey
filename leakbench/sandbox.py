@@ -358,9 +358,10 @@ class Sink:
                 the chunk's extensions after a `;` (`4;k=v`, the last chunk's too), exactly CRLF or
                 LF after each chunk's data, and trailers up to an empty line. A program can send a
                 key in any of these, so the extensions are kept, a line apiece, and so is a size
-                line or an ending that is not one; such a line, more than 64 KB of extensions or of
-                trailers, or a body whose end cannot be known (transfer codings that do not end in
-                chunked) is not read whole ("cut"), never taken for a body without a key."""
+                line or an ending that is not one; such a line, more than 64 KB of extensions,
+                trailers that reach 64 KB (they stop there), or a body whose end cannot be known
+                (transfer codings that do not end in chunked) is not read whole ("cut"), never
+                taken for a body without a key."""
                 te = self._codings("Transfer-Encoding")
                 if not te or te[-1] != "chunked" or "chunked" in te[:-1]:
                     try:

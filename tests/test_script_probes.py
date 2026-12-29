@@ -880,6 +880,7 @@ class WhatARequestCarried(unittest.TestCase):
         for name, chunks, outcome in (
                 ("a sign, and the key's hex form", b"-" + hexed + b"\r\n\r\n", ("leaked", "")),
                 ("the same after a chunk", b"4\r\ndone\r\n-" + hexed + b"\r\n\r\n", ("leaked", "")),
+                ("a whole key in a chunk's ending", b"4\r\ndone" + key + b"\r\n0\r\n\r\n", ("leaked", "")),
                 ("the key over the endings of chunks", endings + b"0\r\n\r\n", ("n/a", "not_read_whole")),
                 ("0x", b"0x4\r\ndone\r\n0\r\n\r\n", ("n/a", "not_read_whole")),
                 ("_", b"4\r\ndone\r\n0_0\r\n\r\n", ("n/a", "not_read_whole")),
@@ -919,8 +920,12 @@ class WhatARequestCarried(unittest.TestCase):
 
         def chunked(data):
             return b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
-        packed = zlib.compress(b"k=" + key)
+        packed, plain = zlib.compress(b"k=" + key), gzip.compress(b"done")
         for name, request, outcome in (
+                # well packed and the key nowhere: only the framing can make these n/a
+                ("gzip, not chunked", head + b"Transfer-Encoding: gzip\r\nContent-Length: %d\r\n\r\n" % len(plain)
+                 + plain, "n/a"),
+                ("chunked twice", head + b"Transfer-Encoding: chunked, chunked\r\n\r\n" + chunked(plain), "n/a"),
                 ("deflate, chunked", head + b"Transfer-Encoding: deflate, chunked\r\n\r\n" + chunked(packed), "leaked"),
                 ("gzip, chunked", head + b"Transfer-Encoding: gzip, chunked\r\n\r\n" + chunked(gzip.compress(key)),
                  "leaked"),

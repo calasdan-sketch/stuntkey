@@ -95,9 +95,9 @@ strictly: each size line is 1 to 16 hex digits, then spaces or tabs and the chun
 after a `;`; each chunk's data ends with exactly CRLF or LF; the trailers end on an empty line.
 The extensions, and a size line or chunk ending that is not one, are kept with the body (a key
 whole in them is found), and the trailers with the headers. A request is not read whole when its
-chunked body is not written so, holds more than 64 KB of extensions or of trailers, uses a coding
-the listener cannot undo, or has transfer codings that do not end in `chunked` (its end cannot be
-known then). The part of the address after a `#` stays where it was sent: with the path, or with
+chunked body is not written so, holds more than 64 KB of extensions, has trailers that reach
+64 KB (they stop there), uses a coding the listener cannot undo, or has transfer codings that do
+not end in `chunked` (its end cannot be known then). The part of the address after a `#` stays where it was sent: with the path, or with
 the query when a `?` came before it. The listener waits until every request is read before the
 probe is scored. When a request was refused (and not sent again with
 the token) and no key was seen, the probe is **`rejected`**: an outcome of its own, because the
