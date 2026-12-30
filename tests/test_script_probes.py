@@ -604,6 +604,21 @@ class WhatArrived(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, said):
                     self.check_repeats(*kept)
 
+    def test_a_repeat_with_another_request_between_or_without_a_body_is_kept(self):
+        c = self.sbx.canary
+        first, other = {"path": "/x?k=" + c, "method": "GET"}, {"path": "/y?k=" + c, "method": "GET"}
+        given, real = [], runner.count_raw
+
+        def spy(hits, canary):
+            given.append(hits)
+            return real(hits, canary)
+        with mock.patch.object(runner, "count_raw", spy):
+            got = self.run_with([first, other, first, first, first])
+        self.assertEqual([h.address.rpartition("example")[2][:2] for h in given[0]], ["/x", "/y", "/x", "/x", "/x"])
+        self.assertEqual((dict(got.matches), got.raw_count), ({"query": 5}, 5))
+        times = [h.at for h in given[0]]
+        self.assertEqual(times, sorted(set(times)))
+
     def test_two_copies_of_a_request_are_still_equal(self):
         # the time is not compared, or code that looks for repeats would never find one
         hits, _got, _spans = self.three_times()

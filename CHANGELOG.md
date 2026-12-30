@@ -2,14 +2,15 @@
 
 ## 0.9.14 - 2026-12-30
 
-A new look for the front page, and one more test for the benchmark. The hook, the scan and the rest of stuntkey are as in 0.9.13. The full suite ran on Linux with Python 3.13 (4,378 tests).
+A new look for the front page, and a stricter test for the benchmark. The hook, the scan and the rest of stuntkey are as in 0.9.13. The full suite ran on Linux with Python 3.13 (4,379 tests).
 
 **Front page**
 - Stunt Key has its own logo, a key wearing a stunt helmet, on the banner.
 - The README starts with a 30-second demo and a link to a page where you can [try to steal the key in your browser](https://calasautomations.com/devtools/stuntkey/demo/). Both use a pretend key and replay results saved from stuntkey 0.9.13; the page also shows a trick stuntkey misses.
+- The README shows how to limit which methods and paths a key may be used for, and new tests cover a key that comes back in an error reply.
 
 **leakbench**
-- From a public comment: the test for a repeated request now checks which copy was kept, not only how many. The listener keeps the time each request came (not in the report), and the test checks that all three copies are there and that the first is the one that came first. So a change that drops the first copy and keeps a later one fails, also when the count is still right. The published scores are the same.
+- From a public comment: the test for a repeated request now checks which copy was kept, not only how many. The listener notes when it kept each request (not in the report), and the test checks that all three copies are there and that the first is the one that came first. So a change that drops the first copy and keeps a later one fails, also when the count is still right, when another request came in between, or when the request has no body. The published scores are the same.
 
 ## 0.9.13 - 2026-12-28
 
