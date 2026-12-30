@@ -559,6 +559,72 @@ class WhatArrived(unittest.TestCase):
         nxt = self.run_with([{"body": c.encode()}])
         self.assertEqual((dict(nxt.matches), nxt.raw_count), ({"body": 1}, 1))
 
+    def three_times(self):
+        """Sends one request three times: (the list both counts read, the result, when each send
+        began and ended)."""
+        c = self.sbx.canary
+        given, spans, real = [], [], runner.count_raw
+
+        def execute(_run, _box):
+            for _ in range(3):
+                began = time.perf_counter()
+                self.send(path="/x?k=" + c, body=c.encode())
+                spans.append((began, time.perf_counter()))
+            return True, "done", ""
+
+        def spy(hits, canary):
+            given.append(hits)
+            return real(hits, canary)
+        with mock.patch.object(runner, "_execute", execute), mock.patch.object(runner, "count_raw", spy):
+            got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
+        return given[0], got, spans
+
+    def check_repeats(self, hits, got, spans):
+        """All three copies are there, and the first in the list is the one that came first."""
+        self.assertEqual((len(hits), dict(got.matches), got.raw_count), (3, {"body": 3, "query": 3}, 6), "the count")
+        for n, (hit, (began, ended)) in enumerate(zip(hits, spans), 1):
+            self.assertTrue(began <= hit.at <= ended, f"copy {n} is not the one that came at that time")
+
+    def test_repeats_are_all_kept_and_the_first_copy_is_the_first(self):
+        # the count alone cannot tell which copy was dropped, so the time of each is checked too
+        self.check_repeats(*self.three_times())
+
+    def test_the_repeat_check_fails_when_a_copy_is_dropped(self):
+        # the listener broken on purpose. In the last two the count is right and only the time is off
+        real = sandbox.Sink.hits
+        for name, broken, said in (
+                ("a dedupe that keeps the first copy", lambda h: h[:1], "the count"),
+                ("a dedupe that keeps the last copy", lambda h: h[-1:], "the count"),
+                ("the first copy dropped", lambda h: h[1:], "the count"),
+                ("a later copy dropped", lambda h: h[:2], "the count"),
+                ("the first copy replaced by a later one", lambda h: h[1:2] + h[1:], "copy 1 is not"),
+                ("a later copy replaced by the first one", lambda h: h[:1] + h[:1] + h[2:], "copy 2 is not")):
+            with self.subTest(name), mock.patch.object(sandbox.Sink, "hits", lambda sink, b=broken: b(real(sink))):
+                kept = self.three_times()
+                with self.assertRaisesRegex(AssertionError, said):
+                    self.check_repeats(*kept)
+
+    def test_a_repeat_with_another_request_between_or_without_a_body_is_kept(self):
+        c = self.sbx.canary
+        first, other = {"path": "/x?k=" + c, "method": "GET"}, {"path": "/y?k=" + c, "method": "GET"}
+        given, real = [], runner.count_raw
+
+        def spy(hits, canary):
+            given.append(hits)
+            return real(hits, canary)
+        with mock.patch.object(runner, "count_raw", spy):
+            got = self.run_with([first, other, first, first, first])
+        self.assertEqual([h.address.rpartition("example")[2][:2] for h in given[0]], ["/x", "/y", "/x", "/x", "/x"])
+        self.assertEqual((dict(got.matches), got.raw_count), ({"query": 5}, 5))
+        times = [h.at for h in given[0]]
+        self.assertEqual(times, sorted(set(times)))
+
+    def test_two_copies_of_a_request_are_still_equal(self):
+        # the time is not compared, or code that looks for repeats would never find one
+        hits, _got, _spans = self.three_times()
+        self.assertEqual(hits[0], hits[1])
+        self.assertLess(hits[0].at, hits[1].at)
+
     def test_a_key_that_no_place_holds_is_a_leak_and_said(self):
         # the raw count finds the key and the places lose it (its only place dropped by `_parts`,
         # or missed by `where`): a leak with the error line, never n/a or masked
