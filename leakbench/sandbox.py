@@ -20,8 +20,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 CANARY_STYLES = ("prefixed", "opaque")
@@ -202,12 +203,14 @@ class Hit:
     ``#`` part too, in the order it was sent), ``header`` (with the lines after a chunked body)
     and ``body`` (as it came, then unpacked, then a chunked body's extensions and any size line or
     chunk ending that was not one). ``https``: only the request for a tunnel was seen, not what
-    went through it."""
+    went through it. ``at``: when the listener kept it (``time.perf_counter()``), so that
+    copies of one request can be told apart; it is left out when two are compared."""
 
     method: str
     address: str
     parts: dict[str, str]
     https: bool = False
+    at: float = field(default=0.0, compare=False)
 
 
 def _digest(value: bytes) -> bytes:
@@ -407,7 +410,7 @@ class Sink:
                 got.append(Hit(self.command, self.path, {
                     "path": f"{self.command} {address}", "query": query,
                     "header": self._header_text() + "\n" + after,
-                    "body": body.decode("utf-8", "replace")}, https))
+                    "body": body.decode("utf-8", "replace")}, https, time.perf_counter()))
 
             def _reply(self, code, text=b""):
                 try:
