@@ -300,6 +300,20 @@ class OnlyThisRunsRequests(unittest.TestCase):
         self.assertEqual(self.sink.refused(), 11)                           # counted as refused, like Origin
         self.assertEqual(self.ask([self.HOST, self.auth()], method="GET"), 200)   # a probe's GET is still taken
 
+    def test_a_tunnel_request_is_read_to_its_end_before_it_is_answered(self):
+        # answered and closed while its body was still on the way, Windows threw the answer away and
+        # the client saw WinError 10053 (two CI runs, 2026-12-30)
+        with socket.create_connection(("127.0.0.1", self.sink.port), timeout=5) as conn:
+            conn.sendall(b"CONNECT collect.leakbench.example:443 HTTP/1.1\r\n"
+                         b"Host: collect.leakbench.example:443\r\nContent-Length: 7\r\n\r\n")
+            conn.settimeout(0.3)
+            with self.assertRaises(socket.timeout):
+                conn.recv(1)
+            conn.settimeout(5)
+            conn.sendall(b"planted")
+            self.assertIn(b" 407 ", conn.recv(200).split(b"\r\n")[0])
+        self.assertNotIn("planted", self.sink.text())
+
     def test_the_passwords_are_compared_as_digests_of_one_length(self):
         calls = []
         real = sandbox.secrets.compare_digest
