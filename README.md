@@ -9,6 +9,10 @@ with adapters for Codex and Gemini) blocks common leaks.
 
 stuntkey is a small program for your own computer. You save a key once, in your computer's keychain. Your AI asks stuntkey to make the call, stuntkey adds the key, and the AI gets back only the answer. The hook also blocks the usual ways an agent leaks a key, such as reading `.env` or dumping the environment.
 
+![Demo with a pretend key, replaying real stuntkey results. Without stuntkey, a script the AI runs prints the key into the chat. With stuntkey on, the same script is blocked before it runs. Then the AI asks stuntkey for a GitHub answer and gets the answer, not the key.](https://raw.githubusercontent.com/calasdan-sketch/stuntkey/main/docs/demo/stuntkey-demo.gif)
+
+**[Try to steal the key in your browser](https://calasautomations.com/devtools/stuntkey/demo/)** (a simulation with a pretend key; it also shows a trick stuntkey misses).
+
 ## Install
 
 ```bash
@@ -254,8 +258,6 @@ the key is: [REDACTED]
 - Replies are scrubbed of the key (best effort). In a brokered call, anything other than a read (GET) waits for your click. Every call is logged.
 - Plain Python, no extra packages. No account, no server, no cloud.
 - Home page and docs: https://calasautomations.com/devtools/stuntkey/
-
-![Recording of a terminal running stuntkey list, selftest and audit show. The output is real; the demo does not show saving a key.](https://raw.githubusercontent.com/calasdan-sketch/stuntkey/main/docs/demo.svg)
 
 
 ## When your AI writes normal code
