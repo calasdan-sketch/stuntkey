@@ -291,6 +291,21 @@ stuntkey asks you, not the AI, before anything risky. The question appears in a 
 
 AI coding tools read files in your project, and they paste what they read into a chat that someone else's computer sees. A key in a file, a chat or a config can leak in seconds. With stuntkey the key stays in your computer's keychain and stuntkey adds it to each request, so the AI does not receive it through stuntkey. `stuntkey get` will not leave a key in a file in your project folder unless you agree to the fallback (it asks first, and only when no keychain works).
 
+## Limit what each key can reach
+
+You can give each service a list of the methods and paths its key may be used for. This is off until you set it up: without a list, any path on that service can be asked for, and only the permission windows above apply.
+
+1. Make a file named `stuntkey.policy` in your `.stuntkey` folder (in your home folder), or in one project. A project's file can only narrow your own.
+2. Put the rules in it. This one lets the GitHub key read repositories and your own profile, and nothing else on GitHub:
+
+```json
+{"github": {"methods": ["GET"], "paths": ["/repos", "/user"]}}
+```
+
+3. Run `stuntkey policy approve` and say yes in the window. If the file changes later, every brokered call stops until you approve it again, so an AI cannot quietly loosen it.
+
+A path covers everything under it: `/repos` also allows `/repos/me/app`, but not `/repositories`. A service you do not list keeps the normal rules. `stuntkey policy show` prints the rules in force. The rules cover calls stuntkey makes; they do not cover a program you start with `stuntkey run`, which holds the key itself.
+
 ## How it works
 
 1. **You save a key once** (`stuntkey get <service>`). It goes into the Windows, Mac or Linux keychain. stuntkey tests it with a harmless call first.

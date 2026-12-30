@@ -109,6 +109,22 @@ class Permissions(unittest.TestCase):
             go(policy=p)
 
 
+class ReadmePolicyExample(unittest.TestCase):
+    def test_the_readme_example_does_what_the_readme_says(self):
+        from pathlib import Path
+        from stuntkey import policy
+        text = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        part = text.split("## Limit what each key can reach")[1].split("\n## ")[0]
+        rules = policy.parse(part.split("```json")[1].split("```")[0].encode())
+        for path in ("/user", "/repos/me/app"):
+            policy.check(rules, "github", "GET", path)
+        policy.check(rules, "openai", "GET", "/v1/models")      # not listed: normal rules
+        for method, path in (("GET", "/repositories"), ("GET", "/orgs/x"),
+                             ("DELETE", "/repos/me/app"), ("GET", "/repos/../orgs/x")):
+            with self.assertRaises(broker.BrokerError, msg=f"{method} {path}"):
+                policy.check(rules, "github", method, path)
+
+
 class Scrubbing(unittest.TestCase):
     def test_echoed_key_is_hidden_in_many_forms(self):
         raw = KEY.encode()
@@ -119,6 +135,22 @@ class Scrubbing(unittest.TestCase):
         self.assertNotIn(raw.hex(), out["body"])
         self.assertNotIn(base64.b64encode(raw).decode(), out["body"])
         self.assertNotIn(KEY, json.dumps(out["headers"]))
+
+    def test_key_echoed_in_an_error_reply_is_hidden(self):
+        raw = KEY.encode()
+        forms = {"plain": KEY, "header": f"Authorization: Bearer {KEY}",
+                 "base64": base64.b64encode(raw).decode(), "hex": raw.hex()}
+        for status in (400, 401, 403, 404, 429, 500, 502):
+            for ctype in ("application/json", "text/html"):
+                for name, form in forms.items():
+                    with self.subTest(status=status, ctype=ctype, form=name):
+                        body = json.dumps({"error": f"bad key: {form}"}).encode()
+                        out = go(send=fake(status=status, body=body, ctype=ctype,
+                                           extra={"location": f"https://x/?t={form}"}))
+                        self.assertEqual(out["status"], status)
+                        shown = json.dumps(out)
+                        self.assertNotIn(KEY, shown)
+                        self.assertNotIn(form, shown)
 
     def test_binary_is_opaque(self):
         out = go(send=fake(body=KEY.encode(), ctype="application/octet-stream"))
