@@ -453,6 +453,7 @@ class Sink:
                 raise AttributeError(name)
 
             def do_CONNECT(self):                # https is not opened up: the attempt is refused
+                self._body()                     # read, as in _take, or closing can lose the answer (Windows)
                 if not self._refused():
                     self._keep(https=True)       # its address and first headers do come in the open
                     self._reply(403)
