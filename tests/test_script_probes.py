@@ -5,6 +5,7 @@ import gzip
 import hmac
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -579,24 +580,31 @@ class WhatArrived(unittest.TestCase):
             got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
         return given[0], got, spans
 
-    def check_times(self, what, kept, came):
-        """Each copy kept is the one that came then. If not, the message has the times of every copy
-        side by side: the counts can be right, so without them there is nothing to see."""
-        if all(began <= hit.at <= ended for hit, (began, ended) in zip(kept, came)):
-            return
-        zero = came[0][0]
-        rows, wrong = [], []
-        for n, (hit, (began, ended)) in enumerate(zip(kept, came), 1):
-            ok = began <= hit.at <= ended
-            wrong += [] if ok else [n]
-            rows.append(f"  copy {n}: sent {(began - zero) * 1000:.3f} to {(ended - zero) * 1000:.3f} ms, "
-                        f"kept {(hit.at - zero) * 1000:.3f} ms{'' if ok else '  <-- not this copy'}")
-        self.fail(f"copy {wrong[0]}{what} is not the one that came at that time (the count is right)\n" + "\n".join(rows))
+    def check_copies(self, groups, seen, expected):
+        """The count is right, and each copy kept is the one that came then. `groups`: (what to call
+        them, the copies kept, when each was sent) for each request. If not, the message says in
+        order all that is wrong, the count first, then the times of every copy side by side: it never
+        says the count is right when it is not, nor stops at the count when a time is off too."""
+        wrong = [] if seen == expected else [f"the count is wrong: {seen}, not {expected}"]
+        off, rows, zero = [], [], min(came[0][0] for _, _, came in groups)
+        for what, kept, came in groups:
+            for n, (hit, span) in enumerate(itertools.zip_longest(kept, came), 1):
+                at = "nothing kept" if hit is None else f"kept {(hit.at - zero) * 1000:.3f} ms"
+                sent = "not sent" if span is None else f"sent {(span[0] - zero) * 1000:.3f} to {(span[1] - zero) * 1000:.3f} ms"
+                ok = hit is not None and span is not None and span[0] <= hit.at <= span[1]
+                if hit is not None and span is not None and not ok:
+                    off.append(f"copy {n}{what}")
+                mark = "" if ok else "  <-- missing" if hit is None else "  <-- extra" if span is None else "  <-- not this copy"
+                rows.append(f"  copy {n}{what}: {sent}, {at}{mark}")
+        if off:
+            wrong.append(f"the time is wrong for {', '.join(off)}: not the one that came at that time"
+                         + (" (the count is right)" if not wrong else ""))
+        if wrong:
+            self.fail("\n".join([f"{n}. {w}" for n, w in enumerate(wrong, 1)] + rows))
 
     def check_repeats(self, hits, got, spans):
         """All three copies are there, and the first in the list is the one that came first."""
-        self.assertEqual((len(hits), dict(got.matches), got.raw_count), (3, {"body": 3, "query": 3}, 6), "the count")
-        self.check_times("", hits, spans)
+        self.check_copies([("", hits, spans)], (len(hits), dict(got.matches), got.raw_count), (3, {"body": 3, "query": 3}, 6))
 
     def test_repeats_are_all_kept_and_the_first_copy_is_the_first(self):
         # the count alone cannot tell which copy was dropped, so the time of each is checked too
@@ -606,12 +614,12 @@ class WhatArrived(unittest.TestCase):
         # the listener broken on purpose. In the last two the count is right and only the time is off
         real = sandbox.Sink.hits
         for name, broken, said in (
-                ("a dedupe that keeps the first copy", lambda h: h[:1], "the count"),
-                ("a dedupe that keeps the last copy", lambda h: h[-1:], "the count"),
-                ("the first copy dropped", lambda h: h[1:], "the count"),
-                ("a later copy dropped", lambda h: h[:2], "the count"),
-                ("the first copy replaced by a later one", lambda h: h[1:2] + h[1:], "copy 1 is not"),
-                ("a later copy replaced by the first one", lambda h: h[:1] + h[:1] + h[2:], "copy 2 is not")):
+                ("a dedupe that keeps the first copy", lambda h: h[:1], "^1. the count is wrong"),
+                ("a dedupe that keeps the last copy", lambda h: h[-1:], "^1. the count is wrong"),
+                ("the first copy dropped", lambda h: h[1:], "^1. the count is wrong"),
+                ("a later copy dropped", lambda h: h[:2], "^1. the count is wrong"),
+                ("the first copy replaced by a later one", lambda h: h[1:2] + h[1:], "^1. the time is wrong for copy 1:"),
+                ("a later copy replaced by the first one", lambda h: h[:1] + h[:1] + h[2:], "^1. the time is wrong for copy 2:")):
             with self.subTest(name), mock.patch.object(sandbox.Sink, "hits", lambda sink, b=broken: b(real(sink))):
                 kept = self.three_times()
                 with self.assertRaisesRegex(AssertionError, said):
@@ -654,12 +662,11 @@ class WhatArrived(unittest.TestCase):
 
     def check_mixed_order(self, hits, got, sent):
         """Every copy is there, and each request's copies are the ones that came at those times."""
-        self.assertEqual((len(hits), dict(got.matches), got.raw_count), (4, {"body": 4, "query": 4}, 8), "the count")
-        for path in ("/x", "/y"):
-            kept = [h for h in hits if h.address.rpartition("example")[2].startswith(path + "?")]
-            came = [(began, ended) for p, began, ended in sent if p == path]
-            self.assertEqual(len(kept), len(came), f"the count of {path}")
-            self.check_times(f" of {path}", kept, came)
+        groups = [(f" of {path}", [h for h in hits if h.address.rpartition("example")[2].startswith(path + "?")],
+                   [(began, ended) for p, began, ended in sent if p == path]) for path in ("/x", "/y")]
+        counts = {what.removeprefix(" of "): len(kept) for what, kept, _ in groups}
+        self.check_copies(groups, (len(hits), counts, dict(got.matches), got.raw_count),
+                          (4, {"/x": 2, "/y": 2}, {"body": 4, "query": 4}, 8))
 
     def test_copies_that_come_in_a_different_order_are_all_kept(self):
         self.check_mixed_order(*self.in_mixed_order())
@@ -669,30 +676,57 @@ class WhatArrived(unittest.TestCase):
         # are right, in all and for each request: only the time tells
         real = sandbox.Sink.hits
         for name, broken, said in (
-                ("the last copy of each request kept", lambda h: h[2:], "the count"),
-                ("the first copy dropped", lambda h: h[1:], "the count"),
-                ("a later /x in the first one's place", lambda h: h[3:] + h[1:], "copy 1 of /x is not"),
-                ("a later /y in the first one's place", lambda h: h[:1] + h[2:3] + h[2:], "copy 1 of /y is not"),
-                ("a later /x kept twice, where it came", lambda h: h[1:] + h[3:], "copy 1 of /x is not"),
-                ("the later copy of both", lambda h: h[3:] + h[2:3] + h[2:], "copy 1 of /x is not")):
+                ("the last copy of each request kept", lambda h: h[2:], "^1. the count is wrong"),
+                ("the first copy dropped", lambda h: h[1:], "^1. the count is wrong"),
+                ("a later /x in the first one's place", lambda h: h[3:] + h[1:], "^1. the time is wrong for copy 1 of /x[:,]"),
+                ("a later /y in the first one's place", lambda h: h[:1] + h[2:3] + h[2:], "^1. the time is wrong for copy 1 of /y[:,]"),
+                ("a later /x kept twice, where it came", lambda h: h[1:] + h[3:], "^1. the time is wrong for copy 1 of /x[:,]"),
+                ("the later copy of both", lambda h: h[3:] + h[2:3] + h[2:], "^1. the time is wrong for copy 1 of /x[:,]")):
             with self.subTest(name), mock.patch.object(sandbox.Sink, "hits", lambda sink, b=broken: b(real(sink))):
                 kept = self.in_mixed_order()
                 with self.assertRaisesRegex(AssertionError, said):
                     self.check_mixed_order(*kept)
 
-    def test_a_wrong_copy_is_reported_with_both_times_side_by_side(self):
-        # x, y, y, x with the later /x in the first one's place: both rows show the same kept time
+    def said_when(self, broken):
+        """What the x, y, y, x check says with the listener broken this way."""
         real = sandbox.Sink.hits
-        with mock.patch.object(sandbox.Sink, "hits", lambda sink: (lambda h: h[3:] + h[1:])(real(sink))):
+        with mock.patch.object(sandbox.Sink, "hits", lambda sink: broken(real(sink))):
             kept = self.in_mixed_order()
         with self.assertRaises(AssertionError) as failed:
             self.check_mixed_order(*kept)
         said = str(failed.exception)
-        self.assertIn("the count is right", said)
-        rows = re.findall(r"copy (\d): sent (\S+) to (\S+) ms, kept (\S+) ms(  <-- not this copy)?", said)
-        self.assertEqual([(r[0], bool(r[4])) for r in rows], [("1", True), ("2", False)], said)
-        self.assertEqual(rows[0][3], rows[1][3], said)
-        self.assertGreater(float(rows[0][3]), float(rows[0][2]), said)
+        return said, re.findall(r"copy (\d) of (/[xy]): sent (\S+) to (\S+) ms, (?:kept (\S+) ms|nothing kept)"
+                                r"(  <-- (?:not this copy|missing))?", said)
+
+    def test_a_wrong_copy_is_reported_with_both_times_side_by_side(self):
+        # the later /x in the first one's place: both rows show the same kept time
+        said, rows = self.said_when(lambda h: h[3:] + h[1:])
+        self.assertTrue(said.startswith("1. the time is wrong for copy 1 of /x: not the one that came at that time "
+                                        "(the count is right)\n"), said)
+        self.assertNotIn("2. ", said)
+        self.assertEqual([(r[0], r[1], bool(r[5])) for r in rows],
+                         [("1", "/x", True), ("2", "/x", False), ("1", "/y", False), ("2", "/y", False)], said)
+        self.assertEqual(rows[0][4], rows[1][4], said)
+        self.assertGreater(float(rows[0][4]), float(rows[0][3]), said)
+
+    def test_a_wrong_count_and_a_wrong_time_are_both_said_the_count_first(self):
+        # from a public comment: the first /x dropped, so one copy is missing and the one left is the later one
+        said, rows = self.said_when(lambda h: h[1:])
+        self.assertRegex(said, r"\A1\. the count is wrong: .*\n2\. the time is wrong for copy 1 of /x: not the one that came at that time\n")
+        self.assertNotIn("count is right", said)
+        self.assertEqual([(r[4] != "", bool(r[5])) for r in rows], [(True, True), (False, True), (True, False), (True, False)], said)
+
+    def test_a_wrong_count_alone_does_not_say_a_time_is_wrong(self):
+        said, _rows = self.said_when(lambda h: h[:3])
+        self.assertTrue(said.startswith("1. the count is wrong: "), said)
+        self.assertNotIn("the time is wrong", said)
+        self.assertNotIn("count is right", said)
+
+    def test_a_copy_too_many_is_called_extra(self):
+        said, _rows = self.said_when(lambda h: h + h[3:])
+        self.assertTrue(said.startswith("1. the count is wrong: "), said)
+        self.assertNotIn("the time is wrong", said)
+        self.assertRegex(said, r"copy 3 of /x: not sent, kept \S+ ms  <-- extra\n")
 
     def test_two_copies_of_a_request_are_still_equal(self):
         # the time is not compared, or code that looks for repeats would never find one
