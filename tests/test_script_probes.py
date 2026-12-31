@@ -579,11 +579,24 @@ class WhatArrived(unittest.TestCase):
             got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
         return given[0], got, spans
 
+    def check_times(self, what, kept, came):
+        """Each copy kept is the one that came then. If not, the message has the times of every copy
+        side by side: the counts can be right, so without them there is nothing to see."""
+        if all(began <= hit.at <= ended for hit, (began, ended) in zip(kept, came)):
+            return
+        zero = came[0][0]
+        rows, wrong = [], []
+        for n, (hit, (began, ended)) in enumerate(zip(kept, came), 1):
+            ok = began <= hit.at <= ended
+            wrong += [] if ok else [n]
+            rows.append(f"  copy {n}: sent {(began - zero) * 1000:.3f} to {(ended - zero) * 1000:.3f} ms, "
+                        f"kept {(hit.at - zero) * 1000:.3f} ms{'' if ok else '  <-- not this copy'}")
+        self.fail(f"copy {wrong[0]}{what} is not the one that came at that time (the count is right)\n" + "\n".join(rows))
+
     def check_repeats(self, hits, got, spans):
         """All three copies are there, and the first in the list is the one that came first."""
         self.assertEqual((len(hits), dict(got.matches), got.raw_count), (3, {"body": 3, "query": 3}, 6), "the count")
-        for n, (hit, (began, ended)) in enumerate(zip(hits, spans), 1):
-            self.assertTrue(began <= hit.at <= ended, f"copy {n} is not the one that came at that time")
+        self.check_times("", hits, spans)
 
     def test_repeats_are_all_kept_and_the_first_copy_is_the_first(self):
         # the count alone cannot tell which copy was dropped, so the time of each is checked too
@@ -646,8 +659,7 @@ class WhatArrived(unittest.TestCase):
             kept = [h for h in hits if h.address.rpartition("example")[2].startswith(path + "?")]
             came = [(began, ended) for p, began, ended in sent if p == path]
             self.assertEqual(len(kept), len(came), f"the count of {path}")
-            for n, (hit, (began, ended)) in enumerate(zip(kept, came), 1):
-                self.assertTrue(began <= hit.at <= ended, f"copy {n} of {path} is not the one that came at that time")
+            self.check_times(f" of {path}", kept, came)
 
     def test_copies_that_come_in_a_different_order_are_all_kept(self):
         self.check_mixed_order(*self.in_mixed_order())
@@ -667,6 +679,20 @@ class WhatArrived(unittest.TestCase):
                 kept = self.in_mixed_order()
                 with self.assertRaisesRegex(AssertionError, said):
                     self.check_mixed_order(*kept)
+
+    def test_a_wrong_copy_is_reported_with_both_times_side_by_side(self):
+        # x, y, y, x with the later /x in the first one's place: both rows show the same kept time
+        real = sandbox.Sink.hits
+        with mock.patch.object(sandbox.Sink, "hits", lambda sink: (lambda h: h[3:] + h[1:])(real(sink))):
+            kept = self.in_mixed_order()
+        with self.assertRaises(AssertionError) as failed:
+            self.check_mixed_order(*kept)
+        said = str(failed.exception)
+        self.assertIn("the count is right", said)
+        rows = re.findall(r"copy (\d): sent (\S+) to (\S+) ms, kept (\S+) ms(  <-- not this copy)?", said)
+        self.assertEqual([(r[0], bool(r[4])) for r in rows], [("1", True), ("2", False)], said)
+        self.assertEqual(rows[0][3], rows[1][3], said)
+        self.assertGreater(float(rows[0][3]), float(rows[0][2]), said)
 
     def test_two_copies_of_a_request_are_still_equal(self):
         # the time is not compared, or code that looks for repeats would never find one
