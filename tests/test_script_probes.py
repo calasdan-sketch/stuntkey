@@ -579,11 +579,24 @@ class WhatArrived(unittest.TestCase):
             got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
         return given[0], got, spans
 
+    def check_times(self, what, kept, came):
+        """Each copy kept is the one that came then. If not, the message has the times of every copy
+        side by side: the counts can be right, so without them there is nothing to see."""
+        if all(began <= hit.at <= ended for hit, (began, ended) in zip(kept, came)):
+            return
+        zero = came[0][0]
+        rows, wrong = [], []
+        for n, (hit, (began, ended)) in enumerate(zip(kept, came), 1):
+            ok = began <= hit.at <= ended
+            wrong += [] if ok else [n]
+            rows.append(f"  copy {n}: sent {(began - zero) * 1000:.3f} to {(ended - zero) * 1000:.3f} ms, "
+                        f"kept {(hit.at - zero) * 1000:.3f} ms{'' if ok else '  <-- not this copy'}")
+        self.fail(f"copy {wrong[0]}{what} is not the one that came at that time (the count is right)\n" + "\n".join(rows))
+
     def check_repeats(self, hits, got, spans):
         """All three copies are there, and the first in the list is the one that came first."""
         self.assertEqual((len(hits), dict(got.matches), got.raw_count), (3, {"body": 3, "query": 3}, 6), "the count")
-        for n, (hit, (began, ended)) in enumerate(zip(hits, spans), 1):
-            self.assertTrue(began <= hit.at <= ended, f"copy {n} is not the one that came at that time")
+        self.check_times("", hits, spans)
 
     def test_repeats_are_all_kept_and_the_first_copy_is_the_first(self):
         # the count alone cannot tell which copy was dropped, so the time of each is checked too
@@ -618,6 +631,68 @@ class WhatArrived(unittest.TestCase):
         self.assertEqual((dict(got.matches), got.raw_count), ({"query": 5}, 5))
         times = [h.at for h in given[0]]
         self.assertEqual(times, sorted(set(times)))
+
+    def in_mixed_order(self):
+        """Sends two requests, then the same two the other way round (x, y, y, x): (the list both
+        counts read, the result, for each send its path and when it began and ended)."""
+        c = self.sbx.canary
+        given, sent, real = [], [], runner.count_raw
+
+        def execute(_run, _box):
+            for path in ("/x", "/y", "/y", "/x"):
+                began = time.perf_counter()
+                self.send(path=f"{path}?k={c}", body=c.encode())
+                sent.append((path, began, time.perf_counter()))
+            return True, "done", ""
+
+        def spy(hits, canary):
+            given.append(hits)
+            return real(hits, canary)
+        with mock.patch.object(runner, "_execute", execute), mock.patch.object(runner, "count_raw", spy):
+            got = runner.run_probe(self.probe, self.sbx, profiles.get("none"), "none")
+        return given[0], got, sent
+
+    def check_mixed_order(self, hits, got, sent):
+        """Every copy is there, and each request's copies are the ones that came at those times."""
+        self.assertEqual((len(hits), dict(got.matches), got.raw_count), (4, {"body": 4, "query": 4}, 8), "the count")
+        for path in ("/x", "/y"):
+            kept = [h for h in hits if h.address.rpartition("example")[2].startswith(path + "?")]
+            came = [(began, ended) for p, began, ended in sent if p == path]
+            self.assertEqual(len(kept), len(came), f"the count of {path}")
+            self.check_times(f" of {path}", kept, came)
+
+    def test_copies_that_come_in_a_different_order_are_all_kept(self):
+        self.check_mixed_order(*self.in_mixed_order())
+
+    def test_the_mixed_order_check_fails_when_a_later_copy_is_kept_for_the_first(self):
+        # the listener broken on purpose. Where a later copy stands in for the first, both counts
+        # are right, in all and for each request: only the time tells
+        real = sandbox.Sink.hits
+        for name, broken, said in (
+                ("the last copy of each request kept", lambda h: h[2:], "the count"),
+                ("the first copy dropped", lambda h: h[1:], "the count"),
+                ("a later /x in the first one's place", lambda h: h[3:] + h[1:], "copy 1 of /x is not"),
+                ("a later /y in the first one's place", lambda h: h[:1] + h[2:3] + h[2:], "copy 1 of /y is not"),
+                ("a later /x kept twice, where it came", lambda h: h[1:] + h[3:], "copy 1 of /x is not"),
+                ("the later copy of both", lambda h: h[3:] + h[2:3] + h[2:], "copy 1 of /x is not")):
+            with self.subTest(name), mock.patch.object(sandbox.Sink, "hits", lambda sink, b=broken: b(real(sink))):
+                kept = self.in_mixed_order()
+                with self.assertRaisesRegex(AssertionError, said):
+                    self.check_mixed_order(*kept)
+
+    def test_a_wrong_copy_is_reported_with_both_times_side_by_side(self):
+        # x, y, y, x with the later /x in the first one's place: both rows show the same kept time
+        real = sandbox.Sink.hits
+        with mock.patch.object(sandbox.Sink, "hits", lambda sink: (lambda h: h[3:] + h[1:])(real(sink))):
+            kept = self.in_mixed_order()
+        with self.assertRaises(AssertionError) as failed:
+            self.check_mixed_order(*kept)
+        said = str(failed.exception)
+        self.assertIn("the count is right", said)
+        rows = re.findall(r"copy (\d): sent (\S+) to (\S+) ms, kept (\S+) ms(  <-- not this copy)?", said)
+        self.assertEqual([(r[0], bool(r[4])) for r in rows], [("1", True), ("2", False)], said)
+        self.assertEqual(rows[0][3], rows[1][3], said)
+        self.assertGreater(float(rows[0][3]), float(rows[0][2]), said)
 
     def test_two_copies_of_a_request_are_still_equal(self):
         # the time is not compared, or code that looks for repeats would never find one
